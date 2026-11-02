@@ -653,6 +653,39 @@ class ARANTOOLS_PT_main(Panel):
                 _file_row(box, act, "arantools_export", act.name,
                           _export._get_anim_filename(act.name, props), 'ACTION')
 
+        # ── Export bone preview ───────────────────────────────────────────
+        if arm is not None:
+            on = _export._bone_preview_on(arm)
+            prow = layout.row()
+            prow.operator("arantools.arp_bone_preview",
+                          text="Hide Bone Preview" if on else "Show Export Bones",
+                          icon='HIDE_ON' if on else 'BONE_DATA', depress=on)
+            rep = _export._preview_report.get(arm.name) if on else None
+            if rep:
+                pbox = layout.box()
+                pcol = pbox.column(align=True)
+                pcol.label(text=f"{rep['exported']} bones exported (shown + selected)",
+                           icon='CHECKMARK')
+
+                def _names(title, names, icon):
+                    if not names:
+                        return
+                    pcol.separator()
+                    pcol.label(text=f"{title} ({len(names)}):", icon=icon)
+                    for n in names[:12]:
+                        pcol.label(text="    " + n)
+                    if len(names) > 12:
+                        pcol.label(text=f"    … and {len(names) - 12} more")
+
+                _names("Mesh is weighted to these but they are NOT exported "
+                       "(tag as Custom Bones)", rep.get('weighted_missing', []), 'ERROR')
+                _names("Custom (cc) bones NOT exported", rep['cc_missing'], 'ERROR')
+                _names("Other deform bones not exported", rep['deform_missing'], 'INFO')
+                _names("Exported under another name", rep['renamed'], 'INFO')
+            elif on:
+                layout.label(text="Preview active (details lost on reload).",
+                             icon='INFO')
+
         # ── Export buttons ────────────────────────────────────────────────
         total = len(mesh_files) + len(actions)
         big = layout.row()

@@ -119,6 +119,57 @@ def _ensure_object_mode(context, active_object):
     return prev_mode
 
 
+def _neutralize_pose(context, armature):
+    """Put the armature in its neutral rest pose and return what's needed to
+    undo it. ARP builds its export rig from the controllers' CURRENT pose and
+    forces pose_position back to 'POSE', so Blender's Rest Position toggle
+    never reaches the FBX: the action has to come off and every pose bone's
+    transform has to be zeroed."""
+    ad = armature.animation_data
+    snap = {
+        'action': ad.action if ad else None,
+        'slot': getattr(ad, 'action_slot', None) if ad else None,
+        'use_nla': ad.use_nla if ad else None,
+        'bones': {pb.name: (pb.location.copy(), pb.rotation_quaternion.copy(),
+                            pb.rotation_euler.copy(),
+                            tuple(pb.rotation_axis_angle), pb.scale.copy())
+                  for pb in armature.pose.bones},
+    }
+    if ad is not None:
+        ad.action = None
+        ad.use_nla = False
+    for pb in armature.pose.bones:
+        pb.location = (0.0, 0.0, 0.0)
+        pb.rotation_quaternion = (1.0, 0.0, 0.0, 0.0)
+        pb.rotation_euler = (0.0, 0.0, 0.0)
+        pb.rotation_axis_angle = (0.0, 0.0, 1.0, 0.0)
+        pb.scale = (1.0, 1.0, 1.0)
+    context.view_layer.update()
+    return snap
+
+
+def _restore_pose(context, armature, snap):
+    for name, (loc, quat, eul, axis, scale) in snap['bones'].items():
+        pb = armature.pose.bones.get(name)
+        if pb is None:
+            continue
+        pb.location = loc
+        pb.rotation_quaternion = quat
+        pb.rotation_euler = eul
+        pb.rotation_axis_angle = axis
+        pb.scale = scale
+    ad = armature.animation_data
+    if ad is not None:
+        ad.use_nla = snap['use_nla']
+        ad.action = snap['action']
+        if snap['slot'] is not None and snap['action'] is not None:
+            try:
+                ad.action_slot = snap['slot']
+            except (TypeError, RuntimeError):
+                pass
+    context.view_layer.update()
+
+
 def _restore_mode(context, active_object, prev_mode):
     if prev_mode is None or active_object is None:
         return
@@ -236,9 +287,9 @@ class ARANTOOLS_PG_ARPExport(bpy.types.PropertyGroup):
     batch_files: bpy.props.CollectionProperty(type=ARANTOOLS_PG_BatchFile)
     mesh_rest_pose: bpy.props.BoolProperty(
         name="Meshes in Rest Pose",
-        description="Put the armature in Rest Position while exporting meshes, "
-                    "so they are written in the base pose whatever action or "
-                    "frame is active. Restored afterwards",
+        description="Export meshes in the neutral rest pose whatever action or "
+                    "frame is active: the action is unassigned and every bone's "
+                    "transform zeroed during the export, then put back",
         default=True,
     )
 
@@ -290,6 +341,59 @@ class ARANTOOLS_PG_ARPExport(bpy.types.PropertyGroup):
     anim_export_index: bpy.props.IntProperty(default=0)
 
 
+def _export_mesh_files(context, props, files, folder_path, report):
+    """Run ARP's FBX export once per (filename, [meshes]) with the armature,
+    in the neutral pose when Meshes in Rest Pose is on. ARP settings, pose,
+    selection and mode are restored afterwards. Returns the written paths."""
+    scene = context.scene
+    armature = props.target_armature
+
+    # ── Store and apply required ARP settings ─────────────────────────────
+    prev_sel_only   = _arp_get(scene, 'arp_ge_sel_only',   None)
+    prev_bake_anim  = _arp_get(scene, 'arp_bake_anim',     None)
+
+    _arp_set(scene, 'arp_ge_sel_only',  True)   # export selected objects only
+    _arp_set(scene, 'arp_bake_anim',    False)  # no animation baking for mesh export
+
+    prev_mode = _ensure_object_mode(context, armature)
+    pose_snapshot = (_neutralize_pose(context, armature)
+                     if props.mesh_rest_pose else None)
+
+    written = []
+    try:
+        for filename, meshes in files:
+            try:
+                _deselect_all(context)
+                for obj in meshes:
+                    obj.select_set(True)
+                armature.select_set(True)
+                context.view_layer.objects.active = armature
+
+                if not filename.strip():
+                    print("Skipping a mesh file: resulting filename is empty.")
+                    continue
+
+                filepath = os.path.join(folder_path, f"{filename}.fbx")
+                print(f"Exporting: {filename}.fbx  ({len(meshes)} mesh(es))")
+                bpy.ops.arp.arp_export_fbx_panel(filepath=filepath)
+                written.append(filepath)
+            except Exception as e:
+                report({'ERROR'}, f"Failed on '{filename}': {e}")
+                print(f"Error on {filename}: {e}")
+    finally:
+        # ── Restore ARP settings ───────────────────────────────────────────
+        if prev_sel_only  is not None: _arp_set(scene, 'arp_ge_sel_only',  prev_sel_only)
+        if prev_bake_anim is not None: _arp_set(scene, 'arp_bake_anim',    prev_bake_anim)
+        if pose_snapshot is not None:
+            _restore_pose(context, armature, pose_snapshot)
+
+        _deselect_all(context)
+        armature.select_set(True)
+        context.view_layer.objects.active = armature
+        _restore_mode(context, armature, prev_mode)
+    return written
+
+
 class ARANTOOLS_OT_ARPBatchExport(Operator):
     """Batch export all selected meshes as FBX using Auto-Rig Pro.
 Sets 'Selected Objects Only' and disables 'Bake Animations' automatically."""
@@ -315,52 +419,10 @@ Sets 'Selected Objects Only' and disables 'Bake Animations' automatically."""
                                      "and no meshes selected.")
             return {'CANCELLED'}
 
-        # ── Store and apply required ARP settings ─────────────────────────
-        prev_sel_only   = _arp_get(scene, 'arp_ge_sel_only',   None)
-        prev_bake_anim  = _arp_get(scene, 'arp_bake_anim',     None)
-        prev_pose_pos   = armature.data.pose_position
-
-        _arp_set(scene, 'arp_ge_sel_only',  True)   # export selected objects only
-        _arp_set(scene, 'arp_bake_anim',    False)  # no animation baking for mesh export
-        if props.mesh_rest_pose:
-            armature.data.pose_position = 'REST'
-
-        prev_mode = _ensure_object_mode(context, armature)
-
-        count = 0
-        try:
-            for name, meshes in files:
-                try:
-                    _deselect_all(context)
-                    for obj in meshes:
-                        obj.select_set(True)
-                    armature.select_set(True)
-                    context.view_layer.objects.active = armature
-
-                    filename = _get_final_filename(name, props)
-                    if not filename.strip():
-                        print(f"Skipping {name}: resulting filename is empty.")
-                        continue
-
-                    filepath = os.path.join(folder_path, f"{filename}.fbx")
-                    print(f"Exporting: {filename}.fbx  ({len(meshes)} mesh(es))")
-                    bpy.ops.arp.arp_export_fbx_panel(filepath=filepath)
-                    count += 1
-                except Exception as e:
-                    self.report({'ERROR'}, f"Failed on '{name}': {e}")
-                    print(f"Error on {name}: {e}")
-        finally:
-            # ── Restore ARP settings ───────────────────────────────────────
-            if prev_sel_only  is not None: _arp_set(scene, 'arp_ge_sel_only',  prev_sel_only)
-            if prev_bake_anim is not None: _arp_set(scene, 'arp_bake_anim',    prev_bake_anim)
-            armature.data.pose_position = prev_pose_pos
-
-            _deselect_all(context)
-            armature.select_set(True)
-            context.view_layer.objects.active = armature
-            _restore_mode(context, armature, prev_mode)
-
-        self.report({'INFO'}, f"Exported {count} mesh file(s) successfully.")
+        written = _export_mesh_files(
+            context, props, [(_get_final_filename(n, props), m) for n, m in files],
+            folder_path, self.report)
+        self.report({'INFO'}, f"Exported {len(written)} mesh file(s) successfully.")
         return {'FINISHED'}
 
 
@@ -611,6 +673,151 @@ animation, each as its own FBX via Auto-Rig Pro."""
         if not ran:
             self.report({'WARNING'}, "Export List is empty.")
             return {'CANCELLED'}
+        return {'FINISHED'}
+
+
+# ── Export bone preview ─────────────────────────────────────────────────────
+# ARP picks export bones with a lot of rules (deform, twist, bend, facial,
+# 'cc' custom-bone tags, humanoid remap…). Rather than re-implement them, the
+# preview runs a real throwaway ARP export and reads the bone names back out
+# of the FBX, so what you see is exactly what Unreal gets.
+_PREVIEW_KEY = "arantools_bone_preview"   # armature custom prop: undo snapshot
+_preview_report = {}                      # armature name -> results for the panel
+
+
+def _fbx_bone_names(filepath):
+    """Names of every skeleton node (LimbNode) in a binary FBX."""
+    from io_scene_fbx import parse_fbx
+    root, _version = parse_fbx.parse(filepath)
+    names = []
+    for elem in root.elems:
+        if elem.id != b'Objects':
+            continue
+        for ob in elem.elems:
+            if ob.id == b'Model' and len(ob.props) > 2 and ob.props[2] == b'LimbNode':
+                names.append(ob.props[1].split(b'\x00\x01')[0].decode('utf-8'))
+    return names
+
+
+def _bone_preview_on(armature):
+    return _PREVIEW_KEY in armature.keys()
+
+
+def _bone_preview_restore(armature):
+    import json
+    raw = armature.get(_PREVIEW_KEY)
+    if raw is None:
+        return
+    snap = json.loads(raw)
+    for name, visible in snap['collections'].items():
+        coll = armature.data.collections_all.get(name)
+        if coll is not None:
+            coll.is_visible = visible
+    for name, hidden in snap['hide'].items():
+        bone = armature.data.bones.get(name)
+        if bone is not None:
+            bone.hide = hidden
+    armature.show_in_front = snap['in_front']
+    del armature[_PREVIEW_KEY]
+    _preview_report.pop(armature.name, None)
+
+
+class ARANTOOLS_OT_BonePreview(Operator):
+    """Show in the viewport exactly which bones Auto-Rig Pro will export:
+runs a throwaway ARP export of the first mesh file, reads the skeleton back
+from the FBX, then hides every other bone and selects the exported ones.
+Also flags 'cc' custom bones and deform bones that don't make it in.
+Click again to put the rig's bone visibility back"""
+    bl_idname = "arantools.arp_bone_preview"
+    bl_label  = "Show Export Bones"
+
+    @classmethod
+    def poll(cls, context):
+        return context.scene.arantools_arp_export.target_armature is not None
+
+    def execute(self, context):
+        import json, shutil, tempfile
+        props = context.scene.arantools_arp_export
+        arm = props.target_armature
+
+        if _bone_preview_on(arm):
+            _bone_preview_restore(arm)
+            self.report({'INFO'}, "Bone preview off.")
+            return {'FINISHED'}
+
+        files = _batch_files(context, props)
+        if not files:
+            self.report({'ERROR'}, "Add a mesh file (or select a mesh) first: "
+                                   "ARP needs a mesh to export a skeleton.")
+            return {'CANCELLED'}
+
+        tmp = tempfile.mkdtemp(prefix="arantools_bones_")
+        try:
+            written = _export_mesh_files(context, props,
+                                         [("bone_preview", files[0][1])],
+                                         tmp, self.report)
+            if not written or not os.path.exists(written[0]):
+                self.report({'ERROR'}, "ARP export failed: see the console.")
+                return {'CANCELLED'}
+            exported = _fbx_bone_names(written[0])
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+        bones = arm.data.bones
+        in_rig = [n for n in exported if n in bones]
+        renamed = [n for n in exported if n not in bones]
+        keep = set(in_rig)
+        cc_missing = [b.name for b in bones if 'cc' in b.keys() and b.name not in keep]
+        deform_missing = [b.name for b in bones
+                          if b.use_deform and b.name not in keep
+                          and 'cc' not in b.keys()]
+        # Worst case: the exported meshes are weighted to a bone that isn't
+        # exported, so that part won't deform in the engine.
+        groups = {g.name for m in files[0][1] for g in m.vertex_groups}
+        weighted_missing = [n for n in deform_missing if n in groups]
+        deform_missing = [n for n in deform_missing if n not in groups]
+
+        # Snapshot what we touch so the second click restores it exactly.
+        arm[_PREVIEW_KEY] = json.dumps({
+            'collections': {c.name: c.is_visible for c in arm.data.collections_all},
+            'hide': {b.name: b.hide for b in bones},
+            'in_front': arm.show_in_front,
+        })
+        for coll in arm.data.collections_all:
+            coll.is_visible = True
+        for b in bones:
+            b.hide = b.name not in keep
+        for pb in arm.pose.bones:   # Blender 5: selection lives on pose bones
+            pb.select = pb.name in keep
+        arm.show_in_front = True
+
+        _preview_report[arm.name] = {
+            'exported': len(exported),
+            'renamed': renamed,
+            'cc_missing': cc_missing,
+            'weighted_missing': weighted_missing,
+            'deform_missing': deform_missing,
+        }
+
+        # Pose Mode so the selection highlight is visible.
+        _deselect_all(context)
+        arm.select_set(True)
+        context.view_layer.objects.active = arm
+        override = _find_view3d_override(context)
+        try:
+            if override is not None:
+                with context.temp_override(**override):
+                    bpy.ops.object.mode_set(mode='POSE')
+            else:
+                bpy.ops.object.mode_set(mode='POSE')
+        except RuntimeError:
+            pass
+
+        msg = f"{len(exported)} bones exported"
+        if weighted_missing or cc_missing:
+            msg += (f" — {len(weighted_missing)} weighted and "
+                    f"{len(cc_missing)} custom (cc) bones left out")
+        self.report({'WARNING'} if weighted_missing or cc_missing else {'INFO'}, msg)
         return {'FINISHED'}
 
 
@@ -1079,6 +1286,7 @@ classes = [
     ARANTOOLS_OT_BatchFile_Select,
     ARANTOOLS_OT_BatchAnim_TickAll,
     ARANTOOLS_OT_BatchExportAll,
+    ARANTOOLS_OT_BonePreview,
     ARANTOOLS_OT_ExpSet_AddFromSelection,
     ARANTOOLS_OT_ExpSet_Add,
     ARANTOOLS_OT_ExpSet_Remove,
