@@ -139,6 +139,26 @@ class ARANTOOLS_PG_VColFlow(PropertyGroup):
         name="Strength",
         description="How far each surface smoothing pass moves toward its neighbors' average",
         default=0.5, min=0.0, soft_max=1.0)
+    mirror: BoolProperty(
+        name="Mirror",
+        description="Also bake the curve mirrored to the other side of the mesh, "
+                    "and blend the two sides in the middle",
+        default=False, update=_debug_changed)
+    mirror_axis: EnumProperty(
+        name="Axis",
+        description="Mesh local axis the curve is mirrored across",
+        items=[('X', "X", ""), ('Y', "Y", ""), ('Z', "Z", "")],
+        default='X', update=_debug_changed)
+    mirror_offset: FloatProperty(
+        name="Center",
+        description="Where the mirror plane sits along the axis, in the mesh's local "
+                    "space. 0 = through the mesh origin",
+        default=0.0, subtype='DISTANCE', unit='LENGTH', update=_debug_changed)
+    mirror_blend: FloatProperty(
+        name="Middle Blend",
+        description="Width of the band around the mirror plane where the drawn side "
+                    "and the mirrored side cross-fade. 0 = hard seam in the middle",
+        default=0.1, min=0.0, subtype='DISTANCE', unit='LENGTH', update=_debug_changed)
     falloff: FloatProperty(
         name="Mask Falloff",
         description="Alpha fades from 1 on the curve to 0 at this distance from the "
@@ -327,19 +347,13 @@ def _ensure_color_attr(mesh, name):
 # Bake
 # ============================================================================
 
-def bake_flow(obj, samples, props):
-    """Bake the sampled splines into obj's color attribute. Returns vertex count."""
-    mesh = obj.data
-    nv = len(mesh.vertices)
-    if nv == 0:
-        return 0
-    co_l, nor_l = _mesh_arrays(mesh)
-    mw = np.array(obj.matrix_world)
-    M3 = mw[:3, :3]
-    M3_inv = np.linalg.inv(M3)
-    co_w = co_l @ M3.T + mw[:3, 3]
+_AXES = {'X': 0, 'Y': 1, 'Z': 2}
 
-    # Closest point on every spline, per vertex
+
+def _blend_splines(samples, co_w, props):
+    """Inverse-distance blend of the closest splines' tangents per vertex.
+    Returns (unnormalized world flow (n,3), distance to the closest spline (n,))."""
+    nv = len(co_w)
     S = len(samples)
     D = np.empty((S, nv))
     Tn = np.empty((S, nv, 3))
@@ -355,7 +369,6 @@ def bake_flow(obj, samples, props):
             D[si, vi] = d
         Tn[si] = T[idx]
 
-    # Inverse-distance blend of the closest K splines
     k = props.blend_lines if 0 < props.blend_lines < S else S
     if k < S:
         keep = np.argpartition(D, k - 1, axis=0)[:k]
@@ -365,9 +378,51 @@ def bake_flow(obj, samples, props):
         mask = np.ones_like(D, dtype=bool)
     W = np.where(mask, 1.0 / (np.power(D, props.blend_power) + 1e-12), 0.0)
     nearest = np.argmin(D, axis=0)
-    flow_w = np.einsum('sv,svk->vk', W, Tn)
-    weak = np.linalg.norm(flow_w, axis=1) < 1e-9  # opposite lines cancelled
-    flow_w[weak] = Tn[nearest[weak], np.nonzero(weak)[0]]
+    flow = np.einsum('sv,svk->vk', W, Tn)
+    weak = np.linalg.norm(flow, axis=1) < 1e-9  # opposite lines cancelled
+    flow[weak] = Tn[nearest[weak], np.nonzero(weak)[0]]
+    return flow, D.min(axis=0)
+
+
+def bake_flow(obj, samples, props):
+    """Bake the sampled splines into obj's color attribute. Returns vertex count."""
+    mesh = obj.data
+    nv = len(mesh.vertices)
+    if nv == 0:
+        return 0
+    co_l, nor_l = _mesh_arrays(mesh)
+    mw = np.array(obj.matrix_world)
+    M3 = mw[:3, :3]
+    M3_inv = np.linalg.inv(M3)
+    co_w = co_l @ M3.T + mw[:3, 3]
+
+    flow_w, dmin = _blend_splines(samples, co_w, props)
+
+    if props.mirror:
+        # Mirror the splines across the mesh's local plane, bake that side too,
+        # then cross-fade the two sides over the middle band.
+        ax = _AXES[props.mirror_axis]
+        c = props.mirror_offset
+        m_samples = []
+        side = 0.0
+        for P, T in samples:
+            P_l = (P - mw[:3, 3]) @ M3_inv.T
+            T_l = T @ M3_inv.T
+            side += np.sum(P_l[:, ax] - c)
+            P_l[:, ax] = 2.0 * c - P_l[:, ax]
+            T_l[:, ax] = -T_l[:, ax]
+            m_samples.append((P_l @ M3.T + mw[:3, 3], _normalize(T_l @ M3.T)))
+        flow_m, dmin_m = _blend_splines(m_samples, co_w, props)
+        s = (co_l[:, ax] - c) * (1.0 if side >= 0.0 else -1.0)  # + = drawn side
+        half = props.mirror_blend * 0.5
+        if half > 0.0:
+            f = np.clip((s + half) / (2.0 * half), 0.0, 1.0)
+            f = f * f * (3.0 - 2.0 * f)  # smoothstep
+        else:
+            f = (s >= 0.0).astype(np.float64)
+        f = f[:, None]
+        flow_w = _normalize(flow_w) * f + _normalize(flow_m) * (1.0 - f)
+        dmin = dmin * f[:, 0] + dmin_m * (1.0 - f[:, 0])
 
     # Work in local space from here on
     flow = flow_w @ M3_inv.T
@@ -410,7 +465,7 @@ def bake_flow(obj, samples, props):
     else:
         col[:, 0:3] = flow * 0.5 + 0.5
     if props.falloff > 0.0:
-        col[:, 3] = np.clip(1.0 - D.min(axis=0) / props.falloff, 0.0, 1.0)
+        col[:, 3] = np.clip(1.0 - dmin / props.falloff, 0.0, 1.0)
     else:
         col[:, 3] = 1.0
 
@@ -635,6 +690,32 @@ def _arrow_lines(data, mw, props, t):
     return pos.astype(np.float32), rgba.astype(np.float32)
 
 
+def _mirror_plane_lines(obj, props):
+    """Outline of the mirror plane (bright) and the blend band edges (dim),
+    sized to the mesh's local bounding box."""
+    ax = _AXES[props.mirror_axis]
+    a, b = [i for i in range(3) if i != ax]
+    bb = np.array(obj.bound_box)
+    lo, hi = bb.min(axis=0), bb.max(axis=0)
+    half = props.mirror_blend * 0.5
+    mw = np.array(obj.matrix_world)
+    pos, rgba = [], []
+    for v, color in ((props.mirror_offset, (1.0, 1.0, 1.0, 0.9)),
+                     (props.mirror_offset - half, (1.0, 1.0, 1.0, 0.35)),
+                     (props.mirror_offset + half, (1.0, 1.0, 1.0, 0.35))):
+        corners = []
+        for ca, cb in ((lo[a], lo[b]), (hi[a], lo[b]), (hi[a], hi[b]), (lo[a], hi[b])):
+            p = np.zeros(3)
+            p[ax], p[a], p[b] = v, ca, cb
+            corners.append(mw[:3, :3] @ p + mw[:3, 3])
+        for i in range(4):
+            pos += [corners[i], corners[(i + 1) % 4]]
+            rgba += [color, color]
+        if half <= 0.0:
+            break
+    return np.array(pos, dtype=np.float32), np.array(rgba, dtype=np.float32)
+
+
 def _draw_flow():
     try:
         context = bpy.context
@@ -663,6 +744,15 @@ def _draw_flow():
             pos, rgba = _arrow_lines(data, obj.matrix_world, props, t)
             batch = batch_for_shader(shader, 'LINES', {"pos": pos, "color": rgba})
             batch.draw(shader)
+        if props.mirror:
+            gpu.state.depth_test_set('ALWAYS')
+            for item in props.meshes:
+                obj = item.obj
+                if obj is None or not item.enabled or not obj.visible_get():
+                    continue
+                pos, rgba = _mirror_plane_lines(obj, props)
+                batch = batch_for_shader(shader, 'LINES', {"pos": pos, "color": rgba})
+                batch.draw(shader)
         gpu.state.depth_test_set('NONE')
         gpu.state.blend_set('NONE')
     except Exception as e:
@@ -778,6 +868,19 @@ def draw_vcol_flow_ui(layout, context):
     col.prop(props, 'surface_smooth')
     col.prop(props, 'surface_smooth_strength', text="Smooth Strength")
     col.prop(props, 'falloff')
+    col.separator()
+
+    mbox = col.box()
+    mcol = mbox.column(align=True)
+    mcol.prop(props, 'mirror', icon='MOD_MIRROR')
+    sub = mcol.column(align=True)
+    sub.active = props.mirror
+    row = sub.row(align=True)
+    row.prop(props, 'mirror_axis', expand=True)
+    sub.prop(props, 'mirror_offset')
+    sub.prop(props, 'mirror_blend')
+    if props.mirror:
+        sub.label(text="Shown in Show Flow", icon='INFO')
     col.separator()
 
     row = col.row(align=True)
