@@ -1,0 +1,745 @@
+"""Data Bake — bake authored data into mesh attributes.
+
+Vertex Color Flow
+-----------------
+Draw a Curve object (any number of splines) over a mesh to describe a flow.
+The bake finds, for every vertex, the closest point on each spline, blends
+the spline tangents by inverse distance, projects the result onto the
+surface, smooths it across the mesh, and writes it into a color attribute:
+
+  Object space   RGB = local direction * 0.5 + 0.5       (A = mask)
+  Tangent space  RG  = (dot T, dot B) * 0.5 + 0.5, B=0.5 (A = mask)
+
+The debug overlay draws moving arrows decoded from the COLOR ATTRIBUTE, not
+from the curve, so it also shows hand-painted fixes and exactly what the
+shader will read. The encoding used is stored on the mesh as
+mesh["arantools_flow"] so the overlay can decode it.
+"""
+
+import math
+import time
+
+import bpy
+import bmesh
+import gpu
+import numpy as np
+from bpy.app.handlers import persistent
+from bpy.props import (BoolProperty, EnumProperty, FloatProperty,
+                       FloatVectorProperty, IntProperty, PointerProperty,
+                       StringProperty)
+from bpy.types import Operator, PropertyGroup
+from gpu_extras.batch import batch_for_shader
+from mathutils import Vector, geometry
+from mathutils.kdtree import KDTree
+
+_META_KEY = "arantools_flow"
+_DRAW_NS_KEY = "arantools_flow_draw_handler"
+_DEPS_NS_KEY = "arantools_flow_depsgraph_handler"
+
+# object name -> decoded data for the overlay (local space)
+_flow_cache = {}
+
+
+# ============================================================================
+# Settings
+# ============================================================================
+
+def _debug_toggled(self, context):
+    _flow_cache.clear()
+    if self.show_debug and not bpy.app.timers.is_registered(_redraw_timer):
+        bpy.app.timers.register(_redraw_timer)
+    _tag_view3d_redraw()
+
+
+def _debug_changed(self, context):
+    _flow_cache.clear()
+    _tag_view3d_redraw()
+
+
+class ARANTOOLS_PG_VColFlow(PropertyGroup):
+    # ── Bake ──────────────────────────────────────────────────────────────
+    attribute: StringProperty(
+        name="Attribute",
+        description="Color attribute (vertex color) the flow is written to. "
+                    "Created as a per-vertex Float Color attribute. Export the "
+                    "FBX with linear vertex colors so the values reach the "
+                    "engine untouched",
+        default="Flow")
+    space: EnumProperty(
+        name="Space",
+        description="How the direction is encoded in the color",
+        items=[
+            ('OBJECT',  "Object",  "RGB = direction in the mesh's local space (x0.5 + 0.5)"),
+            ('TANGENT', "Tangent", "RG = direction along the UV tangent / bitangent (x0.5 + 0.5), "
+                                   "like a flow map. Needs a UV map"),
+        ],
+        default='OBJECT')
+    uv_map: StringProperty(
+        name="UV Map",
+        description="UV map that defines the tangent frame. Empty = the active UV map",
+        default="")
+    reverse: BoolProperty(
+        name="Reverse",
+        description="Flip the flow, as if every spline was drawn the other way",
+        default=False)
+    sample_spacing: FloatProperty(
+        name="Sample Spacing",
+        description="Distance between samples taken along the curve. "
+                    "0 = automatic (1/1000 of the mesh size)",
+        default=0.0, min=0.0, subtype='DISTANCE', unit='LENGTH')
+    curve_smooth: IntProperty(
+        name="Curve Smoothing",
+        description="Smoothing passes on the tangents along each spline before baking. "
+                    "Rounds off kinks between straight segments",
+        default=10, min=0)
+    blend_lines: IntProperty(
+        name="Blend Lines",
+        description="How many of the closest splines each vertex blends between. "
+                    "0 = all of them. 1 = only the closest one (hard borders)",
+        default=3, min=0)
+    blend_power: FloatProperty(
+        name="Blend Power",
+        description="Inverse-distance power. Higher = each spline dominates its "
+                    "own neighborhood, lower = broader, softer blends",
+        default=2.0, min=0.0)
+    project: BoolProperty(
+        name="Follow Surface",
+        description="Remove the part of the direction that points out of the surface, "
+                    "so the flow slides along the mesh",
+        default=True)
+    surface_smooth: IntProperty(
+        name="Surface Smoothing",
+        description="Smoothing passes of the baked direction across connected vertices",
+        default=5, min=0)
+    surface_smooth_strength: FloatProperty(
+        name="Strength",
+        description="How far each surface smoothing pass moves toward its neighbors' average",
+        default=0.5, min=0.0, soft_max=1.0)
+    falloff: FloatProperty(
+        name="Mask Falloff",
+        description="Alpha fades from 1 on the curve to 0 at this distance from the "
+                    "closest spline, as a strength mask. 0 = alpha is always 1",
+        default=0.0, min=0.0, subtype='DISTANCE', unit='LENGTH')
+
+    # ── Debug view ────────────────────────────────────────────────────────
+    show_debug: BoolProperty(
+        name="Show Flow",
+        description="Draw moving arrows decoded from the flow color attribute "
+                    "on every visible mesh that has one",
+        default=False, update=_debug_toggled)
+    arrow_count: IntProperty(
+        name="Arrows",
+        description="Number of arrows drawn per mesh (vertices are picked evenly at random)",
+        default=1500, min=1, update=_debug_changed)
+    arrow_size: FloatProperty(
+        name="Arrow Size",
+        description="Arrow length. 0 = automatic (from the mesh size and arrow count)",
+        default=0.0, min=0.0, subtype='DISTANCE', unit='LENGTH')
+    arrow_speed: FloatProperty(
+        name="Speed",
+        description="Arrow travel cycles per second. 0 = frozen",
+        default=0.6)
+    arrow_width: FloatProperty(
+        name="Line Width",
+        description="Arrow line width in pixels",
+        default=2.0, min=0.0)
+    color_mode: EnumProperty(
+        name="Color",
+        items=[
+            ('FLOW',  "Flow Color", "Arrows use the baked vertex color"),
+            ('SOLID', "Solid",      "Arrows use one color"),
+        ],
+        default='FLOW')
+    solid_color: FloatVectorProperty(
+        name="Arrow Color", subtype='COLOR', size=3,
+        default=(1.0, 0.85, 0.1), min=0.0, max=1.0)
+    use_xray: BoolProperty(
+        name="X-Ray",
+        description="Draw arrows through the mesh",
+        default=False)
+
+
+# ============================================================================
+# Curve sampling
+# ============================================================================
+
+def _spline_points_world(spline, mw):
+    """Polyline of one spline in world space, plus whether it is cyclic."""
+    pts = []
+    if spline.type == 'BEZIER':
+        bps = spline.bezier_points
+        n = len(bps)
+        res = max(2, spline.resolution_u + 1)
+        segs = n if spline.use_cyclic_u else n - 1
+        for i in range(segs):
+            a, b = bps[i], bps[(i + 1) % n]
+            seg = geometry.interpolate_bezier(a.co, a.handle_right,
+                                              b.handle_left, b.co, res)
+            pts.extend(seg if i == 0 else seg[1:])
+        if spline.use_cyclic_u and len(pts) > 1:
+            pts.pop()  # last == first
+    else:
+        # POLY / NURBS: the control polygon (NURBS is approximated by it)
+        pts = [p.co.xyz for p in spline.points]
+    return [mw @ Vector(p) for p in pts], spline.use_cyclic_u
+
+
+def _resample(points, cyclic, spacing):
+    """Uniform arc-length resample. Returns (P (n,3), T (n,3)) or None."""
+    P = np.array([p[:] for p in points], dtype=np.float64)
+    if cyclic:
+        P = np.vstack([P, P[:1]])
+    if len(P) < 2:
+        return None
+    seg = np.linalg.norm(np.diff(P, axis=0), axis=1)
+    s = np.concatenate([[0.0], np.cumsum(seg)])
+    total = s[-1]
+    if total <= 1e-9:
+        return None
+    n = max(2, int(math.ceil(total / spacing)) + 1)
+    u = np.linspace(0.0, total, n)
+    R = np.column_stack([np.interp(u, s, P[:, k]) for k in range(3)])
+    if cyclic:
+        R = R[:-1]
+        T = np.roll(R, -1, axis=0) - np.roll(R, 1, axis=0)
+    else:
+        T = np.gradient(R, axis=0)
+    return R, T
+
+
+def _smooth_along(T, cyclic, passes):
+    for _ in range(passes):
+        if cyclic:
+            T = 0.25 * np.roll(T, 1, axis=0) + 0.5 * T + 0.25 * np.roll(T, -1, axis=0)
+        else:
+            Tp = np.vstack([T[:1], T[:-1]])
+            Tn = np.vstack([T[1:], T[-1:]])
+            T = 0.25 * Tp + 0.5 * T + 0.25 * Tn
+    return T
+
+
+def _normalize(V):
+    L = np.linalg.norm(V, axis=-1, keepdims=True)
+    return V / np.maximum(L, 1e-12)
+
+
+def _sample_curves(curves, spacing, smooth_passes, reverse):
+    """[(P world (n,3), T world unit (n,3))] for every spline of every curve."""
+    out = []
+    for cu in curves:
+        mw = cu.matrix_world
+        for spline in cu.data.splines:
+            pts, cyclic = _spline_points_world(spline, mw)
+            r = _resample(pts, cyclic, spacing)
+            if r is None:
+                continue
+            P, T = r
+            T = _normalize(_smooth_along(_normalize(T), cyclic, smooth_passes))
+            if reverse:
+                T = -T
+            out.append((P, T))
+    return out
+
+
+# ============================================================================
+# Mesh helpers
+# ============================================================================
+
+def _mesh_arrays(mesh):
+    n = len(mesh.vertices)
+    co = np.empty(n * 3, dtype=np.float64)
+    mesh.vertices.foreach_get('co', co)
+    nor = np.empty(n * 3, dtype=np.float64)
+    mesh.vertex_normals.foreach_get('vector', nor)
+    return co.reshape(n, 3), nor.reshape(n, 3)
+
+
+def _tangent_frames(mesh, uv_name):
+    """Per-vertex (T, B) in local space from the UV map, or None (no UVs)."""
+    uv = mesh.uv_layers.get(uv_name) if uv_name else mesh.uv_layers.active
+    if uv is None:
+        return None
+    # MikkTSpace needs tris/quads: work on a triangulated copy (same vertices)
+    tmp = mesh.copy()
+    try:
+        if any(len(p.vertices) > 4 for p in tmp.polygons):
+            bm = bmesh.new()
+            bm.from_mesh(tmp)
+            bmesh.ops.triangulate(bm, faces=bm.faces[:])
+            bm.to_mesh(tmp)
+            bm.free()
+        tmp.calc_tangents(uvmap=uv.name)
+        nl = len(tmp.loops)
+        vi = np.empty(nl, dtype=np.int64)
+        tmp.loops.foreach_get('vertex_index', vi)
+        lt = np.empty(nl * 3, dtype=np.float64)
+        tmp.loops.foreach_get('tangent', lt)
+        sg = np.empty(nl, dtype=np.float64)
+        tmp.loops.foreach_get('bitangent_sign', sg)
+    finally:
+        bpy.data.meshes.remove(tmp)
+    nv = len(mesh.vertices)
+    T = np.zeros((nv, 3))
+    np.add.at(T, vi, lt.reshape(nl, 3))
+    S = np.zeros(nv)
+    np.add.at(S, vi, sg)
+    _, N = _mesh_arrays(mesh)
+    T = _normalize(T - N * np.sum(T * N, axis=1, keepdims=True))
+    B = np.cross(N, T) * np.where(S < 0, -1.0, 1.0)[:, None]
+    return T, B
+
+
+def _ensure_color_attr(mesh, name):
+    attr = mesh.color_attributes.get(name)
+    if attr is not None and (attr.domain != 'POINT' or attr.data_type != 'FLOAT_COLOR'):
+        mesh.color_attributes.remove(attr)
+        attr = None
+    if attr is None:
+        attr = mesh.color_attributes.new(name, 'FLOAT_COLOR', 'POINT')
+    return attr
+
+
+# ============================================================================
+# Bake
+# ============================================================================
+
+def bake_flow(obj, samples, props):
+    """Bake the sampled splines into obj's color attribute. Returns vertex count."""
+    mesh = obj.data
+    nv = len(mesh.vertices)
+    if nv == 0:
+        return 0
+    co_l, nor_l = _mesh_arrays(mesh)
+    mw = np.array(obj.matrix_world)
+    M3 = mw[:3, :3]
+    M3_inv = np.linalg.inv(M3)
+    co_w = co_l @ M3.T + mw[:3, 3]
+
+    # Closest point on every spline, per vertex
+    S = len(samples)
+    D = np.empty((S, nv))
+    Tn = np.empty((S, nv, 3))
+    for si, (P, T) in enumerate(samples):
+        kd = KDTree(len(P))
+        for i, p in enumerate(P):
+            kd.insert(p, i)
+        kd.balance()
+        idx = np.empty(nv, dtype=np.int64)
+        for vi in range(nv):
+            _, i, d = kd.find(co_w[vi])
+            idx[vi] = i
+            D[si, vi] = d
+        Tn[si] = T[idx]
+
+    # Inverse-distance blend of the closest K splines
+    k = props.blend_lines if 0 < props.blend_lines < S else S
+    if k < S:
+        keep = np.argpartition(D, k - 1, axis=0)[:k]
+        mask = np.zeros_like(D, dtype=bool)
+        np.put_along_axis(mask, keep, True, axis=0)
+    else:
+        mask = np.ones_like(D, dtype=bool)
+    W = np.where(mask, 1.0 / (np.power(D, props.blend_power) + 1e-12), 0.0)
+    nearest = np.argmin(D, axis=0)
+    flow_w = np.einsum('sv,svk->vk', W, Tn)
+    weak = np.linalg.norm(flow_w, axis=1) < 1e-9  # opposite lines cancelled
+    flow_w[weak] = Tn[nearest[weak], np.nonzero(weak)[0]]
+
+    # Work in local space from here on
+    flow = flow_w @ M3_inv.T
+    N = nor_l
+
+    def project(F):
+        if not props.project:
+            return _normalize(F)
+        Fp = F - N * np.sum(F * N, axis=1, keepdims=True)
+        bad = np.linalg.norm(Fp, axis=1) < 1e-6
+        Fp[bad] = F[bad]
+        return _normalize(Fp)
+
+    flow = project(flow)
+
+    if props.surface_smooth > 0 and len(mesh.edges):
+        ev = np.empty(len(mesh.edges) * 2, dtype=np.int64)
+        mesh.edges.foreach_get('vertices', ev)
+        e0, e1 = ev[0::2], ev[1::2]
+        deg = np.bincount(ev, minlength=nv).astype(np.float64)[:, None]
+        s = props.surface_smooth_strength
+        for _ in range(props.surface_smooth):
+            acc = np.zeros_like(flow)
+            np.add.at(acc, e0, flow[e1])
+            np.add.at(acc, e1, flow[e0])
+            avg = np.where(deg > 0, acc / np.maximum(deg, 1.0), flow)
+            flow = project(flow + (avg - flow) * s)
+
+    # Encode
+    col = np.empty((nv, 4))
+    if props.space == 'TANGENT':
+        frames = _tangent_frames(mesh, props.uv_map)
+        if frames is None:
+            raise RuntimeError(f"'{obj.name}' has no UV map for tangent space")
+        T, B = frames
+        xy = np.column_stack([np.sum(flow * T, axis=1), np.sum(flow * B, axis=1)])
+        xy = _normalize(xy)
+        col[:, 0:2] = xy * 0.5 + 0.5
+        col[:, 2] = 0.5
+    else:
+        col[:, 0:3] = flow * 0.5 + 0.5
+    if props.falloff > 0.0:
+        col[:, 3] = np.clip(1.0 - D.min(axis=0) / props.falloff, 0.0, 1.0)
+    else:
+        col[:, 3] = 1.0
+
+    attr = _ensure_color_attr(mesh, props.attribute)
+    attr.data.foreach_set('color', col.astype(np.float32).ravel())
+    mesh.color_attributes.active_color = attr
+    mesh[_META_KEY] = {"attribute": props.attribute, "space": props.space,
+                       "uv": props.uv_map}
+    mesh.update()
+    _flow_cache.pop(obj.name, None)
+    return nv
+
+
+def _bbox_diag_world(obj):
+    pts = [obj.matrix_world @ Vector(c) for c in obj.bound_box]
+    lo = Vector((min(p.x for p in pts), min(p.y for p in pts), min(p.z for p in pts)))
+    hi = Vector((max(p.x for p in pts), max(p.y for p in pts), max(p.z for p in pts)))
+    return (hi - lo).length
+
+
+def _flow_inputs(context):
+    sel = context.selected_objects
+    curves = [o for o in sel if o.type == 'CURVE']
+    meshes = [o for o in sel if o.type == 'MESH']
+    return curves, meshes
+
+
+class ARANTOOLS_OT_BakeVColFlow(Operator):
+    """Bake the tangents of the selected curve(s) into a vertex color attribute
+    on the selected mesh(es)"""
+    bl_idname = "arantools.bake_vcol_flow"
+    bl_label = "Bake Flow"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        curves, meshes = _flow_inputs(context)
+        return bool(curves) and bool(meshes)
+
+    def execute(self, context):
+        props = context.scene.arantools_vcol_flow
+        curves, meshes = _flow_inputs(context)
+        prev_mode = context.mode
+        if context.object is not None and context.object.mode != 'OBJECT':
+            bpy.ops.object.mode_set(mode='OBJECT')
+
+        t0 = time.perf_counter()
+        total = 0
+        for obj in meshes:
+            spacing = props.sample_spacing or max(_bbox_diag_world(obj) / 1000.0, 1e-5)
+            samples = _sample_curves(curves, spacing, props.curve_smooth, props.reverse)
+            if not samples:
+                self.report({'ERROR'}, "The selected curve(s) have no usable splines")
+                return {'CANCELLED'}
+            try:
+                total += bake_flow(obj, samples, props)
+            except RuntimeError as e:
+                self.report({'ERROR'}, str(e))
+                return {'CANCELLED'}
+
+        if prev_mode == 'PAINT_VERTEX' and context.object.type == 'MESH':
+            bpy.ops.object.mode_set(mode='VERTEX_PAINT')
+        self.report({'INFO'},
+                    f"Baked flow into '{props.attribute}' on {len(meshes)} mesh(es), "
+                    f"{total} vertices ({time.perf_counter() - t0:.2f}s)")
+        _tag_view3d_redraw()
+        return {'FINISHED'}
+
+
+# ============================================================================
+# Debug overlay — decodes the COLOR ATTRIBUTE, never the curve
+# ============================================================================
+
+def _decode(obj, props):
+    """Local-space positions/normals/directions/colors for a subset of vertices."""
+    mesh = obj.data
+    meta = mesh.get(_META_KEY)
+    name = meta.get("attribute", props.attribute) if meta else props.attribute
+    space = meta.get("space", 'OBJECT') if meta else props.space
+    uv = meta.get("uv", "") if meta else props.uv_map
+    attr = mesh.color_attributes.get(name)
+    nv = len(mesh.vertices)
+    if attr is None or nv == 0:
+        return None
+
+    col = np.empty(len(attr.data) * 4, dtype=np.float64)
+    attr.data.foreach_get('color', col)
+    col = col.reshape(-1, 4)
+    if attr.domain == 'CORNER':  # hand-converted attribute: average per vertex
+        vi = np.empty(len(mesh.loops), dtype=np.int64)
+        mesh.loops.foreach_get('vertex_index', vi)
+        acc = np.zeros((nv, 4))
+        np.add.at(acc, vi, col)
+        col = acc / np.maximum(np.bincount(vi, minlength=nv), 1)[:, None]
+
+    rng = np.random.default_rng(1)
+    pick = np.sort(rng.permutation(nv)[:min(nv, props.arrow_count)])
+    co, nor = _mesh_arrays(mesh)
+    c = col[pick]
+    if space == 'TANGENT':
+        frames = _tangent_frames(mesh, uv)
+        if frames is None:
+            return None
+        T, B = frames
+        x = c[:, 0:1] * 2.0 - 1.0
+        y = c[:, 1:2] * 2.0 - 1.0
+        d = x * T[pick] + y * B[pick]
+    else:
+        d = c[:, 0:3] * 2.0 - 1.0
+    valid = np.linalg.norm(d, axis=1) > 1e-4
+    pick, d, c = pick[valid], _normalize(d[valid]), c[valid]
+    return {
+        "co": co[pick], "nor": nor[pick], "dir": d,
+        "rgb": np.clip(c[:, 0:3], 0.0, 1.0), "alpha": np.clip(c[:, 3], 0.0, 1.0),
+        "phase": rng.random(len(pick)),
+        "diag": _bbox_diag_world(obj),
+    }
+
+
+def _has_flow(obj, props):
+    if obj.type != 'MESH':
+        return False
+    meta = obj.data.get(_META_KEY)
+    name = meta.get("attribute", props.attribute) if meta else props.attribute
+    return obj.data.color_attributes.get(name) is not None
+
+
+def _arrow_lines(data, mw, props, t):
+    M3 = np.array(mw)[:3, :3]
+    off = np.array(mw)[:3, 3]
+    p = data["co"] @ M3.T + off
+    d = _normalize(data["dir"] @ M3.T)
+    n = _normalize(data["nor"] @ np.linalg.inv(M3))
+    n_arrows = max(len(p), 1)
+    size = props.arrow_size or data["diag"] * 0.9 / math.sqrt(n_arrows)
+
+    u = np.mod(t * props.arrow_speed + data["phase"], 1.0)[:, None]
+    fade = np.sin(u * math.pi)                    # fade in, fade out
+    center = p + n * size * 0.08 + d * size * (u - 0.5) * 1.5
+    tip = center + d * size * 0.5
+    tail = center - d * size * 0.5
+    side = _normalize(np.cross(n, d))
+    back = tip - d * size * 0.35
+    wing_a = back + side * size * 0.22
+    wing_b = back - side * size * 0.22
+
+    # 3 segments per arrow: tail-tip, tip-wing_a, tip-wing_b
+    pos = np.stack([tail, tip, tip, wing_a, tip, wing_b], axis=1).reshape(-1, 3)
+    if props.color_mode == 'SOLID':
+        rgb = np.broadcast_to(np.array(props.solid_color), (len(p), 3))
+    else:
+        rgb = data["rgb"]
+    a = (fade[:, 0] * np.maximum(data["alpha"], 0.15))[:, None]
+    rgba = np.repeat(np.hstack([rgb, a]), 6, axis=0)
+    return pos.astype(np.float32), rgba.astype(np.float32)
+
+
+def _draw_flow():
+    try:
+        context = bpy.context
+        props = getattr(context.scene, 'arantools_vcol_flow', None)
+        if props is None or not props.show_debug:
+            return
+        t = time.perf_counter()
+        shader = gpu.shader.from_builtin('POLYLINE_SMOOTH_COLOR')
+        region = context.region
+        gpu.state.blend_set('ALPHA')
+        gpu.state.depth_test_set('ALWAYS' if props.use_xray else 'LESS_EQUAL')
+        gpu.state.depth_mask_set(False)
+        shader.uniform_float("viewportSize", (region.width, region.height))
+        shader.uniform_float("lineWidth", props.arrow_width)
+        for obj in context.visible_objects:
+            if not _has_flow(obj, props):
+                continue
+            data = _flow_cache.get(obj.name)
+            if data is None:
+                data = _decode(obj, props)
+                if data is None:
+                    continue
+                _flow_cache[obj.name] = data
+            if len(data["co"]) == 0:
+                continue
+            pos, rgba = _arrow_lines(data, obj.matrix_world, props, t)
+            batch = batch_for_shader(shader, 'LINES', {"pos": pos, "color": rgba})
+            batch.draw(shader)
+        gpu.state.depth_test_set('NONE')
+        gpu.state.blend_set('NONE')
+    except Exception as e:
+        print(f"[AranTools flow overlay] {e}")
+
+
+def _tag_view3d_redraw():
+    wm = getattr(bpy.context, "window_manager", None)
+    if wm is None:
+        return
+    for win in wm.windows:
+        for area in win.screen.areas:
+            if area.type == 'VIEW_3D':
+                area.tag_redraw()
+
+
+def _redraw_timer():
+    try:
+        if not any(getattr(sc, 'arantools_vcol_flow', None) is not None
+                   and sc.arantools_vcol_flow.show_debug for sc in bpy.data.scenes):
+            return None
+    except Exception:
+        return None
+    _tag_view3d_redraw()
+    return 1.0 / 30.0
+
+
+@persistent
+def _on_depsgraph_update(scene, depsgraph):
+    if not _flow_cache:
+        return
+    for upd in depsgraph.updates:
+        if upd.is_updated_geometry and isinstance(upd.id, bpy.types.Object):
+            _flow_cache.pop(upd.id.name, None)
+        elif isinstance(upd.id, bpy.types.Mesh):
+            # Mesh data changed (vertex paint, attribute edit): drop its users
+            for name in [n for n in _flow_cache
+                         if (o := bpy.data.objects.get(n)) is None or o.data == upd.id.original]:
+                _flow_cache.pop(name, None)
+
+
+def _handlers_unregister():
+    ns = bpy.app.driver_namespace
+    old = ns.get(_DRAW_NS_KEY)
+    if old is not None:
+        try:
+            bpy.types.SpaceView3D.draw_handler_remove(old, 'WINDOW')
+        except Exception:
+            pass
+        ns[_DRAW_NS_KEY] = None
+    for h in list(bpy.app.handlers.depsgraph_update_post):
+        if getattr(h, "__name__", "") == _on_depsgraph_update.__name__:
+            bpy.app.handlers.depsgraph_update_post.remove(h)
+
+
+def _handlers_register():
+    # Clear a possibly-stale handler first (survives module reload).
+    _handlers_unregister()
+    ns = bpy.app.driver_namespace
+    ns[_DRAW_NS_KEY] = bpy.types.SpaceView3D.draw_handler_add(
+        _draw_flow, (), 'WINDOW', 'POST_VIEW')
+    bpy.app.handlers.depsgraph_update_post.append(_on_depsgraph_update)
+
+
+# ============================================================================
+# UI
+# ============================================================================
+
+def draw_vcol_flow_ui(layout, context):
+    props = context.scene.arantools_vcol_flow
+    curves, meshes = _flow_inputs(context)
+
+    col = layout.column(align=True)
+    box = col.box()
+    sub = box.column(align=True)
+    if curves:
+        n_splines = sum(len(c.data.splines) for c in curves)
+        sub.label(text=f"Curve: {', '.join(c.name for c in curves)}  ({n_splines} lines)",
+                  icon='CURVE_DATA')
+    else:
+        sub.label(text="Select the flow curve", icon='ERROR')
+    if meshes:
+        sub.label(text=f"Mesh: {', '.join(m.name for m in meshes)}", icon='MESH_DATA')
+    else:
+        sub.label(text="Select the mesh too", icon='ERROR')
+    col.separator()
+
+    col.prop(props, 'attribute')
+    row = col.row(align=True)
+    row.prop(props, 'space', expand=True)
+    if props.space == 'TANGENT':
+        target = context.active_object if context.active_object in meshes else (
+            meshes[0] if meshes else None)
+        if target is not None:
+            col.prop_search(props, 'uv_map', target.data, 'uv_layers', text="UV Map")
+        else:
+            col.prop(props, 'uv_map')
+    col.prop(props, 'reverse')
+    col.separator()
+
+    col.label(text="Curve:", icon='CURVE_BEZCURVE')
+    col.prop(props, 'curve_smooth')
+    col.prop(props, 'sample_spacing')
+    col.separator()
+
+    col.label(text="Blend:", icon='MOD_SMOOTH')
+    col.prop(props, 'blend_lines')
+    col.prop(props, 'blend_power')
+    col.prop(props, 'project')
+    row = col.row(align=True)
+    row.prop(props, 'surface_smooth', text="Surface Smoothing")
+    row.prop(props, 'surface_smooth_strength', text="Strength")
+    col.prop(props, 'falloff')
+    col.separator()
+
+    row = col.row(align=True)
+    row.scale_y = 1.4
+    row.operator("arantools.bake_vcol_flow", icon='GROUP_VCOL')
+    col.separator()
+
+    # ── Debug view ────────────────────────────────────────────────────────
+    dbox = col.box()
+    row = dbox.row(align=True)
+    row.prop(props, 'show_debug', toggle=True,
+             icon='HIDE_OFF' if props.show_debug else 'HIDE_ON')
+    d = dbox.column(align=True)
+    d.label(text="Reads the vertex color, not the curve", icon='INFO')
+    d.prop(props, 'arrow_count')
+    d.prop(props, 'arrow_size')
+    row = d.row(align=True)
+    row.prop(props, 'arrow_speed')
+    row.prop(props, 'arrow_width')
+    row = d.row(align=True)
+    row.prop(props, 'color_mode', text="")
+    if props.color_mode == 'SOLID':
+        row.prop(props, 'solid_color', text="")
+    d.prop(props, 'use_xray')
+
+
+# ============================================================================
+# Registration
+# ============================================================================
+
+classes = (
+    ARANTOOLS_PG_VColFlow,
+    ARANTOOLS_OT_BakeVColFlow,
+)
+
+
+def register():
+    for cls in classes:
+        bpy.utils.register_class(cls)
+    bpy.types.Scene.arantools_vcol_flow = PointerProperty(type=ARANTOOLS_PG_VColFlow)
+    _handlers_register()
+    _flow_cache.clear()
+    if not bpy.app.timers.is_registered(_redraw_timer):
+        bpy.app.timers.register(_redraw_timer, first_interval=0.5)
+
+
+def unregister():
+    _handlers_unregister()
+    if bpy.app.timers.is_registered(_redraw_timer):
+        bpy.app.timers.unregister(_redraw_timer)
+    _flow_cache.clear()
+    if hasattr(bpy.types.Scene, 'arantools_vcol_flow'):
+        del bpy.types.Scene.arantools_vcol_flow
+    for cls in reversed(classes):
+        try:
+            bpy.utils.unregister_class(cls)
+        except Exception:
+            pass

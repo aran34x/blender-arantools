@@ -32,6 +32,7 @@ from . import tree_blend_geonode
 from . import tree_rings
 from . import tree_retopo
 from . import primitive_buildings
+from . import data_bake
 import importlib as _importlib
 from . import feather_cards
 _importlib.reload(feather_cards)
@@ -140,6 +141,7 @@ _TOOL_REGISTRY = [
     ('primitive_buildings', 'Primitive Buildings Tool', 'Takes selected meshes, duplicates, joins, Smart UV projects, rotates islands to align wood grain to longest 3D bounding box edge, and separates UVs into quadrants by material', 'EXTRAS', 'MESH_CUBE', '_draw_t_primitive_buildings', False),
     ('tree_retopo',    'Branch Retopo (Sweep)',  'Auto-retopologise an organic branch/tree sculpt into clean quad cylinders with cylinder UVs. Detect an editable centerline skeleton (finds the cylinders / branch splits), then generate surface-fitted rings with smooth junctions. SpeedTree-style clean cage; fine bark detail goes to the Normal Map Baker', 'EXTRAS', 'MESH_CYLINDER', '_draw_t_tree_retopo', False),
     ('feather_cards',  'Feather Object Generator', 'Author feathers as an edge-only mesh with per-edge mesh selection & direction and per-vertex radius, tilt, and smoothing metadata — generated in pure Python without Geometry Nodes', 'HAIRCARDS', 'STRANDS', '_draw_t_feather_cards', False),
+    ('vcol_flow',      'Vertex Color Flow',      'Bake the tangents of a drawn curve (one or many splines) into a vertex color on a mesh, as a flow direction. Smoothable, with a moving-arrow debug view that reads the vertex color', 'DATABAKE', 'GROUP_VCOL', '_draw_t_vcol_flow', False),
 ]
 
 # Only collapsible (non-small) tools need a BoolProperty
@@ -190,6 +192,7 @@ class ARANTOOLS_PT_main(Panel):
             'ANIMATION':    ('Animation',    'ANIM'),
             'TREE':         ('Tree Tools',   'OUTLINER_OB_CURVES'),
             'EXTRAS':       ('Extras',       'PLUS'),
+            'DATABAKE':     ('Data Bake',    'GROUP_VCOL'),
         }
         tab_name, tab_icon = tab_info[scene.arantools_active_tab]
         layout.label(text=tab_name, icon=tab_icon)
@@ -213,6 +216,7 @@ class ARANTOOLS_PT_main(Panel):
             ('ANIMATION',    'ANIM',              'COLORSET_05_VEC'),
             ('TREE',         'OUTLINER_OB_CURVES','COLORSET_04_VEC'),
             ('EXTRAS',       'PLUS',              'COLORSET_07_VEC'),
+            ('DATABAKE',     'GROUP_VCOL',        'COLORSET_08_VEC'),
         ]
 
         for tab_value, tab_icon, color_icon in tabs:
@@ -268,6 +272,7 @@ class ARANTOOLS_PT_main(Panel):
             'ANIMATION':    ('Animation',    'ANIM'),
             'TREE':         ('Tree Tools',   'OUTLINER_OB_CURVES'),
             'EXTRAS':       ('Extras',       'PLUS'),
+            'DATABAKE':     ('Data Bake',    'GROUP_VCOL'),
         }
         found = False
         current_tab = None
@@ -2460,6 +2465,9 @@ class ARANTOOLS_PT_main(Panel):
         col.operator("arantools.fix_loop", icon='FILE_REFRESH', text="Fix Loop")
         col.operator("arantools.apply_cycles", icon='FILE_REFRESH', text="Add Cycles Before Noise")
 
+    def _draw_t_vcol_flow(self, layout, context):
+        data_bake.draw_vcol_flow_ui(layout, context)
+
     def _draw_t_feather_cards(self, layout, context):
         feather_cards.draw_feather_cards_ui(layout, context)
 
@@ -2594,6 +2602,7 @@ def register():
     tree_blend_geonode.register()
     tree_rings.register()
     primitive_buildings.register()
+    data_bake.register()
     tree_retopo.register()
     feather_cards.register()
     feather_overlaps.register()
@@ -2612,6 +2621,7 @@ def register():
             ('ANIMATION',     "", "Animation",            'ANIM',               6),
             ('TREE',          "", "Tree Tools",           'OUTLINER_OB_CURVES', 7),
             ('EXTRAS',        "", "Extras",               'PLUS',               8),
+            ('DATABAKE',      "", "Data Bake",            'GROUP_VCOL',         10),
         ],
         default='HAIRCARDS',
     )
@@ -2668,6 +2678,7 @@ def unregister():
         feather_overlaps,
         feather_cards,
         tree_retopo,
+        data_bake,
         primitive_buildings,
         tree_rings,
         tree_blend_geonode,
