@@ -56,7 +56,31 @@ def _debug_changed(self, context):
     _tag_view3d_redraw()
 
 
+def _poll_curve(self, obj):
+    return obj.type == 'CURVE'
+
+
+def _poll_mesh(self, obj):
+    return obj.type == 'MESH'
+
+
+class ARANTOOLS_PG_FlowMesh(PropertyGroup):
+    obj: PointerProperty(
+        name="Mesh", type=bpy.types.Object, poll=_poll_mesh,
+        description="Mesh that receives the flow")
+    enabled: BoolProperty(
+        name="Bake", default=True,
+        description="Include this mesh when baking")
+
+
 class ARANTOOLS_PG_VColFlow(PropertyGroup):
+    # ── Inputs ────────────────────────────────────────────────────────────
+    curve: PointerProperty(
+        name="Flow Curve", type=bpy.types.Object, poll=_poll_curve,
+        description="Curve whose lines (splines) define the flow")
+    meshes: bpy.props.CollectionProperty(type=ARANTOOLS_PG_FlowMesh)
+    mesh_index: IntProperty(default=0)
+
     # ── Bake ──────────────────────────────────────────────────────────────
     attribute: StringProperty(
         name="Attribute",
@@ -408,15 +432,82 @@ def _bbox_diag_world(obj):
 
 
 def _flow_inputs(context):
-    sel = context.selected_objects
-    curves = [o for o in sel if o.type == 'CURVE']
-    meshes = [o for o in sel if o.type == 'MESH']
+    props = context.scene.arantools_vcol_flow
+    curves = [props.curve] if props.curve is not None else []
+    meshes = []
+    for item in props.meshes:
+        if item.enabled and item.obj is not None and item.obj not in meshes:
+            meshes.append(item.obj)
     return curves, meshes
 
 
+class ARANTOOLS_OT_FlowMeshAdd(Operator):
+    """Add the selected meshes to the list (an empty slot if none are selected)"""
+    bl_idname = "arantools.flow_mesh_add"
+    bl_label = "Add Selected Meshes"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        props = context.scene.arantools_vcol_flow
+        have = {item.obj for item in props.meshes if item.obj is not None}
+        new = [o for o in context.selected_objects
+               if o.type == 'MESH' and o not in have]
+        if not new and not any(o.type == 'MESH' for o in context.selected_objects):
+            props.meshes.add()
+        for o in new:
+            props.meshes.add().obj = o
+        props.mesh_index = len(props.meshes) - 1
+        return {'FINISHED'}
+
+
+class ARANTOOLS_OT_FlowMeshRemove(Operator):
+    """Remove this mesh from the list"""
+    bl_idname = "arantools.flow_mesh_remove"
+    bl_label = "Remove Mesh"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    index: IntProperty(default=-1)
+
+    def execute(self, context):
+        props = context.scene.arantools_vcol_flow
+        i = self.index if self.index >= 0 else props.mesh_index
+        if 0 <= i < len(props.meshes):
+            props.meshes.remove(i)
+            props.mesh_index = min(props.mesh_index, len(props.meshes) - 1)
+        return {'FINISHED'}
+
+
+class ARANTOOLS_OT_FlowMeshClear(Operator):
+    """Remove every mesh from the list"""
+    bl_idname = "arantools.flow_mesh_clear"
+    bl_label = "Clear Mesh List"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def invoke(self, context, event):
+        return context.window_manager.invoke_confirm(self, event)
+
+    def execute(self, context):
+        context.scene.arantools_vcol_flow.meshes.clear()
+        return {'FINISHED'}
+
+
+class ARANTOOLS_UL_FlowMeshes(bpy.types.UIList):
+    def draw_item(self, context, layout, data, item, icon, active_data,
+                  active_propname, index):
+        row = layout.row(align=True)
+        row.prop(item, 'enabled', text="")
+        sub = row.row(align=True)
+        sub.active = item.enabled
+        sub.prop(item, 'obj', text="")
+        if item.obj is not None and item.obj.data.get(_META_KEY):
+            sub.label(text="", icon='GROUP_VCOL')
+        row.operator("arantools.flow_mesh_remove", text="", icon='X',
+                     emboss=False).index = index
+
+
 class ARANTOOLS_OT_BakeVColFlow(Operator):
-    """Bake the tangents of the selected curve(s) into a vertex color attribute
-    on the selected mesh(es)"""
+    """Bake the tangents of the Flow Curve into a vertex color attribute
+    on every ticked mesh in the list"""
     bl_idname = "arantools.bake_vcol_flow"
     bl_label = "Bake Flow"
     bl_options = {'REGISTER', 'UNDO'}
@@ -645,21 +736,24 @@ def draw_vcol_flow_ui(layout, context):
     curves, meshes = _flow_inputs(context)
 
     col = layout.column(align=True)
-    box = col.box()
-    sub = box.column(align=True)
+    col.label(text="Flow Curve:", icon='CURVE_DATA')
+    col.prop(props, 'curve', text="")
     if curves:
-        n_splines = sum(len(c.data.splines) for c in curves)
-        sub.label(text=f"Curve: {', '.join(c.name for c in curves)}  ({n_splines} lines)",
-                  icon='CURVE_DATA')
-    else:
-        sub.label(text="Select the flow curve", icon='ERROR')
-    if meshes:
-        sub.label(text=f"Mesh: {', '.join(m.name for m in meshes)}", icon='MESH_DATA')
-    else:
-        sub.label(text="Select the mesh too", icon='ERROR')
+        col.label(text=f"{len(curves[0].data.splines)} lines", icon='INFO')
     col.separator()
 
-    col.prop(props, 'attribute')
+    row = col.row(align=True)
+    row.label(text=f"Meshes ({len(meshes)} to bake):", icon='MESH_DATA')
+    row.operator("arantools.flow_mesh_add", text="", icon='ADD')
+    row.operator("arantools.flow_mesh_clear", text="", icon='TRASH')
+    col.template_list("ARANTOOLS_UL_FlowMeshes", "", props, 'meshes',
+                      props, 'mesh_index', rows=3)
+    if not props.meshes:
+        col.label(text="Select meshes and press +", icon='INFO')
+    col.separator()
+
+    col.label(text="Color Attribute:", icon='GROUP_VCOL')
+    col.prop(props, 'attribute', text="")
     row = col.row(align=True)
     row.prop(props, 'space', expand=True)
     if props.space == 'TANGENT':
@@ -681,9 +775,8 @@ def draw_vcol_flow_ui(layout, context):
     col.prop(props, 'blend_lines')
     col.prop(props, 'blend_power')
     col.prop(props, 'project')
-    row = col.row(align=True)
-    row.prop(props, 'surface_smooth', text="Surface Smoothing")
-    row.prop(props, 'surface_smooth_strength', text="Strength")
+    col.prop(props, 'surface_smooth')
+    col.prop(props, 'surface_smooth_strength', text="Smooth Strength")
     col.prop(props, 'falloff')
     col.separator()
 
@@ -698,12 +791,11 @@ def draw_vcol_flow_ui(layout, context):
     row.prop(props, 'show_debug', toggle=True,
              icon='HIDE_OFF' if props.show_debug else 'HIDE_ON')
     d = dbox.column(align=True)
-    d.label(text="Reads the vertex color, not the curve", icon='INFO')
+    d.label(text="Reads the vertex color", icon='INFO')
     d.prop(props, 'arrow_count')
     d.prop(props, 'arrow_size')
-    row = d.row(align=True)
-    row.prop(props, 'arrow_speed')
-    row.prop(props, 'arrow_width')
+    d.prop(props, 'arrow_speed')
+    d.prop(props, 'arrow_width')
     row = d.row(align=True)
     row.prop(props, 'color_mode', text="")
     if props.color_mode == 'SOLID':
@@ -716,7 +808,12 @@ def draw_vcol_flow_ui(layout, context):
 # ============================================================================
 
 classes = (
+    ARANTOOLS_PG_FlowMesh,
     ARANTOOLS_PG_VColFlow,
+    ARANTOOLS_OT_FlowMeshAdd,
+    ARANTOOLS_OT_FlowMeshRemove,
+    ARANTOOLS_OT_FlowMeshClear,
+    ARANTOOLS_UL_FlowMeshes,
     ARANTOOLS_OT_BakeVColFlow,
 )
 
