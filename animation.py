@@ -153,7 +153,7 @@ def _poll_armature(self, obj):
 # Shared helpers
 # ============================================================================
 
-def _setup_noise(fcurve, axis_idx, strength, scale, frame_length, blend,
+def _setup_noise(fcurve, axis_idx, strength, scale, frame_start, frame_length, blend,
                  axis_strength_mult, axis_speed_mult,
                  strength_divisor=1.0, scale_divisor=1.0):
     """Add or replace the Aran_Noise modifier on a single F-curve.
@@ -175,7 +175,7 @@ def _setup_noise(fcurve, axis_idx, strength, scale, frame_length, blend,
     mod.strength             = (strength / eff_str_div) * axis_strength_mult[axis_idx]
     mod.scale                = scale / (eff_scl_div * axis_speed)
     mod.phase                = random.uniform(0, 1000)
-    mod.frame_start          = 0
+    mod.frame_start          = frame_start
     mod.frame_end            = frame_length
     mod.use_restricted_range = True
     mod.blend_in             = blend
@@ -208,7 +208,8 @@ def _apply_rotation_noise(context):
     scene    = context.scene
     armature = context.active_object
     kwargs   = _collect_rot_args(scene)
-    common   = dict(frame_length=scene.arantools_frame_length,
+    common   = dict(frame_start=scene.arantools_frame_start,
+                    frame_length=scene.arantools_frame_length,
                     blend=scene.arantools_blend_duration)
     for bone in context.selected_pose_bones:
         for channel in ('rotation_euler', 'rotation_quaternion'):
@@ -224,7 +225,8 @@ def _apply_location_noise(context):
     scene    = context.scene
     armature = context.active_object
     kwargs   = _collect_loc_args(scene)
-    common   = dict(frame_length=scene.arantools_frame_length,
+    common   = dict(frame_start=scene.arantools_frame_start,
+                    frame_length=scene.arantools_frame_length,
                     blend=scene.arantools_blend_duration)
     for bone in context.selected_pose_bones:
         for axis in range(3):
@@ -1782,6 +1784,11 @@ def register():
                     'Divided internally by the Scale Divisor',
         default=5.0, soft_min=0.1, soft_max=40.0)
 
+    bpy.types.Scene.arantools_frame_start = bpy.props.IntProperty(
+        name='Start Frame',
+        description='Frame at which the noise starts fading in',
+        default=0)
+
     bpy.types.Scene.arantools_frame_length = bpy.props.IntProperty(
         name='Last Frame',
         description='Frame at which the noise fades out completely',
@@ -1789,7 +1796,7 @@ def register():
 
     bpy.types.Scene.arantools_blend_duration = bpy.props.IntProperty(
         name='Blend In/Out',
-        description='Number of frames to fade the noise in at frame 0 '
+        description='Number of frames to fade the noise in at the Start Frame '
                     'and out at the Last Frame',
         default=10, min=0)
 
@@ -1862,6 +1869,7 @@ def unregister():
     del bpy.types.Scene.arantools_location_strength_divisor
     del bpy.types.Scene.arantools_blend_duration
     del bpy.types.Scene.arantools_frame_length
+    del bpy.types.Scene.arantools_frame_start
     del bpy.types.Scene.arantools_location_scale
     del bpy.types.Scene.arantools_location_strenght
     del bpy.types.Scene.arantools_rotation_scale

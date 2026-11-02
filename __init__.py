@@ -2382,6 +2382,7 @@ class ARANTOOLS_PT_main(Panel):
 
         # ── Timing ────────────────────────────────────────────────────────
         col.label(text="Timing:", icon='TIME')
+        col.prop(scene, 'arantools_frame_start',    text='Start Frame')
         col.prop(scene, 'arantools_frame_length',   text='Last Frame')
         col.prop(scene, 'arantools_blend_duration', text='Blend In/Out')
         col.separator()
