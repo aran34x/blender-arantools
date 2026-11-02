@@ -547,25 +547,7 @@ class ARANTOOLS_PT_main(Panel):
         row = col.row(align=True)
         row.prop(props, "prefix_str", text="Prefix")
         row.prop(props, "suffix_str", text="Suffix")
-
-        # ── Mesh preview ──────────────────────────────────────────────────
-        selected_meshes = [
-            obj for obj in context.selected_objects
-            if obj != props.target_armature and obj.type == 'MESH'
-        ]
-        if selected_meshes:
-            preview_box = layout.box()
-            obj = selected_meshes[0]
-            final_name = _export._get_final_filename(obj.name, props)
-            preview_box.label(text="Org:  " + obj.name, icon='OBJECT_DATAMODE')
-            if not final_name:
-                preview_box.label(text="New:  [EMPTY NAME]", icon='ERROR')
-            else:
-                preview_box.label(text="New:  " + final_name + ".fbx", icon='FORWARD')
-            if len(selected_meshes) > 1:
-                preview_box.label(text="+ " + str(len(selected_meshes) - 1) + " more selected")
-        else:
-            layout.label(text="Select meshes to preview.", icon='INFO')
+        col.prop(props, "mesh_rest_pose")
 
         col2 = layout.column(align=True)
         col2.separator()
@@ -578,41 +560,91 @@ class ARANTOOLS_PT_main(Panel):
         row.prop(props, "anim_suffix_str", text="Suffix")
         col2.prop(props, "anim_only_active")
 
-        # ── Anim preview ──────────────────────────────────────────────────
-        arm = props.target_armature
-        if arm is None:
-            layout.label(text="Pick an armature to preview animations.", icon='INFO')
-            anim_actions = []
-        elif props.anim_only_active:
-            if arm.animation_data and arm.animation_data.action:
-                anim_actions = [arm.animation_data.action]
-            else:
-                layout.label(text="Armature has no active action.", icon='INFO')
-                anim_actions = []
-        else:
-            anim_actions = list(_export._iter_armature_actions(arm))
-            if not anim_actions:
-                layout.label(text="No armature actions found.", icon='INFO')
+        # ── Export List: every file the buttons below will write ──────────
+        meshes = _export._batch_meshes(context, props)
+        actions = _export._batch_actions(props)
+        box = layout.box()
+        box.label(text="Export List", icon='PRESET')
 
-        if anim_actions:
-            preview_box = layout.box()
-            act = anim_actions[0]
-            final_anim = _export._get_anim_filename(act.name, props)
-            preview_box.label(text="Org:  " + act.name, icon='ACTION')
-            if not final_anim:
-                preview_box.label(text="New:  [EMPTY NAME]", icon='ERROR')
+        def _file_row(parent, ticked_owner, ticked_prop, name, out_name, icon):
+            r = parent.row(align=True)
+            if ticked_owner is not None:
+                r.prop(ticked_owner, ticked_prop, text="")
+            split = r.split(factor=0.45, align=True)
+            split.label(text=name, icon=icon)
+            if out_name:
+                split.label(text=out_name + ".fbx", icon='FORWARD')
             else:
-                preview_box.label(text="New:  " + final_anim + ".fbx", icon='FORWARD')
-            if len(anim_actions) > 1:
-                preview_box.label(text="+ " + str(len(anim_actions) - 1) + " more action(s)")
+                split.label(text="[EMPTY NAME]", icon='ERROR')
+            return r
+
+        # Meshes
+        hdr = box.row(align=True)
+        pose = "rest pose" if props.mesh_rest_pose else "current pose"
+        hdr.label(text=f"Meshes ({len(meshes)}, {pose})", icon='OUTLINER_OB_MESH')
+        hdr.operator("arantools.batch_mesh_add_selected", text="", icon='ADD')
+        if props.batch_meshes:
+            hdr.operator("arantools.batch_mesh_clear", text="", icon='TRASH')
+            for i, entry in enumerate(props.batch_meshes):
+                if entry.obj is None:
+                    r = box.row(align=True)
+                    r.label(text="[deleted mesh]", icon='ERROR')
+                else:
+                    r = _file_row(box, entry, "enabled", entry.obj.name,
+                                  _export._get_final_filename(entry.obj.name, props),
+                                  'MESH_DATA')
+                op = r.operator("arantools.batch_mesh_remove", text="", icon='X')
+                op.index = i
+        elif meshes:
+            for obj in meshes:
+                _file_row(box, None, "", obj.name,
+                          _export._get_final_filename(obj.name, props),
+                          'MESH_DATA')
+            box.label(text="From selection: + pins them to the list.", icon='INFO')
+        else:
+            box.label(text="Select meshes, then + to add them.", icon='INFO')
+
+        # Animations
+        box.separator()
+        arm = props.target_armature
+        hdr = box.row(align=True)
+        if arm is None:
+            hdr.label(text="Animations", icon='ANIM')
+            box.label(text="Pick an armature above.", icon='INFO')
+        elif props.anim_only_active:
+            hdr.label(text="Animations (active only)", icon='ANIM')
+            if actions:
+                _file_row(box, None, "", actions[0].name,
+                          _export._get_anim_filename(actions[0].name, props),
+                          'ACTION')
+            else:
+                box.label(text="Armature has no active action.", icon='INFO')
+        else:
+            all_actions = list(_export._iter_armature_actions(arm))
+            hdr.label(text=f"Animations ({len(actions)}/{len(all_actions)})",
+                      icon='ANIM')
+            hdr.operator("arantools.batch_anim_tick_all", text="All").state = True
+            hdr.operator("arantools.batch_anim_tick_all", text="None").state = False
+            if not all_actions:
+                box.label(text="No armature actions found.", icon='INFO')
+            for act in all_actions:
+                _file_row(box, act, "arantools_export", act.name,
+                          _export._get_anim_filename(act.name, props), 'ACTION')
 
         # ── Export buttons ────────────────────────────────────────────────
+        total = len(meshes) + len(actions)
+        big = layout.row()
+        big.scale_y = 1.4
+        big.enabled = bool(arm) and total > 0
+        big.operator("arantools.batch_export_all",
+                     text=f"Export All ({total} file{'s' if total != 1 else ''})",
+                     icon='EXPORT')
         row = layout.row(align=True)
-        row.scale_y = 1.4
-        row.enabled = bool(props.target_armature)
-        row.operator("arantools.arp_batch_export", text="Export Meshes", icon='EXPORT')
-        row.operator("arantools.arp_anim_export",  text="Animations",    icon='ANIM')
-        layout.label(text="Requires Auto-Rig Pro", icon='ERROR')
+        row.enabled = bool(arm)
+        row.operator("arantools.arp_batch_export", text="Meshes Only", icon='MESH_DATA')
+        row.operator("arantools.arp_anim_export",  text="Animations Only", icon='ANIM')
+        layout.label(text="Animations go to <Export Folder>/Animations. "
+                          "Requires Auto-Rig Pro", icon='INFO')
 
     def _draw_t_export_sets(self, layout, context):
         from . import export as _export

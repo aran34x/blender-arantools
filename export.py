@@ -28,11 +28,34 @@ def _iter_armature_actions(armature):
     doesn't track which armature an action was created for."""
     if armature is None:
         return
+    from .animation import _iter_action_fcurves  # layered (Blender 4.4+) safe
     for action in bpy.data.actions:
-        for fc in action.fcurves:
+        for fc in _iter_action_fcurves(action):
             if fc.data_path.startswith('pose.bones['):
                 yield action
                 break
+
+
+def _batch_meshes(context, props):
+    """Meshes 'Export Meshes' writes: the pinned Export List when it has
+    entries (ticked ones only), otherwise the current selection."""
+    if props.batch_meshes:
+        return [e.obj for e in props.batch_meshes
+                if e.enabled and e.obj is not None]
+    return [o for o in context.selected_objects
+            if o.type == 'MESH' and o != props.target_armature]
+
+
+def _batch_actions(props):
+    """Actions 'Animations' writes: the active one with Only Active Action,
+    otherwise every armature action ticked in the Export List."""
+    arm = props.target_armature
+    if arm is None:
+        return []
+    if props.anim_only_active:
+        ad = arm.animation_data
+        return [ad.action] if ad and ad.action else []
+    return [a for a in _iter_armature_actions(arm) if a.arantools_export]
 
 
 def _arp_set(scene, prop, value):
@@ -138,6 +161,19 @@ class ARANTOOLS_PG_ExportSet(bpy.types.PropertyGroup):
     expanded: bpy.props.BoolProperty(default=True)
 
 
+class ARANTOOLS_PG_BatchMesh(bpy.types.PropertyGroup):
+    obj: bpy.props.PointerProperty(
+        name="Mesh",
+        type=bpy.types.Object,
+        poll=lambda self, obj: obj.type == 'MESH',
+    )
+    enabled: bpy.props.BoolProperty(
+        name="Export",
+        description="Include this mesh when exporting",
+        default=True,
+    )
+
+
 class ARANTOOLS_PG_AnimExportItem(bpy.types.PropertyGroup):
     action: bpy.props.PointerProperty(type=bpy.types.Action)
     enabled: bpy.props.BoolProperty(default=True)
@@ -189,6 +225,14 @@ class ARANTOOLS_PG_ARPExport(bpy.types.PropertyGroup):
     )
     prefix_str: bpy.props.StringProperty(name="Prefix", default="")
     suffix_str: bpy.props.StringProperty(name="Suffix", default="")
+    batch_meshes: bpy.props.CollectionProperty(type=ARANTOOLS_PG_BatchMesh)
+    mesh_rest_pose: bpy.props.BoolProperty(
+        name="Meshes in Rest Pose",
+        description="Put the armature in Rest Position while exporting meshes, "
+                    "so they are written in the base pose whatever action or "
+                    "frame is active. Restored afterwards",
+        default=True,
+    )
 
     # ── Animation-specific naming (independent of mesh naming) ──────────
     anim_remove_str: bpy.props.StringProperty(
@@ -257,20 +301,20 @@ Sets 'Selected Objects Only' and disables 'Bake Animations' automatically."""
             self.report({'ERROR'}, f"Export folder does not exist: {folder_path}")
             return {'CANCELLED'}
 
-        objects_to_process = [
-            obj for obj in context.selected_objects
-            if obj != armature and obj.type == 'MESH'
-        ]
+        objects_to_process = _batch_meshes(context, props)
         if not objects_to_process:
-            self.report({'WARNING'}, "No mesh objects selected.")
+            self.report({'WARNING'}, "No meshes in the Export List or selected.")
             return {'CANCELLED'}
 
         # ── Store and apply required ARP settings ─────────────────────────
         prev_sel_only   = _arp_get(scene, 'arp_ge_sel_only',   None)
         prev_bake_anim  = _arp_get(scene, 'arp_bake_anim',     None)
+        prev_pose_pos   = armature.data.pose_position
 
         _arp_set(scene, 'arp_ge_sel_only',  True)   # export selected objects only
         _arp_set(scene, 'arp_bake_anim',    False)  # no animation baking for mesh export
+        if props.mesh_rest_pose:
+            armature.data.pose_position = 'REST'
 
         prev_mode = _ensure_object_mode(context, armature)
 
@@ -299,6 +343,7 @@ Sets 'Selected Objects Only' and disables 'Bake Animations' automatically."""
             # ── Restore ARP settings ───────────────────────────────────────
             if prev_sel_only  is not None: _arp_set(scene, 'arp_ge_sel_only',  prev_sel_only)
             if prev_bake_anim is not None: _arp_set(scene, 'arp_bake_anim',    prev_bake_anim)
+            armature.data.pose_position = prev_pose_pos
 
             _deselect_all(context)
             armature.select_set(True)
@@ -331,17 +376,10 @@ Files go to an 'Animations' subfolder of the export folder."""
             return {'CANCELLED'}
 
         # ── Decide which actions to export ────────────────────────────────
-        if props.anim_only_active:
-            if (armature.animation_data is None
-                    or armature.animation_data.action is None):
-                self.report({'ERROR'}, "Armature has no active action.")
-                return {'CANCELLED'}
-            actions_to_export = [armature.animation_data.action]
-        else:
-            actions_to_export = list(_iter_armature_actions(armature))
-
+        actions_to_export = _batch_actions(props)
         if not actions_to_export:
-            self.report({'WARNING'}, "No armature actions found to export.")
+            self.report({'WARNING'}, "No actions ticked in the Export List "
+                                     "(or no active action).")
             return {'CANCELLED'}
 
         anim_folder = os.path.join(folder_path, "Animations")
@@ -401,6 +439,94 @@ Files go to an 'Animations' subfolder of the export folder."""
 
         self.report({'INFO'},
                     f"Exported {count} animation file(s) → {anim_folder}")
+        return {'FINISHED'}
+
+
+# ============================================================================
+# ARP Batch Export — Export List operators
+# ============================================================================
+
+class ARANTOOLS_OT_BatchMesh_AddSelected(Operator):
+    """Pin the selected meshes into the Export List. Once the list has
+entries, Export Meshes writes the list instead of the selection."""
+    bl_idname  = "arantools.batch_mesh_add_selected"
+    bl_label   = "Add Selected Meshes"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        props = context.scene.arantools_arp_export
+        have = {e.obj for e in props.batch_meshes}
+        added = 0
+        for obj in context.selected_objects:
+            if obj.type != 'MESH' or obj == props.target_armature or obj in have:
+                continue
+            props.batch_meshes.add().obj = obj
+            added += 1
+        if not added:
+            self.report({'WARNING'}, "No new meshes selected.")
+            return {'CANCELLED'}
+        return {'FINISHED'}
+
+
+class ARANTOOLS_OT_BatchMesh_Remove(Operator):
+    """Remove this mesh from the Export List."""
+    bl_idname  = "arantools.batch_mesh_remove"
+    bl_label   = "Remove Mesh"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    index: bpy.props.IntProperty()
+
+    def execute(self, context):
+        props = context.scene.arantools_arp_export
+        if 0 <= self.index < len(props.batch_meshes):
+            props.batch_meshes.remove(self.index)
+        return {'FINISHED'}
+
+
+class ARANTOOLS_OT_BatchMesh_Clear(Operator):
+    """Empty the mesh part of the Export List (falls back to the selection)."""
+    bl_idname  = "arantools.batch_mesh_clear"
+    bl_label   = "Clear Mesh List"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        context.scene.arantools_arp_export.batch_meshes.clear()
+        return {'FINISHED'}
+
+
+class ARANTOOLS_OT_BatchAnim_TickAll(Operator):
+    """Tick or untick every armature action in the Export List."""
+    bl_idname  = "arantools.batch_anim_tick_all"
+    bl_label   = "Tick All Actions"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    state: bpy.props.BoolProperty(default=True)
+
+    def execute(self, context):
+        props = context.scene.arantools_arp_export
+        for action in _iter_armature_actions(props.target_armature):
+            action.arantools_export = self.state
+        return {'FINISHED'}
+
+
+class ARANTOOLS_OT_BatchExportAll(Operator):
+    """Export everything ticked in the Export List: the meshes, then every
+animation, each as its own FBX via Auto-Rig Pro."""
+    bl_idname = "arantools.batch_export_all"
+    bl_label  = "Export All"
+
+    def execute(self, context):
+        props = context.scene.arantools_arp_export
+        ran = False
+        if _batch_meshes(context, props):
+            bpy.ops.arantools.arp_batch_export()
+            ran = True
+        if _batch_actions(props):
+            bpy.ops.arantools.arp_anim_export()
+            ran = True
+        if not ran:
+            self.report({'WARNING'}, "Export List is empty.")
+            return {'CANCELLED'}
         return {'FINISHED'}
 
 
@@ -856,10 +982,16 @@ anything already there. The folder is created if missing."""
 classes = [
     ARANTOOLS_PG_ExportSetMesh,
     ARANTOOLS_PG_ExportSet,
+    ARANTOOLS_PG_BatchMesh,
     ARANTOOLS_PG_AnimExportItem,
     ARANTOOLS_PG_ARPExport,
     ARANTOOLS_OT_ARPBatchExport,
     ARANTOOLS_OT_ARPAnimExport,
+    ARANTOOLS_OT_BatchMesh_AddSelected,
+    ARANTOOLS_OT_BatchMesh_Remove,
+    ARANTOOLS_OT_BatchMesh_Clear,
+    ARANTOOLS_OT_BatchAnim_TickAll,
+    ARANTOOLS_OT_BatchExportAll,
     ARANTOOLS_OT_ExpSet_AddFromSelection,
     ARANTOOLS_OT_ExpSet_Add,
     ARANTOOLS_OT_ExpSet_Remove,
@@ -882,9 +1014,16 @@ def register():
     for cls in classes:
         bpy.utils.register_class(cls)
     bpy.types.Scene.arantools_arp_export = bpy.props.PointerProperty(type=ARANTOOLS_PG_ARPExport)
+    # Stored on the action itself, so the tick survives renames and reloads.
+    bpy.types.Action.arantools_export = bpy.props.BoolProperty(
+        name="Export",
+        description="Include this action in the ARP Batch Export list",
+        default=True,
+    )
 
 
 def unregister():
+    del bpy.types.Action.arantools_export
     del bpy.types.Scene.arantools_arp_export
     for cls in reversed(classes):
         bpy.utils.unregister_class(cls)
