@@ -394,9 +394,8 @@ set-active button, delete button."""
         row = layout.row(align=True)
         row.label(text="", icon='RADIOBUT_ON' if is_active else 'RADIOBUT_OFF')
         row.prop(action, "name", text="", emboss=False)
-        row.prop(action, "use_fake_user", text="",
-                 icon='FAKE_USER_ON' if action.use_fake_user else 'FAKE_USER_OFF',
-                 emboss=False)
+        # Always protected (see _protect_all_actions) — shown, not toggleable.
+        row.label(text="", icon='FAKE_USER_ON')
         op = row.operator("arantools.animorg_set_active", text="", icon='PLAY')
         op.action_name = action.name
         op = row.operator("arantools.animorg_export_action_arp", text="", icon='EXPORT')
@@ -932,9 +931,50 @@ class ARANTOOLS_OT_AnimOrg_CancelImport(bpy.types.Operator):
         return {'FINISHED'}
 
 
+# ── Action protection: EVERY local action always carries a fake user (the
+# shield), so Blender never drops a 0-user action on save. Enforced by the
+# timer below plus save_pre/load_post handlers; the only way to lose an
+# action is the explicit Delete / Remove Foreign buttons.
+def _protect_all_actions():
+    for action in bpy.data.actions:
+        if action.library is None and not action.use_fake_user:
+            action.use_fake_user = True
+
+
+@bpy.app.handlers.persistent
+def _protect_actions_handler(*_args):
+    try:
+        _protect_all_actions()
+    except Exception as e:
+        print(f"[AranTools action protect] {e}")
+
+
+_PROTECT_HANDLERS = (bpy.app.handlers.save_pre, bpy.app.handlers.load_post)
+
+
+def _protect_handlers_register():
+    for handlers in _PROTECT_HANDLERS:
+        # Drop stale copies left by an addon reload (new function object).
+        for h in [h for h in handlers
+                  if getattr(h, '__name__', '') == '_protect_actions_handler']:
+            handlers.remove(h)
+        handlers.append(_protect_actions_handler)
+
+
+def _protect_handlers_unregister():
+    for handlers in _PROTECT_HANDLERS:
+        for h in [h for h in handlers
+                  if getattr(h, '__name__', '') == '_protect_actions_handler']:
+            handlers.remove(h)
+
+
 # ── Background timer: polls the armature's active action every 0.4s
 # and re-applies the parsed duration when the name or assignment changes.
 def _animorg_timer():
+    try:
+        _protect_all_actions()
+    except Exception as e:
+        print(f"[AranTools action protect] {e}")
     try:
         for scene in bpy.data.scenes:
             props = getattr(scene, 'arantools_anim_org', None)
@@ -1709,6 +1749,7 @@ def register():
     if not bpy.app.timers.is_registered(_animorg_timer):
         bpy.app.timers.register(_animorg_timer, persistent=True)
 
+    _protect_handlers_register()
     _animorg_overlay_register()
 
     # ── Global controls ───────────────────────────────────────────────────────
@@ -1805,6 +1846,7 @@ def register():
 
 def unregister():
     _animorg_overlay_unregister()
+    _protect_handlers_unregister()
     if bpy.app.timers.is_registered(_animorg_timer):
         bpy.app.timers.unregister(_animorg_timer)
     del bpy.types.Scene.arantools_curve_smooth
