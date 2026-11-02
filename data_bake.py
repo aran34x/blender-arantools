@@ -30,6 +30,7 @@ from bpy.props import (BoolProperty, EnumProperty, FloatProperty,
 from bpy.types import Operator, PropertyGroup
 from gpu_extras.batch import batch_for_shader
 from mathutils import Vector, geometry
+from mathutils.bvhtree import BVHTree
 from mathutils.kdtree import KDTree
 
 _META_KEY = "arantools_flow"
@@ -38,6 +39,7 @@ _DEPS_NS_KEY = "arantools_flow_depsgraph_handler"
 
 # object name -> decoded data for the overlay (local space)
 _flow_cache = {}
+_alpha_cache = {}
 
 
 # ============================================================================
@@ -46,6 +48,7 @@ _flow_cache = {}
 
 def _debug_toggled(self, context):
     _flow_cache.clear()
+    _alpha_cache.clear()
     if self.show_debug and not bpy.app.timers.is_registered(_redraw_timer):
         bpy.app.timers.register(_redraw_timer)
     _tag_view3d_redraw()
@@ -53,6 +56,7 @@ def _debug_toggled(self, context):
 
 def _debug_changed(self, context):
     _flow_cache.clear()
+    _alpha_cache.clear()
     _tag_view3d_redraw()
 
 
@@ -159,6 +163,28 @@ class ARANTOOLS_PG_VColFlow(PropertyGroup):
         description="Width of the band around the mirror plane where the drawn side "
                     "and the mirrored side cross-fade. 0 = hard seam in the middle",
         default=0.1, min=0.0, subtype='DISTANCE', unit='LENGTH', update=_debug_changed)
+    alpha_mode: EnumProperty(
+        name="Alpha",
+        description="What the alpha channel stores. Alpha is the mesh's opacity "
+                    "and has nothing to do with the flow",
+        items=[
+            ('ONE',   "Solid",          "Alpha = 1 everywhere"),
+            ('MESH',  "Opacity Mesh",   "Alpha = 1 inside the Opacity Mesh, 0 outside, "
+                                        "with a smooth transition across its surface"),
+            ('CURVE', "Curve Distance", "Alpha fades from 1 on the curve to 0 at the "
+                                        "Mask Falloff distance"),
+        ],
+        default='ONE', update=_debug_changed)
+    opacity_mesh: PointerProperty(
+        name="Opacity Mesh", type=bpy.types.Object, poll=_poll_mesh,
+        description="Closed (low-res) mesh: vertices inside it get alpha 1, "
+                    "vertices outside get alpha 0", update=_debug_changed)
+    alpha_smooth: FloatProperty(
+        name="Smoothness",
+        description="Width of the alpha transition, centered on the Opacity Mesh "
+                    "surface: alpha is 1 at half this distance inside and 0 at half "
+                    "this distance outside. 0 = hard edge",
+        default=0.1, min=0.0, subtype='DISTANCE', unit='LENGTH')
     falloff: FloatProperty(
         name="Mask Falloff",
         description="Alpha fades from 1 on the curve to 0 at this distance from the "
@@ -201,6 +227,26 @@ class ARANTOOLS_PG_VColFlow(PropertyGroup):
         name="X-Ray",
         description="Draw arrows through the mesh",
         default=False)
+    show_alpha: BoolProperty(
+        name="Show Alpha",
+        description="Paint the alpha decoded from the color attribute over the "
+                    "meshes that have one",
+        default=False, update=_debug_changed)
+    alpha_view: EnumProperty(
+        name="Alpha View",
+        items=[
+            ('TINT', "Tint Transparent", "Transparent areas (alpha 0) are tinted, "
+                                         "opaque areas are left alone"),
+            ('GRAY', "Grayscale",        "Alpha as gray: white = opaque, black = transparent"),
+        ],
+        default='TINT')
+    alpha_color: FloatVectorProperty(
+        name="Tint Color", subtype='COLOR', size=3,
+        default=(1.0, 0.1, 0.6), min=0.0, max=1.0)
+    alpha_strength: FloatProperty(
+        name="Overlay Strength",
+        description="Opacity of the alpha overlay",
+        default=0.75, min=0.0, soft_max=1.0)
 
 
 # ============================================================================
@@ -384,6 +430,77 @@ def _blend_splines(samples, co_w, props):
     return flow, D.min(axis=0)
 
 
+def _signed_distance_to_mesh(co_w, vol):
+    """Signed distance of each point to the closed mesh `vol` (negative = inside)."""
+    vm = vol.data
+    mw = vol.matrix_world
+    verts = [mw @ v.co for v in vm.vertices]
+    polys = [tuple(p.vertices) for p in vm.polygons]
+    if not polys:
+        raise RuntimeError(f"Opacity Mesh '{vol.name}' has no faces")
+    bvh = BVHTree.FromPolygons(verts, polys)
+    # Inward-facing normals flip inside/outside: check the enclosed volume's sign
+    vol_sign = 0.0
+    for p in polys:
+        a = verts[p[0]]
+        for i in range(1, len(p) - 1):
+            vol_sign += a.dot(verts[p[i]].cross(verts[p[i + 1]]))
+    flip = -1.0 if vol_sign < 0.0 else 1.0
+    sd = np.empty(len(co_w))
+    for i, p in enumerate(co_w):
+        loc, nrm, _, dist = bvh.find_nearest(Vector(p))
+        side = (Vector(p) - loc).dot(nrm) * flip
+        sd[i] = dist if side > 0.0 else -dist
+    return sd
+
+
+def compute_alpha(co_w, props, dmin=None):
+    """Alpha (opacity) per vertex. Independent of the flow direction."""
+    n = len(co_w)
+    if props.alpha_mode == 'MESH':
+        vol = props.opacity_mesh
+        if vol is None:
+            raise RuntimeError("Alpha is set to Opacity Mesh but no mesh is picked")
+        sd = _signed_distance_to_mesh(co_w, vol)
+        w = props.alpha_smooth
+        if w <= 0.0:
+            return (sd <= 0.0).astype(np.float64)
+        t = np.clip(0.5 - sd / w, 0.0, 1.0)
+        return t * t * (3.0 - 2.0 * t)
+    if props.alpha_mode == 'CURVE' and dmin is not None and props.falloff > 0.0:
+        return np.clip(1.0 - dmin / props.falloff, 0.0, 1.0)
+    return np.ones(n)
+
+
+def bake_alpha_only(obj, props):
+    """Rewrite only the alpha channel; the flow (RGB) is kept as it is."""
+    mesh = obj.data
+    nv = len(mesh.vertices)
+    if nv == 0:
+        return 0
+    co_l, _ = _mesh_arrays(mesh)
+    mw = np.array(obj.matrix_world)
+    co_w = co_l @ mw[:3, :3].T + mw[:3, 3]
+    alpha = compute_alpha(co_w, props)
+    attr = mesh.color_attributes.get(props.attribute)
+    if attr is not None and attr.domain == 'POINT' and attr.data_type == 'FLOAT_COLOR':
+        col = np.empty(nv * 4, dtype=np.float32)
+        attr.data.foreach_get('color', col)
+        col = col.reshape(nv, 4)
+    else:
+        attr = _ensure_color_attr(mesh, props.attribute)
+        col = np.full((nv, 4), 0.5, dtype=np.float32)  # no flow yet: neutral
+    col[:, 3] = alpha
+    attr.data.foreach_set('color', col.ravel())
+    if _META_KEY not in mesh:
+        mesh[_META_KEY] = {"attribute": props.attribute, "space": props.space,
+                           "uv": props.uv_map}
+    mesh.update()
+    _flow_cache.pop(obj.name, None)
+    _alpha_cache.pop(obj.name, None)
+    return nv
+
+
 def bake_flow(obj, samples, props):
     """Bake the sampled splines into obj's color attribute. Returns vertex count."""
     mesh = obj.data
@@ -464,10 +581,7 @@ def bake_flow(obj, samples, props):
         col[:, 2] = 0.5
     else:
         col[:, 0:3] = flow * 0.5 + 0.5
-    if props.falloff > 0.0:
-        col[:, 3] = np.clip(1.0 - dmin / props.falloff, 0.0, 1.0)
-    else:
-        col[:, 3] = 1.0
+    col[:, 3] = compute_alpha(co_w, props, dmin)
 
     attr = _ensure_color_attr(mesh, props.attribute)
     attr.data.foreach_set('color', col.astype(np.float32).ravel())
@@ -476,6 +590,7 @@ def bake_flow(obj, samples, props):
                        "uv": props.uv_map}
     mesh.update()
     _flow_cache.pop(obj.name, None)
+    _alpha_cache.pop(obj.name, None)
     return nv
 
 
@@ -602,9 +717,82 @@ class ARANTOOLS_OT_BakeVColFlow(Operator):
         return {'FINISHED'}
 
 
+class ARANTOOLS_OT_BakeFlowAlpha(Operator):
+    """Bake only the alpha (opacity) channel on every ticked mesh in the list.
+    The flow in RGB is left untouched, and no curve is needed"""
+    bl_idname = "arantools.bake_vcol_flow_alpha"
+    bl_label = "Bake Alpha Only"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        props = context.scene.arantools_vcol_flow
+        _, meshes = _flow_inputs(context)
+        return bool(meshes) and props.alpha_mode != 'CURVE'
+
+    def execute(self, context):
+        props = context.scene.arantools_vcol_flow
+        _, meshes = _flow_inputs(context)
+        if context.object is not None and context.object.mode != 'OBJECT':
+            bpy.ops.object.mode_set(mode='OBJECT')
+        t0 = time.perf_counter()
+        total = 0
+        for obj in meshes:
+            try:
+                total += bake_alpha_only(obj, props)
+            except RuntimeError as e:
+                self.report({'ERROR'}, str(e))
+                return {'CANCELLED'}
+        self.report({'INFO'},
+                    f"Baked alpha into '{props.attribute}' on {len(meshes)} mesh(es), "
+                    f"{total} vertices ({time.perf_counter() - t0:.2f}s)")
+        _tag_view3d_redraw()
+        return {'FINISHED'}
+
+
 # ============================================================================
 # Debug overlay — decodes the COLOR ATTRIBUTE, never the curve
 # ============================================================================
+
+def _decode_alpha(obj, props):
+    """Local-space triangles + per-vertex alpha read from the color attribute."""
+    mesh = obj.data
+    meta = mesh.get(_META_KEY)
+    name = meta.get("attribute", props.attribute) if meta else props.attribute
+    attr = mesh.color_attributes.get(name)
+    nv = len(mesh.vertices)
+    if attr is None or nv == 0:
+        return None
+    col = np.empty(len(attr.data) * 4, dtype=np.float64)
+    attr.data.foreach_get('color', col)
+    col = col.reshape(-1, 4)
+    if attr.domain == 'CORNER':
+        vi = np.empty(len(mesh.loops), dtype=np.int64)
+        mesh.loops.foreach_get('vertex_index', vi)
+        acc = np.zeros((nv, 4))
+        np.add.at(acc, vi, col)
+        col = acc / np.maximum(np.bincount(vi, minlength=nv), 1)[:, None]
+    mesh.calc_loop_triangles()
+    tris = np.empty(len(mesh.loop_triangles) * 3, dtype=np.int32)
+    mesh.loop_triangles.foreach_get('vertices', tris)
+    co, nor = _mesh_arrays(mesh)
+    return {"co": co, "nor": nor, "tris": tris.reshape(-1, 3),
+            "alpha": np.clip(col[:, 3], 0.0, 1.0), "diag": _bbox_diag_world(obj)}
+
+
+def _alpha_overlay(data, mw, props):
+    M3 = np.array(mw)[:3, :3]
+    n = _normalize(data["nor"] @ np.linalg.inv(M3))
+    pos = data["co"] @ M3.T + np.array(mw)[:3, 3] + n * data["diag"] * 0.0005
+    a = data["alpha"][:, None]
+    if props.alpha_view == 'GRAY':
+        rgba = np.hstack([np.repeat(a, 3, axis=1),
+                          np.full_like(a, props.alpha_strength)])
+    else:
+        rgb = np.broadcast_to(np.array(props.alpha_color), (len(a), 3))
+        rgba = np.hstack([rgb, (1.0 - a) * props.alpha_strength])
+    return (np.ascontiguousarray(pos, dtype=np.float32),
+            np.ascontiguousarray(rgba, dtype=np.float32))
 
 def _decode(obj, props):
     """Local-space positions/normals/directions/colors for a subset of vertices."""
@@ -685,9 +873,10 @@ def _arrow_lines(data, mw, props, t):
         rgb = np.broadcast_to(np.array(props.solid_color), (len(p), 3))
     else:
         rgb = data["rgb"]
-    a = (fade[:, 0] * np.maximum(data["alpha"], 0.15))[:, None]
+    a = fade  # alpha is opacity, unrelated to the flow: arrows ignore it
     rgba = np.repeat(np.hstack([rgb, a]), 6, axis=0)
-    return pos.astype(np.float32), rgba.astype(np.float32)
+    return (np.ascontiguousarray(pos, dtype=np.float32),
+            np.ascontiguousarray(rgba, dtype=np.float32))
 
 
 def _mirror_plane_lines(obj, props):
@@ -720,14 +909,39 @@ def _draw_flow():
     try:
         context = bpy.context
         props = getattr(context.scene, 'arantools_vcol_flow', None)
-        if props is None or not props.show_debug:
+        if props is None or not (props.show_debug or props.show_alpha):
+            return
+        gpu.state.blend_set('ALPHA')
+        gpu.state.depth_mask_set(False)
+
+        if props.show_alpha:
+            tri_shader = gpu.shader.from_builtin('SMOOTH_COLOR')
+            gpu.state.depth_test_set('LESS_EQUAL')
+            for obj in context.visible_objects:
+                if not _has_flow(obj, props):
+                    continue
+                data = _alpha_cache.get(obj.name)
+                if data is None:
+                    data = _decode_alpha(obj, props)
+                    if data is None:
+                        continue
+                    _alpha_cache[obj.name] = data
+                if len(data["tris"]) == 0:
+                    continue
+                pos, rgba = _alpha_overlay(data, obj.matrix_world, props)
+                batch = batch_for_shader(tri_shader, 'TRIS',
+                                         {"pos": pos, "color": rgba},
+                                         indices=data["tris"])
+                batch.draw(tri_shader)
+
+        if not props.show_debug:
+            gpu.state.depth_test_set('NONE')
+            gpu.state.blend_set('NONE')
             return
         t = time.perf_counter()
         shader = gpu.shader.from_builtin('POLYLINE_SMOOTH_COLOR')
         region = context.region
-        gpu.state.blend_set('ALPHA')
         gpu.state.depth_test_set('ALWAYS' if props.use_xray else 'LESS_EQUAL')
-        gpu.state.depth_mask_set(False)
         shader.uniform_float("viewportSize", (region.width, region.height))
         shader.uniform_float("lineWidth", props.arrow_width)
         for obj in context.visible_objects:
@@ -782,16 +996,18 @@ def _redraw_timer():
 
 @persistent
 def _on_depsgraph_update(scene, depsgraph):
-    if not _flow_cache:
-        return
-    for upd in depsgraph.updates:
-        if upd.is_updated_geometry and isinstance(upd.id, bpy.types.Object):
-            _flow_cache.pop(upd.id.name, None)
-        elif isinstance(upd.id, bpy.types.Mesh):
-            # Mesh data changed (vertex paint, attribute edit): drop its users
-            for name in [n for n in _flow_cache
-                         if (o := bpy.data.objects.get(n)) is None or o.data == upd.id.original]:
-                _flow_cache.pop(name, None)
+    for cache in (_flow_cache, _alpha_cache):
+        if not cache:
+            continue
+        for upd in depsgraph.updates:
+            if upd.is_updated_geometry and isinstance(upd.id, bpy.types.Object):
+                cache.pop(upd.id.name, None)
+            elif isinstance(upd.id, bpy.types.Mesh):
+                # Mesh data changed (vertex paint, attribute edit): drop its users
+                for name in [n for n in cache
+                             if (o := bpy.data.objects.get(n)) is None
+                             or o.data == upd.id.original]:
+                    cache.pop(name, None)
 
 
 def _handlers_unregister():
@@ -867,7 +1083,6 @@ def draw_vcol_flow_ui(layout, context):
     col.prop(props, 'project')
     col.prop(props, 'surface_smooth')
     col.prop(props, 'surface_smooth_strength', text="Smooth Strength")
-    col.prop(props, 'falloff')
     col.separator()
 
     mbox = col.box()
@@ -883,9 +1098,26 @@ def draw_vcol_flow_ui(layout, context):
         sub.label(text="Shown in Show Flow", icon='INFO')
     col.separator()
 
+    # ── Alpha (opacity) ───────────────────────────────────────────────────
+    abox = col.box()
+    acol = abox.column(align=True)
+    acol.label(text="Alpha (opacity):", icon='IMAGE_ALPHA')
+    acol.prop(props, 'alpha_mode', text="")
+    if props.alpha_mode == 'MESH':
+        acol.prop(props, 'opacity_mesh', text="")
+        acol.prop(props, 'alpha_smooth')
+        if props.opacity_mesh is None:
+            acol.label(text="Pick a closed mesh", icon='ERROR')
+    elif props.alpha_mode == 'CURVE':
+        acol.prop(props, 'falloff')
+    acol.label(text="Never affects the flow", icon='INFO')
+    col.separator()
+
     row = col.row(align=True)
     row.scale_y = 1.4
-    row.operator("arantools.bake_vcol_flow", icon='GROUP_VCOL')
+    row.operator("arantools.bake_vcol_flow", icon='GROUP_VCOL',
+                 text="Bake Flow + Alpha")
+    col.operator("arantools.bake_vcol_flow_alpha", icon='IMAGE_ALPHA')
     col.separator()
 
     # ── Debug view ────────────────────────────────────────────────────────
@@ -905,6 +1137,17 @@ def draw_vcol_flow_ui(layout, context):
         row.prop(props, 'solid_color', text="")
     d.prop(props, 'use_xray')
 
+    abox = col.box()
+    row = abox.row(align=True)
+    row.prop(props, 'show_alpha', toggle=True,
+             icon='HIDE_OFF' if props.show_alpha else 'HIDE_ON')
+    a = abox.column(align=True)
+    a.label(text="Reads the vertex color alpha", icon='INFO')
+    a.prop(props, 'alpha_view', text="")
+    if props.alpha_view == 'TINT':
+        a.prop(props, 'alpha_color')
+    a.prop(props, 'alpha_strength')
+
 
 # ============================================================================
 # Registration
@@ -918,6 +1161,7 @@ classes = (
     ARANTOOLS_OT_FlowMeshClear,
     ARANTOOLS_UL_FlowMeshes,
     ARANTOOLS_OT_BakeVColFlow,
+    ARANTOOLS_OT_BakeFlowAlpha,
 )
 
 
@@ -927,6 +1171,7 @@ def register():
     bpy.types.Scene.arantools_vcol_flow = PointerProperty(type=ARANTOOLS_PG_VColFlow)
     _handlers_register()
     _flow_cache.clear()
+    _alpha_cache.clear()
     if not bpy.app.timers.is_registered(_redraw_timer):
         bpy.app.timers.register(_redraw_timer, first_interval=0.5)
 
@@ -936,6 +1181,7 @@ def unregister():
     if bpy.app.timers.is_registered(_redraw_timer):
         bpy.app.timers.unregister(_redraw_timer)
     _flow_cache.clear()
+    _alpha_cache.clear()
     if hasattr(bpy.types.Scene, 'arantools_vcol_flow'):
         del bpy.types.Scene.arantools_vcol_flow
     for cls in reversed(classes):
