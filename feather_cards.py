@@ -6609,8 +6609,9 @@ def _auto_setup_open_scene_timer():
     try:
         scene = getattr(bpy.context, "scene", None)
         if scene is not None:
+            # Never switch arantools_active_tab here: the panel remembers the
+            # user's tab across reloads (_apply_last_tab in __init__.py).
             try:
-                scene.arantools_active_tab = 'HAIRCARDS'
                 scene.arantools_open_feather_cards = True
             except Exception:
                 pass

@@ -731,6 +731,10 @@ Click again to put the rig's bone visibility back"""
     bl_idname = "arantools.arp_bone_preview"
     bl_label  = "Show Export Bones"
 
+    # Re-runs (Tag as Custom Bones) pass the meshes of the previous preview,
+    # since the preview itself leaves only the armature selected.
+    mesh_names: bpy.props.StringProperty(options={'HIDDEN', 'SKIP_SAVE'})
+
     @classmethod
     def poll(cls, context):
         return context.scene.arantools_arp_export.target_armature is not None
@@ -745,7 +749,12 @@ Click again to put the rig's bone visibility back"""
             self.report({'INFO'}, "Bone preview off.")
             return {'FINISHED'}
 
-        files = _batch_files(context, props)
+        if self.mesh_names:
+            meshes = [bpy.data.objects[n] for n in self.mesh_names.split('\n')
+                      if n in bpy.data.objects]
+            files = [("", meshes)] if meshes else []
+        else:
+            files = _batch_files(context, props)
         if not files:
             self.report({'ERROR'}, "Add a mesh file (or select a mesh) first: "
                                    "ARP needs a mesh to export a skeleton.")
@@ -794,6 +803,7 @@ Click again to put the rig's bone visibility back"""
         _preview_report[arm.name] = {
             'exported': len(exported),
             'renamed': renamed,
+            'meshes': [m.name for m in files[0][1]],
             'cc_missing': cc_missing,
             'weighted_missing': weighted_missing,
             'deform_missing': deform_missing,
@@ -818,6 +828,36 @@ Click again to put the rig's bone visibility back"""
             msg += (f" — {len(weighted_missing)} weighted and "
                     f"{len(cc_missing)} custom (cc) bones left out")
         self.report({'WARNING'} if weighted_missing or cc_missing else {'INFO'}, msg)
+        return {'FINISHED'}
+
+
+class ARANTOOLS_OT_TagWeightedCustomBones(Operator):
+    """Tag every bone the mesh is weighted to but ARP leaves out as an ARP
+Custom Bone (the same 'cc' tag ARP's own Custom Bones button writes), then
+re-run the export bone preview to confirm they now export"""
+    bl_idname  = "arantools.arp_tag_weighted_custom"
+    bl_label   = "Tag as Custom Bones"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        arm = context.scene.arantools_arp_export.target_armature
+        return (arm is not None
+                and _preview_report.get(arm.name, {}).get('weighted_missing'))
+
+    def execute(self, context):
+        arm = context.scene.arantools_arp_export.target_armature
+        names = _preview_report[arm.name]['weighted_missing']
+        meshes = _preview_report[arm.name]['meshes']
+        for n in names:
+            # ARP tags pose AND edit bones (edit-bone props live on the Bone).
+            if n in arm.pose.bones:
+                arm.pose.bones[n]['cc'] = 1
+            if n in arm.data.bones:
+                arm.data.bones[n]['cc'] = 1
+        self.report({'INFO'}, f"Tagged {len(names)} bone(s) as Custom Bones.")
+        _bone_preview_restore(arm)
+        bpy.ops.arantools.arp_bone_preview(mesh_names='\n'.join(meshes))
         return {'FINISHED'}
 
 
@@ -1287,6 +1327,7 @@ classes = [
     ARANTOOLS_OT_BatchAnim_TickAll,
     ARANTOOLS_OT_BatchExportAll,
     ARANTOOLS_OT_BonePreview,
+    ARANTOOLS_OT_TagWeightedCustomBones,
     ARANTOOLS_OT_ExpSet_AddFromSelection,
     ARANTOOLS_OT_ExpSet_Add,
     ARANTOOLS_OT_ExpSet_Remove,

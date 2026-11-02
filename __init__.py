@@ -679,6 +679,12 @@ class ARANTOOLS_PT_main(Panel):
 
                 _names("Mesh is weighted to these but they are NOT exported "
                        "(tag as Custom Bones)", rep.get('weighted_missing', []), 'ERROR')
+                if rep.get('weighted_missing'):
+                    trow = pcol.row()
+                    trow.scale_y = 1.2
+                    trow.operator("arantools.arp_tag_weighted_custom",
+                                  text=f"Tag {len(rep['weighted_missing'])} as "
+                                       "Custom Bones", icon='BONE_DATA')
                 _names("Custom (cc) bones NOT exported", rep['cc_missing'], 'ERROR')
                 _names("Other deform bones not exported", rep['deform_missing'], 'INFO')
                 _names("Exported under another name", rep['renamed'], 'INFO')
