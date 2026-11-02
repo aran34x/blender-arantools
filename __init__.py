@@ -561,7 +561,7 @@ class ARANTOOLS_PT_main(Panel):
         col2.prop(props, "anim_only_active")
 
         # ── Export List: every file the buttons below will write ──────────
-        meshes = _export._batch_meshes(context, props)
+        mesh_files = _export._batch_files(context, props)
         actions = _export._batch_actions(props)
         box = layout.box()
         box.label(text="Export List", icon='PRESET')
@@ -578,31 +578,53 @@ class ARANTOOLS_PT_main(Panel):
                 split.label(text="[EMPTY NAME]", icon='ERROR')
             return r
 
-        # Meshes
+        # Mesh files: each is one FBX holding all of its meshes
         hdr = box.row(align=True)
         pose = "rest pose" if props.mesh_rest_pose else "current pose"
-        hdr.label(text=f"Meshes ({len(meshes)}, {pose})", icon='OUTLINER_OB_MESH')
-        hdr.operator("arantools.batch_mesh_add_selected", text="", icon='ADD')
-        if props.batch_meshes:
-            hdr.operator("arantools.batch_mesh_clear", text="", icon='TRASH')
-            for i, entry in enumerate(props.batch_meshes):
-                if entry.obj is None:
-                    r = box.row(align=True)
-                    r.label(text="[deleted mesh]", icon='ERROR')
-                else:
-                    r = _file_row(box, entry, "enabled", entry.obj.name,
-                                  _export._get_final_filename(entry.obj.name, props),
-                                  'MESH_DATA')
-                op = r.operator("arantools.batch_mesh_remove", text="", icon='X')
-                op.index = i
-        elif meshes:
-            for obj in meshes:
-                _file_row(box, None, "", obj.name,
-                          _export._get_final_filename(obj.name, props),
-                          'MESH_DATA')
-            box.label(text="From selection: + pins them to the list.", icon='INFO')
+        hdr.label(text=f"Mesh Files ({len(mesh_files)}, {pose})",
+                  icon='OUTLINER_OB_MESH')
+        hdr.operator("arantools.batch_file_add", text="", icon='ADD')
+        if props.batch_files:
+            hdr.operator("arantools.batch_file_clear", text="", icon='TRASH')
+            for i, f in enumerate(props.batch_files):
+                fbox = box.box()
+                r = fbox.row(align=True)
+                r.prop(f, "expanded", text="", emboss=False,
+                       icon='TRIA_DOWN' if f.expanded else 'TRIA_RIGHT')
+                r.prop(f, "enabled", text="")
+                r.prop(f, "name", text="")
+                r.operator("arantools.batch_file_add_meshes", text="",
+                           icon='ADD').index = i
+                r.operator("arantools.batch_file_select", text="",
+                           icon='RESTRICT_SELECT_OFF').index = i
+                r.operator("arantools.batch_file_remove", text="",
+                           icon='X').index = i
+                out = _export._get_final_filename(f.name, props)
+                live = sum(1 for e in f.meshes if e.obj is not None)
+                fbox.label(text=(f"{out}.fbx  ({live} mesh{'es' if live != 1 else ''})"
+                                 if out else "[EMPTY NAME]"),
+                           icon='FORWARD' if out and live else 'ERROR')
+                if not f.expanded:
+                    continue
+                mcol = fbox.column(align=True)
+                if not f.meshes:
+                    mcol.label(text="Empty: select meshes, then +.", icon='INFO')
+                for mi, entry in enumerate(f.meshes):
+                    mr = mcol.row(align=True)
+                    mr.label(text=entry.obj.name if entry.obj else "[deleted mesh]",
+                             icon='MESH_DATA' if entry.obj else 'ERROR')
+                    op = mr.operator("arantools.batch_file_remove_mesh",
+                                     text="", icon='X', emboss=False)
+                    op.index = i
+                    op.mesh_index = mi
+        elif mesh_files:
+            for name, _meshes in mesh_files:
+                _file_row(box, None, "", name,
+                          _export._get_final_filename(name, props), 'MESH_DATA')
+            box.label(text="One file per selected mesh. + makes a file "
+                           "from the selection.", icon='INFO')
         else:
-            box.label(text="Select meshes, then + to add them.", icon='INFO')
+            box.label(text="Select meshes, then + to make a file.", icon='INFO')
 
         # Animations
         box.separator()
@@ -632,7 +654,7 @@ class ARANTOOLS_PT_main(Panel):
                           _export._get_anim_filename(act.name, props), 'ACTION')
 
         # ── Export buttons ────────────────────────────────────────────────
-        total = len(meshes) + len(actions)
+        total = len(mesh_files) + len(actions)
         big = layout.row()
         big.scale_y = 1.4
         big.enabled = bool(arm) and total > 0

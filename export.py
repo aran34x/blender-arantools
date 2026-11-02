@@ -36,13 +36,18 @@ def _iter_armature_actions(armature):
                 break
 
 
-def _batch_meshes(context, props):
-    """Meshes 'Export Meshes' writes: the pinned Export List when it has
-    entries (ticked ones only), otherwise the current selection."""
-    if props.batch_meshes:
-        return [e.obj for e in props.batch_meshes
-                if e.enabled and e.obj is not None]
-    return [o for o in context.selected_objects
+def _batch_files(context, props):
+    """Mesh files 'Export Meshes' writes, as (name, [meshes]) pairs — one FBX
+    each. The Export List's ticked files when it has any, otherwise one file
+    per selected mesh. Files with no live meshes are left out."""
+    if props.batch_files:
+        files = []
+        for f in props.batch_files:
+            meshes = [e.obj for e in f.meshes if e.obj is not None]
+            if f.enabled and meshes:
+                files.append((f.name, meshes))
+        return files
+    return [(o.name, [o]) for o in context.selected_objects
             if o.type == 'MESH' and o != props.target_armature]
 
 
@@ -161,17 +166,20 @@ class ARANTOOLS_PG_ExportSet(bpy.types.PropertyGroup):
     expanded: bpy.props.BoolProperty(default=True)
 
 
-class ARANTOOLS_PG_BatchMesh(bpy.types.PropertyGroup):
-    obj: bpy.props.PointerProperty(
-        name="Mesh",
-        type=bpy.types.Object,
-        poll=lambda self, obj: obj.type == 'MESH',
+class ARANTOOLS_PG_BatchFile(bpy.types.PropertyGroup):
+    """One mesh FBX in the Export List: every mesh in it goes into the same file."""
+    name: bpy.props.StringProperty(
+        name="File Name",
+        description="Name of this FBX before the Mesh Naming rules are applied",
+        default="Mesh",
     )
     enabled: bpy.props.BoolProperty(
         name="Export",
-        description="Include this mesh when exporting",
+        description="Include this file when exporting",
         default=True,
     )
+    expanded: bpy.props.BoolProperty(default=True)
+    meshes: bpy.props.CollectionProperty(type=ARANTOOLS_PG_ExportSetMesh)
 
 
 class ARANTOOLS_PG_AnimExportItem(bpy.types.PropertyGroup):
@@ -225,7 +233,7 @@ class ARANTOOLS_PG_ARPExport(bpy.types.PropertyGroup):
     )
     prefix_str: bpy.props.StringProperty(name="Prefix", default="")
     suffix_str: bpy.props.StringProperty(name="Suffix", default="")
-    batch_meshes: bpy.props.CollectionProperty(type=ARANTOOLS_PG_BatchMesh)
+    batch_files: bpy.props.CollectionProperty(type=ARANTOOLS_PG_BatchFile)
     mesh_rest_pose: bpy.props.BoolProperty(
         name="Meshes in Rest Pose",
         description="Put the armature in Rest Position while exporting meshes, "
@@ -301,9 +309,10 @@ Sets 'Selected Objects Only' and disables 'Bake Animations' automatically."""
             self.report({'ERROR'}, f"Export folder does not exist: {folder_path}")
             return {'CANCELLED'}
 
-        objects_to_process = _batch_meshes(context, props)
-        if not objects_to_process:
-            self.report({'WARNING'}, "No meshes in the Export List or selected.")
+        files = _batch_files(context, props)
+        if not files:
+            self.report({'WARNING'}, "No mesh files in the Export List "
+                                     "and no meshes selected.")
             return {'CANCELLED'}
 
         # ── Store and apply required ARP settings ─────────────────────────
@@ -320,25 +329,26 @@ Sets 'Selected Objects Only' and disables 'Bake Animations' automatically."""
 
         count = 0
         try:
-            for obj in objects_to_process:
+            for name, meshes in files:
                 try:
                     _deselect_all(context)
-                    obj.select_set(True)
+                    for obj in meshes:
+                        obj.select_set(True)
                     armature.select_set(True)
                     context.view_layer.objects.active = armature
 
-                    filename = _get_final_filename(obj.name, props)
+                    filename = _get_final_filename(name, props)
                     if not filename.strip():
-                        print(f"Skipping {obj.name}: resulting filename is empty.")
+                        print(f"Skipping {name}: resulting filename is empty.")
                         continue
 
                     filepath = os.path.join(folder_path, f"{filename}.fbx")
-                    print(f"Exporting: {obj.name} → {filename}.fbx")
+                    print(f"Exporting: {filename}.fbx  ({len(meshes)} mesh(es))")
                     bpy.ops.arp.arp_export_fbx_panel(filepath=filepath)
                     count += 1
                 except Exception as e:
-                    self.report({'ERROR'}, f"Failed on '{obj.name}': {e}")
-                    print(f"Error on {obj.name}: {e}")
+                    self.report({'ERROR'}, f"Failed on '{name}': {e}")
+                    print(f"Error on {name}: {e}")
         finally:
             # ── Restore ARP settings ───────────────────────────────────────
             if prev_sel_only  is not None: _arp_set(scene, 'arp_ge_sel_only',  prev_sel_only)
@@ -446,51 +456,125 @@ Files go to an 'Animations' subfolder of the export folder."""
 # ARP Batch Export — Export List operators
 # ============================================================================
 
-class ARANTOOLS_OT_BatchMesh_AddSelected(Operator):
-    """Pin the selected meshes into the Export List. Once the list has
-entries, Export Meshes writes the list instead of the selection."""
-    bl_idname  = "arantools.batch_mesh_add_selected"
-    bl_label   = "Add Selected Meshes"
+def _batch_file(context, index):
+    files = context.scene.arantools_arp_export.batch_files
+    return files[index] if 0 <= index < len(files) else None
+
+
+class ARANTOOLS_OT_BatchFile_Add(Operator):
+    """Add a mesh file to the Export List, filled with the selected meshes.
+Every mesh in a file is written into that one FBX. Once the list has
+files, Export Meshes writes the list instead of the selection."""
+    bl_idname  = "arantools.batch_file_add"
+    bl_label   = "Add File"
     bl_options = {'REGISTER', 'UNDO'}
 
     def execute(self, context):
         props = context.scene.arantools_arp_export
-        have = {e.obj for e in props.batch_meshes}
-        added = 0
-        for obj in context.selected_objects:
-            if obj.type != 'MESH' or obj == props.target_armature or obj in have:
-                continue
-            props.batch_meshes.add().obj = obj
-            added += 1
-        if not added:
-            self.report({'WARNING'}, "No new meshes selected.")
-            return {'CANCELLED'}
+        meshes = _selected_meshes(context, props.target_armature)
+        f = props.batch_files.add()
+        active = context.active_object
+        if active in meshes:
+            f.name = active.name
+        elif meshes:
+            f.name = meshes[0].name
+        for obj in meshes:
+            f.meshes.add().obj = obj
         return {'FINISHED'}
 
 
-class ARANTOOLS_OT_BatchMesh_Remove(Operator):
-    """Remove this mesh from the Export List."""
-    bl_idname  = "arantools.batch_mesh_remove"
-    bl_label   = "Remove Mesh"
+class ARANTOOLS_OT_BatchFile_Remove(Operator):
+    """Remove this file from the Export List."""
+    bl_idname  = "arantools.batch_file_remove"
+    bl_label   = "Remove File"
     bl_options = {'REGISTER', 'UNDO'}
 
     index: bpy.props.IntProperty()
 
     def execute(self, context):
         props = context.scene.arantools_arp_export
-        if 0 <= self.index < len(props.batch_meshes):
-            props.batch_meshes.remove(self.index)
+        if 0 <= self.index < len(props.batch_files):
+            props.batch_files.remove(self.index)
         return {'FINISHED'}
 
 
-class ARANTOOLS_OT_BatchMesh_Clear(Operator):
-    """Empty the mesh part of the Export List (falls back to the selection)."""
-    bl_idname  = "arantools.batch_mesh_clear"
-    bl_label   = "Clear Mesh List"
+class ARANTOOLS_OT_BatchFile_Clear(Operator):
+    """Remove every mesh file from the Export List (falls back to the
+selection: one file per selected mesh)."""
+    bl_idname  = "arantools.batch_file_clear"
+    bl_label   = "Clear Mesh Files"
     bl_options = {'REGISTER', 'UNDO'}
 
+    def invoke(self, context, event):
+        return context.window_manager.invoke_confirm(self, event)
+
     def execute(self, context):
-        context.scene.arantools_arp_export.batch_meshes.clear()
+        context.scene.arantools_arp_export.batch_files.clear()
+        return {'FINISHED'}
+
+
+class ARANTOOLS_OT_BatchFile_AddMeshes(Operator):
+    """Add the selected meshes to this file."""
+    bl_idname  = "arantools.batch_file_add_meshes"
+    bl_label   = "Add Selected to File"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    index: bpy.props.IntProperty()
+
+    def execute(self, context):
+        f = _batch_file(context, self.index)
+        if f is None:
+            return {'CANCELLED'}
+        props = context.scene.arantools_arp_export
+        have = {e.obj for e in f.meshes}
+        added = 0
+        for obj in _selected_meshes(context, props.target_armature):
+            if obj not in have:
+                f.meshes.add().obj = obj
+                added += 1
+        if not added:
+            self.report({'WARNING'}, "No new meshes selected.")
+            return {'CANCELLED'}
+        return {'FINISHED'}
+
+
+class ARANTOOLS_OT_BatchFile_RemoveMesh(Operator):
+    """Take this mesh out of the file."""
+    bl_idname  = "arantools.batch_file_remove_mesh"
+    bl_label   = "Remove Mesh from File"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    index: bpy.props.IntProperty()
+    mesh_index: bpy.props.IntProperty()
+
+    def execute(self, context):
+        f = _batch_file(context, self.index)
+        if f is not None and 0 <= self.mesh_index < len(f.meshes):
+            f.meshes.remove(self.mesh_index)
+        return {'FINISHED'}
+
+
+class ARANTOOLS_OT_BatchFile_Select(Operator):
+    """Select this file's meshes in the viewport."""
+    bl_idname  = "arantools.batch_file_select"
+    bl_label   = "Select File Meshes"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    index: bpy.props.IntProperty()
+
+    def execute(self, context):
+        f = _batch_file(context, self.index)
+        if f is None:
+            return {'CANCELLED'}
+        meshes = [e.obj for e in f.meshes
+                  if e.obj is not None and e.obj.name in context.view_layer.objects]
+        if context.mode != 'OBJECT':
+            bpy.ops.object.mode_set(mode='OBJECT')
+        _deselect_all(context)
+        for obj in meshes:
+            obj.select_set(True)
+        if meshes:
+            context.view_layer.objects.active = meshes[0]
         return {'FINISHED'}
 
 
@@ -518,7 +602,7 @@ animation, each as its own FBX via Auto-Rig Pro."""
     def execute(self, context):
         props = context.scene.arantools_arp_export
         ran = False
-        if _batch_meshes(context, props):
+        if _batch_files(context, props):
             bpy.ops.arantools.arp_batch_export()
             ran = True
         if _batch_actions(props):
@@ -982,14 +1066,17 @@ anything already there. The folder is created if missing."""
 classes = [
     ARANTOOLS_PG_ExportSetMesh,
     ARANTOOLS_PG_ExportSet,
-    ARANTOOLS_PG_BatchMesh,
+    ARANTOOLS_PG_BatchFile,
     ARANTOOLS_PG_AnimExportItem,
     ARANTOOLS_PG_ARPExport,
     ARANTOOLS_OT_ARPBatchExport,
     ARANTOOLS_OT_ARPAnimExport,
-    ARANTOOLS_OT_BatchMesh_AddSelected,
-    ARANTOOLS_OT_BatchMesh_Remove,
-    ARANTOOLS_OT_BatchMesh_Clear,
+    ARANTOOLS_OT_BatchFile_Add,
+    ARANTOOLS_OT_BatchFile_Remove,
+    ARANTOOLS_OT_BatchFile_Clear,
+    ARANTOOLS_OT_BatchFile_AddMeshes,
+    ARANTOOLS_OT_BatchFile_RemoveMesh,
+    ARANTOOLS_OT_BatchFile_Select,
     ARANTOOLS_OT_BatchAnim_TickAll,
     ARANTOOLS_OT_BatchExportAll,
     ARANTOOLS_OT_ExpSet_AddFromSelection,
