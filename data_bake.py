@@ -97,11 +97,15 @@ class ARANTOOLS_PG_VColFlow(PropertyGroup):
         name="Space",
         description="How the direction is encoded in the color",
         items=[
+            ('WISP',    "Unreal Wisp Shader", "Encoded for BS_Wisp_Body_Mat_Base / BS_Wisp_FlowMap "
+                                              "with 'sRGB Vertex Colors' on: the shader's axis swap "
+                                              "and sRGB decode are pre-applied, so the flow and "
+                                              "alpha arrive in Unreal exactly as baked"),
             ('OBJECT',  "Object",  "RGB = direction in the mesh's local space (x0.5 + 0.5)"),
             ('TANGENT', "Tangent", "RG = direction along the UV tangent / bitangent (x0.5 + 0.5), "
                                    "like a flow map. Needs a UV map"),
         ],
-        default='OBJECT')
+        default='WISP')
     uv_map: StringProperty(
         name="UV Map",
         description="UV map that defines the tangent frame. Empty = the active UV map",
@@ -306,6 +310,45 @@ def _smooth_along(T, cyclic, passes):
             Tn = np.vstack([T[1:], T[-1:]])
             T = 0.25 * Tp + 0.5 * T + 0.25 * Tn
     return T
+
+
+# ── Unreal Wisp shader encoding ─────────────────────────────────────────────
+# BS_Wisp_FlowMap ("sRGB Vertex Colors" on) decodes l = sRGBToLinear(color),
+# then Velocity = (-(l.g - 0.5), -(l.r - 0.5), l.b - 0.5) in UE mesh-local space,
+# and Flowmaps_3D moves the pattern along +Velocity. BS_Wisp_Body_Mat_Base also
+# runs the alpha through sRGBToLinear before using it as opacity.
+# UE local = (Blender x, -Blender y, Blender z) for an ARP/FBX export, so a
+# Blender local direction d must give Velocity = (d.x, -d.y, d.z) * 0.5:
+#   l.r = 0.5 + d.y/2   l.g = 0.5 - d.x/2   l.b = 0.5 + d.z/2
+# and the stored color is linear_to_srgb(l), which the shader undoes exactly
+# (the engine's sRGBToLinear is the standard IEC piecewise curve).
+
+def _srgb_to_linear(c):
+    c = np.asarray(c, dtype=np.float64)
+    return np.where(c <= 0.04045, c / 12.92, np.power((c + 0.055) / 1.055, 2.4))
+
+
+def _linear_to_srgb(l):
+    l = np.clip(np.asarray(l, dtype=np.float64), 0.0, 1.0)
+    return np.where(l <= 0.0031308, l * 12.92, 1.055 * np.power(l, 1.0 / 2.4) - 0.055)
+
+
+def _wisp_encode_dir(d):
+    l = np.column_stack([0.5 + d[:, 1] * 0.5, 0.5 - d[:, 0] * 0.5, 0.5 + d[:, 2] * 0.5])
+    return _linear_to_srgb(l)
+
+
+def _wisp_decode_dir(c):
+    l = _srgb_to_linear(c[:, 0:3])
+    return np.column_stack([(0.5 - l[:, 1]) * 2.0, (l[:, 0] - 0.5) * 2.0, (l[:, 2] - 0.5) * 2.0])
+
+
+def _alpha_to_color(alpha, space):
+    return _linear_to_srgb(alpha) if space == 'WISP' else alpha
+
+
+def _alpha_from_color(a, space):
+    return _srgb_to_linear(a) if space == 'WISP' else a
 
 
 def _normalize(V):
@@ -527,13 +570,17 @@ def bake_alpha_only(obj, props):
     mw = np.array(obj.matrix_world)
     co_w = co_l @ mw[:3, :3].T + mw[:3, 3]
     alpha = compute_alpha(co_w, props)
+    meta = mesh.get(_META_KEY)
     attr = mesh.color_attributes.get(props.attribute)
     if attr is not None and attr.domain == 'POINT':
         col = _read_colors(attr)  # keep the flow (also from an older float bake)
+        space = meta.get("space", props.space) if meta else props.space
     else:
-        col = np.full((nv, 4), 0.5, dtype=np.float32)  # no flow yet: neutral
+        space = props.space  # no flow yet: neutral (zero) direction
+        neutral = _linear_to_srgb(0.5) if space == 'WISP' else 0.5
+        col = np.full((nv, 4), neutral, dtype=np.float32)
     attr = _ensure_color_attr(mesh, props.attribute)
-    col[:, 3] = alpha
+    col[:, 3] = _alpha_to_color(alpha, space)
     attr.data.foreach_set(_color_prop(attr), col.ravel())
     if _META_KEY not in mesh:
         mesh[_META_KEY] = {"attribute": props.attribute, "space": props.space,
@@ -623,9 +670,11 @@ def bake_flow(obj, samples, props):
         xy = _normalize(xy)
         col[:, 0:2] = xy * 0.5 + 0.5
         col[:, 2] = 0.5
+    elif props.space == 'WISP':
+        col[:, 0:3] = _wisp_encode_dir(flow)
     else:
         col[:, 0:3] = flow * 0.5 + 0.5
-    col[:, 3] = compute_alpha(co_w, props, dmin)
+    col[:, 3] = _alpha_to_color(compute_alpha(co_w, props, dmin), props.space)
 
     attr = _ensure_color_attr(mesh, props.attribute)
     attr.data.foreach_set(_color_prop(attr), col.astype(np.float32).ravel())
@@ -818,6 +867,7 @@ def _decode_alpha(obj, props):
     mesh = obj.data
     meta = mesh.get(_META_KEY)
     name = meta.get("attribute", props.attribute) if meta else props.attribute
+    space = meta.get("space", 'OBJECT') if meta else props.space
     attr = mesh.color_attributes.get(name)
     nv = len(mesh.vertices)
     if attr is None or nv == 0:
@@ -825,6 +875,7 @@ def _decode_alpha(obj, props):
     col = np.empty(len(attr.data) * 4, dtype=np.float64)
     attr.data.foreach_get(_color_prop(attr), col)
     col = col.reshape(-1, 4)
+    col[:, 3] = _alpha_from_color(col[:, 3], space)
     if attr.domain == 'CORNER':
         vi = np.empty(len(mesh.loops), dtype=np.int64)
         mesh.loops.foreach_get('vertex_index', vi)
@@ -887,6 +938,8 @@ def _decode(obj, props):
         x = c[:, 0:1] * 2.0 - 1.0
         y = c[:, 1:2] * 2.0 - 1.0
         d = x * T[pick] + y * B[pick]
+    elif space == 'WISP':
+        d = _wisp_decode_dir(c)
     else:
         d = c[:, 0:3] * 2.0 - 1.0
     valid = np.linalg.norm(d, axis=1) > 1e-4
@@ -1120,7 +1173,7 @@ def draw_vcol_flow_ui(layout, context):
     col.label(text="Color Attribute:", icon='GROUP_VCOL')
     col.prop(props, 'attribute', text="")
     row = col.row(align=True)
-    row.prop(props, 'space', expand=True)
+    row.prop(props, 'space', text="")
     if props.space == 'TANGENT':
         target = context.active_object if context.active_object in meshes else (
             meshes[0] if meshes else None)
