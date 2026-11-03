@@ -89,9 +89,9 @@ class ARANTOOLS_PG_VColFlow(PropertyGroup):
     attribute: StringProperty(
         name="Attribute",
         description="Color attribute (vertex color) the flow is written to. "
-                    "Created as a per-vertex Float Color attribute. Export the "
-                    "FBX with linear vertex colors so the values reach the "
-                    "engine untouched",
+                    "Stored as a per-vertex Byte Color and kept as the FIRST color "
+                    "attribute, so an ARP export with its default (sRGB) Vertex "
+                    "Colors setting gives Unreal exactly these values",
         default="Flow")
     space: EnumProperty(
         name="Space",
@@ -379,14 +379,59 @@ def _tangent_frames(mesh, uv_name):
     return T, B
 
 
+# The flow is DATA, so it must reach the engine bit-exact. Unreal's FBX import
+# (both the FBX SDK and the ufbx parser) stores the file value as bytes and the
+# material's VertexColor reads those bytes raw, so the value in the FBX file is
+# the value the shader sees. ARP exports with Vertex Colors = sRGB by default,
+# which writes `color_srgb`. For a BYTE_COLOR attribute that is exactly the
+# stored bytes, so the data goes through untouched with ARP's default settings.
+# (A FLOAT_COLOR attribute would get a linear->sRGB curve applied instead.)
+# Unreal also only imports the FIRST color layer, see _make_first().
+
+def _color_prop(attr):
+    """The per-element property whose value equals what the FBX file stores."""
+    return 'color_srgb' if attr.data_type == 'BYTE_COLOR' else 'color'
+
+
+def _read_colors(attr):
+    col = np.empty(len(attr.data) * 4, dtype=np.float32)
+    attr.data.foreach_get(_color_prop(attr), col)
+    return col.reshape(-1, 4)
+
+
 def _ensure_color_attr(mesh, name):
     attr = mesh.color_attributes.get(name)
-    if attr is not None and (attr.domain != 'POINT' or attr.data_type != 'FLOAT_COLOR'):
+    if attr is not None and (attr.domain != 'POINT' or attr.data_type != 'BYTE_COLOR'):
         mesh.color_attributes.remove(attr)
         attr = None
     if attr is None:
-        attr = mesh.color_attributes.new(name, 'FLOAT_COLOR', 'POINT')
+        attr = mesh.color_attributes.new(name, 'BYTE_COLOR', 'POINT')
     return attr
+
+
+def _make_first(mesh, name):
+    """Make `name` the first color attribute, since Unreal imports only the first
+    FBX color layer. The attributes in front of it are re-created behind it with
+    their data copied exactly. Returns the names that were moved."""
+    names = [a.name for a in mesh.color_attributes]
+    if not names or names[0] == name or name not in names:
+        return []
+    moved = []
+    for other in names:
+        if other == name:
+            continue
+        a = mesh.color_attributes[other]
+        dtype, domain, prop = a.data_type, a.domain, _color_prop(a)
+        data = np.empty(len(a.data) * 4, dtype=np.float32)
+        a.data.foreach_get(prop, data)
+        mesh.color_attributes.remove(a)
+        b = mesh.color_attributes.new(other, dtype, domain)
+        b.data.foreach_set(prop, data)
+        moved.append(other)
+    flow = mesh.color_attributes[name]
+    mesh.color_attributes.active_color = flow
+    mesh.color_attributes.render_color_index = 0
+    return moved
 
 
 # ============================================================================
@@ -483,22 +528,21 @@ def bake_alpha_only(obj, props):
     co_w = co_l @ mw[:3, :3].T + mw[:3, 3]
     alpha = compute_alpha(co_w, props)
     attr = mesh.color_attributes.get(props.attribute)
-    if attr is not None and attr.domain == 'POINT' and attr.data_type == 'FLOAT_COLOR':
-        col = np.empty(nv * 4, dtype=np.float32)
-        attr.data.foreach_get('color', col)
-        col = col.reshape(nv, 4)
+    if attr is not None and attr.domain == 'POINT':
+        col = _read_colors(attr)  # keep the flow (also from an older float bake)
     else:
-        attr = _ensure_color_attr(mesh, props.attribute)
         col = np.full((nv, 4), 0.5, dtype=np.float32)  # no flow yet: neutral
+    attr = _ensure_color_attr(mesh, props.attribute)
     col[:, 3] = alpha
-    attr.data.foreach_set('color', col.ravel())
+    attr.data.foreach_set(_color_prop(attr), col.ravel())
     if _META_KEY not in mesh:
         mesh[_META_KEY] = {"attribute": props.attribute, "space": props.space,
                            "uv": props.uv_map}
+    moved = _make_first(mesh, props.attribute)
     mesh.update()
     _flow_cache.pop(obj.name, None)
     _alpha_cache.pop(obj.name, None)
-    return nv
+    return nv, moved
 
 
 def bake_flow(obj, samples, props):
@@ -584,14 +628,15 @@ def bake_flow(obj, samples, props):
     col[:, 3] = compute_alpha(co_w, props, dmin)
 
     attr = _ensure_color_attr(mesh, props.attribute)
-    attr.data.foreach_set('color', col.astype(np.float32).ravel())
+    attr.data.foreach_set(_color_prop(attr), col.astype(np.float32).ravel())
     mesh.color_attributes.active_color = attr
     mesh[_META_KEY] = {"attribute": props.attribute, "space": props.space,
                        "uv": props.uv_map}
+    moved = _make_first(mesh, props.attribute)
     mesh.update()
     _flow_cache.pop(obj.name, None)
     _alpha_cache.pop(obj.name, None)
-    return nv
+    return nv, moved
 
 
 def _bbox_diag_world(obj):
@@ -695,6 +740,7 @@ class ARANTOOLS_OT_BakeVColFlow(Operator):
             bpy.ops.object.mode_set(mode='OBJECT')
 
         t0 = time.perf_counter()
+        reordered = []
         total = 0
         for obj in meshes:
             spacing = props.sample_spacing or max(_bbox_diag_world(obj) / 1000.0, 1e-5)
@@ -703,7 +749,10 @@ class ARANTOOLS_OT_BakeVColFlow(Operator):
                 self.report({'ERROR'}, "The selected curve(s) have no usable splines")
                 return {'CANCELLED'}
             try:
-                total += bake_flow(obj, samples, props)
+                n, moved = bake_flow(obj, samples, props)
+                total += n
+                if moved:
+                    reordered.append(f"{obj.name}: moved {', '.join(moved)} behind it")
             except RuntimeError as e:
                 self.report({'ERROR'}, str(e))
                 return {'CANCELLED'}
@@ -713,6 +762,9 @@ class ARANTOOLS_OT_BakeVColFlow(Operator):
         self.report({'INFO'},
                     f"Baked flow into '{props.attribute}' on {len(meshes)} mesh(es), "
                     f"{total} vertices ({time.perf_counter() - t0:.2f}s)")
+        if reordered:
+            self.report({'WARNING'}, f"'{props.attribute}' is now the FIRST color attribute "
+                        f"(Unreal imports only the first): " + "; ".join(reordered))
         _tag_view3d_redraw()
         return {'FINISHED'}
 
@@ -736,16 +788,23 @@ class ARANTOOLS_OT_BakeFlowAlpha(Operator):
         if context.object is not None and context.object.mode != 'OBJECT':
             bpy.ops.object.mode_set(mode='OBJECT')
         t0 = time.perf_counter()
+        reordered = []
         total = 0
         for obj in meshes:
             try:
-                total += bake_alpha_only(obj, props)
+                n, moved = bake_alpha_only(obj, props)
+                total += n
+                if moved:
+                    reordered.append(f"{obj.name}: moved {', '.join(moved)} behind it")
             except RuntimeError as e:
                 self.report({'ERROR'}, str(e))
                 return {'CANCELLED'}
         self.report({'INFO'},
                     f"Baked alpha into '{props.attribute}' on {len(meshes)} mesh(es), "
                     f"{total} vertices ({time.perf_counter() - t0:.2f}s)")
+        if reordered:
+            self.report({'WARNING'}, f"'{props.attribute}' is now the FIRST color attribute "
+                        f"(Unreal imports only the first): " + "; ".join(reordered))
         _tag_view3d_redraw()
         return {'FINISHED'}
 
@@ -764,7 +823,7 @@ def _decode_alpha(obj, props):
     if attr is None or nv == 0:
         return None
     col = np.empty(len(attr.data) * 4, dtype=np.float64)
-    attr.data.foreach_get('color', col)
+    attr.data.foreach_get(_color_prop(attr), col)
     col = col.reshape(-1, 4)
     if attr.domain == 'CORNER':
         vi = np.empty(len(mesh.loops), dtype=np.int64)
@@ -807,7 +866,7 @@ def _decode(obj, props):
         return None
 
     col = np.empty(len(attr.data) * 4, dtype=np.float64)
-    attr.data.foreach_get('color', col)
+    attr.data.foreach_get(_color_prop(attr), col)
     col = col.reshape(-1, 4)
     if attr.domain == 'CORNER':  # hand-converted attribute: average per vertex
         vi = np.empty(len(mesh.loops), dtype=np.int64)
