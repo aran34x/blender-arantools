@@ -276,6 +276,12 @@ def _build_tree(data, td, built):
     return nt
 
 
+def is_outdated():
+    """The group exists but was built by an older version of this builder."""
+    nt = bpy.data.node_groups.get(ROOT_NAME)
+    return nt is not None and nt.get("arantools_ocd_build") != BUILD_VERSION
+
+
 def ensure_group(rebuild=False):
     """Return the rebuilt OCD breakage group, building it if missing/outdated."""
     nt = bpy.data.node_groups.get(ROOT_NAME)

@@ -9,20 +9,24 @@ so each brick gets its own random values):
   2. Bevel with a noise-driven width (Mesh Bevel node; start/end ×
      left/right offsets each read their own noise, so the width tapers
      unevenly along every edge).
-  3. Global noise BEFORE the cut — the brick is subdivided and warped as a
-     whole by a low-frequency vector noise (its own noise patch per brick).
-Then on all bricks:
-  4. The cut — OCD 2.5.0's breakage (`OCD_Plus_2.5.0`), rebuilt
-     node-for-node by `ocd_breakage.py` and verified bit-identical to the
-     original. All of OCD's inputs are mirrored on this modifier with
-     OCD's own defaults. Switched by the `OCD Breakage` checkbox (the
-     header of the "Breakage (OCD)" panel), off by default — it's the
-     expensive part.
+  3. Warps BEFORE the cut — the brick is subdivided, then offset by
+     • a global warp: one world-space noise shared by the whole wall, so
+       neighbouring bricks bend together, and
+     • a per-brick warp: the brick's own noise patch in its local space,
+       with a random strength per brick, so every brick gets its own shape.
+  A `brick_id` point attribute is written, and the result goes through a
+  Bake node so the whole brick stage can be baked (modifier → Bake) and
+  stops recomputing while OCD is tweaked.
+
+The cut is a SEPARATE modifier, "OCD Breakage", placed right after Brick
+Damage. It is OCD 2.5.0's breakage (`OCD_Plus_2.5.0`) rebuilt node-for-node
+by `ocd_breakage.py` — used directly as the modifier's node group, so its
+settings are exactly OCD's and nothing wraps it. The N-panel's OCD button
+adds / enables it, and turning it off disables it (viewport + render) so it
+costs nothing.
 
 The N-panel only has Add / Reseed / OCD on-off; every setting is edited
-in the modifier itself.
-
-A `brick_id` point attribute is written before the cut.
+in the modifiers themselves.
 """
 
 import bpy
@@ -36,10 +40,10 @@ MOD_NAME = "Brick Damage"
 
 # Bumped whenever the node tree definition changes, so an outdated group in an
 # old .blend can be detected and offered for rebuild.
-GEONODE_VERSION = 3
+GEONODE_VERSION = 5
 
-OCD_TOGGLE = "OCD Breakage"     # bool input switching the OCD cut on/off
-_SEED_INPUTS = ("Seed", "Noise Seed")   # ours + OCD's, both rerolled by Reseed
+OCD_MOD_NAME = "OCD Breakage"   # the separate OCD modifier
+_OCD_SEED = "Noise Seed"        # OCD's seed input, rerolled by Reseed
 
 
 # ============================================================================
@@ -75,26 +79,37 @@ _INPUTS = [
     ('Bevel', 'Sharp Angle', 'NodeSocketFloat', 0.5236, 0.0, 3.1416, 'ANGLE',
      "Edges sharper than this get bevelled"),
 
-    ('Global Noise', 'Warp Strength', 'NodeSocketFloat', 0.004, 0.0, 10.0, 'DISTANCE',
-     "How far the whole brick is warped by the low-frequency noise (before the cut). 0 = off"),
-    ('Global Noise', 'Warp Scale', 'NodeSocketFloat', 5.0, 0.0, 1000.0, None,
+    ('Global Warp', 'Warp Strength', 'NodeSocketFloat', 0.004, 0.0, 10.0, 'DISTANCE',
+     "How far the wall is warped by ONE world-space noise shared by all bricks, so neighbours bend together. 0 = off"),
+    ('Global Warp', 'Warp Scale', 'NodeSocketFloat', 5.0, 0.0, 1000.0, None,
      "Frequency of the warp noise (per metre)"),
-    ('Global Noise', 'Warp Detail', 'NodeSocketFloat', 2.0, 0.0, 15.0, None,
+    ('Global Warp', 'Warp Detail', 'NodeSocketFloat', 2.0, 0.0, 15.0, None,
      "Octaves of the warp noise"),
-    ('Global Noise', 'Warp Subdivisions', 'NodeSocketInt', 3, 0, 6, None,
-     "Subdivision levels added so the brick has vertices to bend"),
+    ('Per Brick Warp', 'Brick Warp Strength', 'NodeSocketFloat', 0.003, 0.0, 10.0, 'DISTANCE',
+     "How far each brick is warped by its OWN noise (each brick gets a different shape). 0 = off"),
+    ('Per Brick Warp', 'Brick Warp Scale', 'NodeSocketFloat', 8.0, 0.0, 1000.0, None,
+     "Frequency of the per-brick warp noise (per metre)"),
+    ('Per Brick Warp', 'Brick Warp Detail', 'NodeSocketFloat', 1.0, 0.0, 15.0, None,
+     "Octaves of the per-brick warp noise"),
+    ('Per Brick Warp', 'Brick Warp Random', 'NodeSocketFloat', 0.6, 0.0, 1.0, 'FACTOR',
+     "Random strength per brick: 0 = every brick warped equally, 1 = anywhere from none to full"),
+
+    ('Global Warp', 'Warp Subdivisions', 'NodeSocketInt', 3, 0, 6, None,
+     "Subdivision levels added so the bricks have vertices to bend (used by both warps)"),
 ]
 
-# A panel-toggle socket takes its panel's name, so the OCD panel and its
-# on/off checkbox share one name.
-_OCD_PANEL = OCD_TOGGLE
 # Old panel names → current, so Rebuild carries settings across renames.
-_PANEL_ALIASES = {"Breakage (OCD)": _OCD_PANEL}
+_PANEL_ALIASES = {"Global Noise": "Global Warp"}
+
+# Panels that held OCD's settings when OCD lived inside this modifier
+# (v3/v4) → the matching panel of the standalone OCD group ("" = top level).
+_OLD_OCD_PANELS = {"Breakage (OCD)": "", "OCD Breakage": "",
+                   "OCD · Damage Mask": "Damage Mask",
+                   "OCD · Noise - Pos. Rot. Scale": "Noise - Pos. Rot. Scale"}
+_OLD_OCD_TOGGLE = "OCD Breakage"
 
 
 def _build_interface(nt):
-    """Own inputs, then a mirror of every OCD input. Returns
-    (links, menu_defaults): links = [(our socket identifier, OCD input index)]."""
     nt.interface.new_socket("Geometry", in_out='INPUT', socket_type='NodeSocketGeometry')
     panels = {}
     for panel, name, stype, default, mn, mx, subtype, desc in _INPUTS:
@@ -112,42 +127,7 @@ def _build_interface(nt):
         if mn is not None:
             s.min_value = mn
             s.max_value = mx
-
-    # OCD's interface, same order / types / defaults / ranges. Its top-level
-    # sockets go into one panel; its sub-panels become sibling panels.
-    main = nt.interface.new_panel(_OCD_PANEL, default_closed=True)
-    # On/off for the whole (expensive) OCD cut — shown as the checkbox in
-    # the panel header. Off by default.
-    toggle = nt.interface.new_socket(OCD_TOGGLE, in_out='INPUT',
-                                     socket_type='NodeSocketBool', parent=main)
-    toggle.default_value = False
-    toggle.description = "Run OCD's breakage on the bricks. Expensive — keep it off while you block out"
-    try:
-        toggle.is_panel_toggle = True
-    except Exception:
-        pass
-    ocd_panels = {}
-    links, menu_defaults = [], []
-    ocd_index = 0
-    for it in ocd_breakage.interface_items():
-        if it["kind"] == 'PANEL':
-            ocd_panels[it["name"]] = nt.interface.new_panel(
-                f"OCD · {it['name']}", description=it["description"],
-                default_closed=it["default_closed"])
-            continue
-        if it["in_out"] != 'INPUT':
-            continue
-        index = ocd_index
-        ocd_index += 1
-        if it["socket_type"] == 'NodeSocketGeometry':
-            continue                       # fed from the bricks
-        parent = ocd_panels.get(it.get("parent")) or main
-        s = nt.interface.new_socket(it["name"], in_out='INPUT',
-                                    socket_type=it["socket_type"], parent=parent)
-        ocd_breakage.copy_socket_settings(s, it, menu_defaults)
-        links.append((s.identifier, index))
     nt.interface.new_socket("Geometry", in_out='OUTPUT', socket_type='NodeSocketGeometry')
-    return links, menu_defaults, toggle.identifier
 
 
 
@@ -237,7 +217,7 @@ def _ensure_geonode_group(rebuild=False):
     nt["arantools_version"] = GEONODE_VERSION
     nt.description = "Aran Tools — per-brick OCD-style damage (apply when happy)"
 
-    ocd_links, ocd_menu_defaults, toggle_id = _build_interface(nt)
+    _build_interface(nt)
     b = _B(nt)
 
     gi = b.at(-3200, 0).node('NodeGroupInput')
@@ -298,7 +278,8 @@ def _ensure_geonode_group(rebuild=False):
     b.link(scale, t2.inputs['Scale'])
     t3 = b.node('GeometryNodeTransform')
     b.link(t2.outputs[0], t3.inputs['Geometry'])
-    b.link(b.vmath('ADD', center, off), t3.inputs['Translation'])
+    center_t = b.vmath('ADD', center, off)      # brick centre after the transform
+    b.link(center_t, t3.inputs['Translation'])
     brick_t = t3.outputs[0]
 
     # Per-brick noise space: position / World Scale + a random offset, so
@@ -353,23 +334,46 @@ def _ensure_geonode_group(rebuild=False):
     b.link(bevel.outputs['Mesh'], sw_bevel.inputs['True'])
     src = sw_bevel.outputs[0]           # the brick before the volume step
 
-    # ── 3. Global noise BEFORE the cut — warp the whole brick ──────────
-    # Subdivide so the low-poly brick has vertices to bend, then push every
-    # point by a low-frequency vector noise (per-brick noise patch).
+    # ── 3. Warps BEFORE the cut ──────────────────────────────────────────
+    # Subdivide so the low-poly brick has vertices to bend, then add two
+    # vector-noise offsets:
+    #   • Global warp — ONE noise field in world space shared by the whole
+    #     wall, so neighbouring bricks bend together (a wall-wide sag).
+    #   • Per-brick warp — each brick reads its own noise patch in its own
+    #     local space (relative to its centre), with a random strength per
+    #     brick, so every brick gets an individual lumpy shape.
     b.at(-1500, 300)
     subdiv = b.node('GeometryNodeSubdivideMesh')
     b.link(src, subdiv.inputs['Mesh'])
     b.link(I['Warp Subdivisions'], subdiv.inputs['Level'])
 
-    wnz = b.noise(ps, I['Warp Scale'], detail=I['Warp Detail'])
-    warp = b.vmath('SUBTRACT', wnz.outputs['Color'], (0.5, 0.5, 0.5))
-    warp = b.vmath('SCALE', warp, scale=b.math('MULTIPLY', L('Warp Strength'), 2.0))
+    def vnoise(coord, scale, detail, amplitude):
+        n = b.noise(coord, scale, detail=detail)
+        v = b.vmath('SUBTRACT', n.outputs['Color'], (0.5, 0.5, 0.5))
+        return b.vmath('SCALE', v, scale=b.math('MULTIPLY', amplitude, 2.0))
+
+    # Global: world position (/ World Scale) + one offset per seed, so
+    # Reseed moves the field but it stays continuous across bricks.
+    gseed = b.random('FLOAT_VECTOR', (-500, -500, -500), (500, 500, 500),
+                     b.node('FunctionNodeInputInt').outputs[0], seed, 16)
+    g_coord = b.vmath('ADD', b.vmath('SCALE', pos, scale=inv_w), gseed)
+    g_warp = vnoise(g_coord, I['Warp Scale'], I['Warp Detail'], L('Warp Strength'))
+
+    # Per brick: brick-local position + the brick's own noise patch.
+    local = b.vmath('SCALE', b.vmath('SUBTRACT', pos, center_t), scale=inv_w)
+    b_coord = b.vmath('ADD', local, boff)
+    b_amp = b.math('MULTIPLY', L('Brick Warp Strength'),
+                   b.random('FLOAT', b.math('SUBTRACT', 1.0, I['Brick Warp Random']), 1.0,
+                            idx, seed, 17))
+    b_warp = vnoise(b_coord, I['Brick Warp Scale'], I['Brick Warp Detail'], b_amp)
+    warp = b.vmath('ADD', g_warp, b_warp)
 
     b.at(-1300, 300)
     set_pos = b.node('GeometryNodeSetPosition')
     b.link(subdiv.outputs['Mesh'], set_pos.inputs['Geometry'])
     b.link(warp, set_pos.inputs['Offset'])
-    use_warp = b.compare('GREATER_THAN', I['Warp Strength'], 0.0)
+    use_warp = b.compare('GREATER_THAN',
+                         b.math('ADD', I['Warp Strength'], I['Brick Warp Strength']), 0.0)
     sw_warp = b.node('GeometryNodeSwitch', input_type='GEOMETRY')
     b.link(use_warp, sw_warp.inputs['Switch'])
     b.link(src, sw_warp.inputs['False'])
@@ -381,38 +385,29 @@ def _ensure_geonode_group(rebuild=False):
     b.link(idx, st_id.inputs['Value'])
     b.link(st_id.outputs[0], zout.inputs['Generation_0'])
 
-    # ── 4. The cut — OCD 2.5.0's breakage, rebuilt node-for-node ────────
-    # Runs on all bricks at once, exactly as OCD runs on a mesh (OCD itself
-    # loops over the mesh islands). Every OCD input is mirrored on this
-    # modifier and passed straight through.
+    # ── 4. Bake point ──────────────────────────────────────────────────
+    # Pass-through until baked. Baking it (modifier → Bake) freezes the
+    # whole brick stage, so tweaking the OCD modifier after it doesn't
+    # recompute the bricks.
     b.at(-1000, 600)
-    ocd = b.node('GeometryNodeGroup')
-    ocd.node_tree = ocd_breakage.ensure_group()
-    ocd.label = "OCD Breakage"
-    ocd.width = 220
-    b.link(zout.outputs['Generation_0'], ocd.inputs[0])
-    for sock_id, ocd_index in ocd_links:
-        out = next(o for o in gi.outputs if o.identifier == sock_id)
-        b.link(out, ocd.inputs[ocd_index])
+    bake = b.node('GeometryNodeBake')
+    bake.label = "Bricks"
+    # A Bake node made from Python starts with no items — add the geometry one.
+    if not len(bake.bake_items):
+        bake.bake_items.new('GEOMETRY', "Geometry")
+    b.link(zout.outputs['Generation_0'], bake.inputs[0])
 
-    # OCD on/off. A Switch only evaluates the branch it picks, so with the
-    # toggle off OCD costs nothing.
-    sw_ocd = b.at(-750, 600).node('GeometryNodeSwitch', input_type='GEOMETRY')
-    b.link(next(o for o in gi.outputs if o.identifier == toggle_id), sw_ocd.inputs['Switch'])
-    b.link(zout.outputs['Generation_0'], sw_ocd.inputs['False'])
-    b.link(ocd.outputs[0], sw_ocd.inputs['True'])
-
-    go = b.at(-500, 600).node('NodeGroupOutput')
-    b.link(sw_ocd.outputs[0], go.inputs['Geometry'])
-
-    for s, value in ocd_menu_defaults:     # menus resolve once linked
-        s.default_value = value
+    go = b.at(-750, 600).node('NodeGroupOutput')
+    b.link(bake.outputs[0], go.inputs['Geometry'])
     return nt
 
 
 def group_is_outdated():
+    """True if the Brick Damage or OCD Breakage group in this file is older
+    than the addon's definition."""
     ng = bpy.data.node_groups.get(GEONODE_NAME)
-    return ng is not None and ng.get("arantools_version", 0) != GEONODE_VERSION
+    return (ng is not None and ng.get("arantools_version", 0) != GEONODE_VERSION) \
+        or ocd_breakage.is_outdated()
 
 
 def _input_owner(mod, identifier):
@@ -484,57 +479,121 @@ def _restore_inputs(mod, snap):
     mod.id_data.update_tag()
 
 
-def find_modifier(obj):
+def _find_nodes_modifier(obj, group_name):
     if obj is None:
         return None
     for m in obj.modifiers:
         if m.type == 'NODES' and m.node_group is not None \
-                and m.node_group.name == GEONODE_NAME:
+                and m.node_group.name == group_name:
             return m
     return None
+
+
+def find_modifier(obj):
+    """The Brick Damage modifier on `obj`, or None."""
+    return _find_nodes_modifier(obj, GEONODE_NAME)
+
+
+def find_ocd_modifier(obj):
+    """The separate OCD Breakage modifier on `obj`, or None."""
+    return _find_nodes_modifier(obj, ocd_breakage.ROOT_NAME)
+
+
+def _ocd_enabled(obj):
+    m = find_ocd_modifier(obj)
+    return bool(m and m.show_viewport)
 
 
 # ============================================================================
 # Operators
 # ============================================================================
 
-def _all_modifiers():
+def _mods_using(group_name):
     return [m for o in bpy.data.objects for m in o.modifiers
             if m.type == 'NODES' and m.node_group is not None
-            and m.node_group.name == GEONODE_NAME]
+            and m.node_group.name == group_name]
+
+
+def _place_after(obj, mod, anchor):
+    """Move `mod` so it sits directly after `anchor` in obj's modifier stack."""
+    mods = list(obj.modifiers)
+    current = mods.index(mod)
+    anchor_i = mods.index(anchor)
+    # Final index: right after the anchor, accounting for the anchor moving
+    # up one slot when `mod` is taken out from above it.
+    target = anchor_i if current < anchor_i else anchor_i + 1
+    if current == target:
+        return
+    try:
+        obj.modifiers.move(current, target)
+    except Exception:
+        with bpy.context.temp_override(object=obj, active_object=obj):
+            bpy.ops.object.modifier_move_to_index(modifier=mod.name, index=target)
+
+
+def _ensure_ocd_modifier(obj):
+    """Get or create the OCD Breakage modifier, right after Brick Damage."""
+    mod = find_ocd_modifier(obj)
+    if mod is None:
+        ng = ocd_breakage.ensure_group()
+        mod = obj.modifiers.new(name=OCD_MOD_NAME, type='NODES')
+        mod.node_group = ng
+    brick = find_modifier(obj)
+    if brick is not None:
+        _place_after(obj, mod, brick)
+    return mod
+
+
+def _set_ocd_enabled(mod, state):
+    mod.show_viewport = state
+    mod.show_render = state
 
 
 def rebuild_all():
     """Rebuild the OCD + Brick Damage groups, keeping every modifier's values.
 
     A rebuild gives every input a fresh identifier and modifiers don't
-    re-initialise them (they'd read 0), so each Brick Damage modifier's
-    values are saved by panel + name and put back afterwards."""
-    saved = [(m, _snapshot_inputs(m)) for m in _all_modifiers()]
+    re-initialise them (they'd read 0), so each modifier's values are saved
+    by panel + name and put back afterwards. Brick Damage modifiers from
+    before the split (OCD settings inside them) get those OCD settings moved
+    onto a new OCD Breakage modifier."""
+    bricks = [(m, _snapshot_inputs(m)) for m in _mods_using(GEONODE_NAME)]
+    ocds = [(m, _snapshot_inputs(m)) for m in _mods_using(ocd_breakage.ROOT_NAME)]
     ocd_breakage.ensure_group(rebuild=True)
     ng = _ensure_geonode_group(rebuild=True)
-    for m, snap in saved:
+    for m, snap in ocds:
         _restore_inputs(m, snap)
-    return ng, len(saved)
+    for m, snap in bricks:
+        _restore_inputs(m, snap)
+        old_toggle = snap.get(("OCD Breakage", _OLD_OCD_TOGGLE))
+        moved = {(_OLD_OCD_PANELS[p], n): v for (p, n), v in snap.items()
+                 if p in _OLD_OCD_PANELS
+                 and not (p == "OCD Breakage" and n == _OLD_OCD_TOGGLE)}
+        obj = m.id_data
+        if moved and find_ocd_modifier(obj) is None:
+            ocd = _ensure_ocd_modifier(obj)
+            _restore_inputs(ocd, moved)
+            # v2 always ran OCD (no toggle); v3/v4 had a checkbox.
+            _set_ocd_enabled(ocd, True if old_toggle is None else bool(old_toggle))
+    return ng, len(bricks) + len(ocds)
+
+
+def _ensure_groups():
+    """The Brick Damage group — rebuilt first (settings kept) if outdated."""
+    if group_is_outdated():
+        ng, _ = rebuild_all()
+        return ng
+    return _ensure_geonode_group()
 
 
 def _selected_modifiers(context):
     return [m for m in (find_modifier(o) for o in context.selected_objects) if m]
 
 
-def _get_input(mod, name):
-    item = _input_sockets(mod.node_group).get((_OCD_PANEL, name)) \
-        or next((it for (_, n), it in _input_sockets(mod.node_group).items() if n == name), None)
-    if item is None:
-        return None
-    data, prop = _input_owner(mod, item.identifier)
-    return data.value if prop == "value" else mod[item.identifier]
-
-
 class ARANTOOLS_OT_BrickDamageAdd(Operator):
     """Add the Brick Damage geometry-nodes modifier to every selected mesh.
-Each mesh island is one brick: random transform, noisy bevel, global warp,
-and (when switched on) OCD's breakage. Tweak it in the modifier stack"""
+Each mesh island is one brick: random transform, noisy bevel, global and
+per-brick warp. OCD's breakage is a separate modifier (OCD button)"""
     bl_idname = "arantools.brick_damage_add"
     bl_label = "Add Brick Damage"
     bl_options = {'REGISTER', 'UNDO'}
@@ -544,16 +603,16 @@ and (when switched on) OCD's breakage. Tweak it in the modifier stack"""
         return any(o.type == 'MESH' for o in context.selected_objects)
 
     def execute(self, context):
-        if group_is_outdated():
-            ng, _ = rebuild_all()
-        else:
-            ng = _ensure_geonode_group()
+        ng = _ensure_groups()
         added = 0
         for obj in context.selected_objects:
             if obj.type != 'MESH' or find_modifier(obj) is not None:
                 continue
             mod = obj.modifiers.new(name=MOD_NAME, type='NODES')
             mod.node_group = ng
+            ocd = find_ocd_modifier(obj)
+            if ocd is not None:                 # keep OCD after the bricks
+                _place_after(obj, ocd, mod)
             added += 1
         if not added:
             self.report({'INFO'}, "Brick Damage is already on every selected mesh.")
@@ -563,8 +622,8 @@ and (when switched on) OCD's breakage. Tweak it in the modifier stack"""
 
 
 class ARANTOOLS_OT_BrickDamageReseed(Operator):
-    """New random seeds for every selected Brick Damage object — the per-brick
-transform / bevel / warp seed and OCD's noise seed"""
+    """New random seeds for every selected Brick Damage object: the per-brick
+transform / bevel / warp seed, and OCD's noise seed if it has OCD"""
     bl_idname = "arantools.brick_damage_reseed"
     bl_label = "Reseed"
     bl_options = {'REGISTER', 'UNDO'}
@@ -577,18 +636,18 @@ transform / bevel / warp seed and OCD's noise seed"""
         import random
         mods = _selected_modifiers(context)
         for mod in mods:
-            for name in _SEED_INPUTS:
-                try:
-                    set_input(mod, name, random.randint(0, 9999))
-                except KeyError:
-                    pass
+            set_input(mod, "Seed", random.randint(0, 9999))
+            ocd = find_ocd_modifier(mod.id_data)
+            if ocd is not None:
+                set_input(ocd, _OCD_SEED, random.randint(0, 9999))
         self.report({'INFO'}, f"Reseeded {len(mods)} object(s).")
         return {'FINISHED'}
 
 
 class ARANTOOLS_OT_BrickDamageToggleOCD(Operator):
-    """Switch OCD's breakage on or off for every selected Brick Damage
-object (expensive — leave it off while blocking out)"""
+    """Switch OCD's breakage on or off for every selected Brick Damage object.
+It is its own modifier after Brick Damage (added the first time); off
+disables it in viewport and render, so it costs nothing"""
     bl_idname = "arantools.brick_damage_toggle_ocd"
     bl_label = "OCD Breakage"
     bl_options = {'REGISTER', 'UNDO'}
@@ -598,22 +657,31 @@ object (expensive — leave it off while blocking out)"""
         return bool(_selected_modifiers(context))
 
     def execute(self, context):
+        _ensure_groups()
         mods = _selected_modifiers(context)
         # Follow the active object's state so a mixed selection lines up.
-        lead = find_modifier(context.active_object) or mods[0]
-        state = not bool(_get_input(lead, OCD_TOGGLE))
+        active = context.active_object
+        lead = active if find_modifier(active) else mods[0].id_data
+        state = not _ocd_enabled(lead)
         for mod in mods:
-            set_input(mod, OCD_TOGGLE, state)
+            obj = mod.id_data
+            if state:
+                _set_ocd_enabled(_ensure_ocd_modifier(obj), True)
+            else:
+                ocd = find_ocd_modifier(obj)
+                if ocd is not None:
+                    _set_ocd_enabled(ocd, False)
         self.report({'INFO'}, f"OCD breakage {'on' if state else 'off'} for "
                               f"{len(mods)} object(s).")
         return {'FINISHED'}
 
 
 class ARANTOOLS_OT_BrickDamageRebuild(Operator):
-    """Rebuild the Brick Damage node group from the addon's current definition.
-Modifiers keep pointing at it; manual edits inside the group are lost"""
+    """Rebuild the Brick Damage and OCD Breakage node groups from the addon's
+current definition. Modifiers keep their settings; manual edits inside the
+groups are lost"""
     bl_idname = "arantools.brick_damage_rebuild"
-    bl_label = "Rebuild Node Group"
+    bl_label = "Rebuild Node Groups"
     bl_options = {'REGISTER', 'UNDO'}
 
     def execute(self, context):
@@ -628,19 +696,18 @@ Modifiers keep pointing at it; manual edits inside the group are lost"""
 # ============================================================================
 
 def draw_ui(layout, context):
-    """Add / Reseed / OCD on-off only — every setting lives in the modifier."""
+    """Add / Reseed / OCD on-off only; every setting lives in the modifiers."""
     col = layout.column(align=True)
     col.scale_y = 1.3
     col.operator("arantools.brick_damage_add", icon='MOD_EXPLODE')
     row = col.row(align=True)
     row.operator("arantools.brick_damage_reseed", icon='FILE_REFRESH')
-    mod = find_modifier(context.active_object)
-    on = bool(mod and _get_input(mod, OCD_TOGGLE))
-    row.operator("arantools.brick_damage_toggle_ocd", icon='MOD_EXPLODE', depress=on)
+    row.operator("arantools.brick_damage_toggle_ocd", icon='MOD_EXPLODE',
+                 depress=_ocd_enabled(context.active_object))
 
     if group_is_outdated():
         box = layout.box()
-        box.label(text="Node group is from an older version.", icon='ERROR')
+        box.label(text="Node groups are from an older version.", icon='ERROR')
         box.operator("arantools.brick_damage_rebuild", icon='FILE_REFRESH')
 
 
