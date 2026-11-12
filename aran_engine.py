@@ -481,6 +481,9 @@ def draw_object(layout, context):
     grid = col.grid_flow(row_major=True, columns=2, even_columns=True, even_rows=True, align=True)
     for mode in OBJECT_MODES:
         grid.prop_enum(obj, "aran_export_mode", mode[0])
+    if obj.aran_export_mode != 'NONE':
+        col.separator(factor=0.5)
+        col.prop(obj, "aran_folder", icon='FILE_FOLDER')
     col.separator(factor=0.5)
     col.prop(obj, "aran_exclude")
     others = [o for o in selected if o != obj]
@@ -501,6 +504,9 @@ def draw_collection(layout, context):
     grid = col.grid_flow(row_major=True, columns=2, even_columns=True, even_rows=True, align=True)
     for mode in COLLECTION_MODES:
         grid.prop_enum(collection, "aran_export", mode[0])
+    if collection.aran_export == 'ASSET':
+        col.separator(factor=0.5)
+        col.prop(collection, "aran_folder", icon='FILE_FOLDER')
     if collection.aran_export == 'LANDSCAPE':
         col.separator(factor=0.5)
         col.prop(collection, "aran_landscape_voxel")
@@ -569,6 +575,25 @@ def register():
         default=False,
         update=_spread("aran_exclude"),
     )
+    bpy.types.Object.aran_folder = bpy.props.StringProperty(
+        name="Folder",
+        description=(
+            "Subfolder of the level's Meshes folder in Aran Engine's Content Browser that this "
+            "object's Static Mesh goes into (Props, or Props/Small). Empty: the Meshes folder"
+        ),
+        default="",
+        maxlen=120,
+        update=_spread("aran_folder"),
+    )
+    bpy.types.Collection.aran_folder = bpy.props.StringProperty(
+        name="Folder",
+        description=(
+            "Subfolder of the level's Meshes folder in Aran Engine's Content Browser that this "
+            "collection's Static Mesh goes into. Empty: the Meshes folder"
+        ),
+        default="",
+        maxlen=120,
+    )
     bpy.types.Collection.aran_export = bpy.props.EnumProperty(
         name="Export",
         description="How this collection arrives in Aran Engine",
@@ -611,6 +636,8 @@ def unregister():
         (bpy.types.Object, "aran_exclude"),
         (bpy.types.Collection, "aran_export"),
         (bpy.types.Collection, "aran_landscape_voxel"),
+        (bpy.types.Object, "aran_folder"),
+        (bpy.types.Collection, "aran_folder"),
         *((owner, "aran_id") for owner in ID_OWNERS),
     ):
         if hasattr(owner, name):
