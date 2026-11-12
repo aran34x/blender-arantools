@@ -33,6 +33,7 @@ from . import tree_rings
 from . import tree_retopo
 from . import primitive_buildings
 from . import data_bake
+from . import brick_damage
 import importlib as _importlib
 from . import feather_cards
 _importlib.reload(feather_cards)
@@ -99,6 +100,7 @@ class ARANTOOLS_OT_reload_addon(bpy.types.Operator):
 _TOOL_REGISTRY = [
     # (id, name, description, tab, icon, draw_method, is_small)
     # is_small=True: always expanded, no collapse toggle (for single-button tools)
+    ('brick_damage',   'Brick Damage',           'Damage brick and stone walls with one appliable Geometry Nodes modifier. Every mesh island is a brick: random rotation/scale/offset, noise-width bevel and a global noise warp, then OCD 2.5.0\'s exact breakage as the cut', 'MODELING', 'MOD_EXPLODE', '_draw_t_brick_damage', False),
     ('select_deform',  'Select Deform Bones',   'Select all bones with the Deform flag enabled',                                    'RIGGING',      'BONE_DATA',          '_draw_t_select_deform',  True),
     ('snap_bones',     'Snap Bones to Empties',  'In Armature Edit Mode, snap the selected bones\' joints to the closest visible empty in the scene', 'RIGGING', 'EMPTY_ARROWS',   '_draw_t_snap_bones',     False),
     ('auto_weights',   'Auto Weights (Selected)','Bind the selected mesh(es) to the armature with Blender\'s Automatic Weights, restricted to the selected bones and/or the selected mesh parts via checkboxes', 'RIGGING', 'MOD_VERTEX_WEIGHT', '_draw_t_auto_weights', False),
@@ -182,6 +184,7 @@ class ARANTOOLS_PT_main(Panel):
 
         # ── Active tab name ───────────────────────────────────────────────
         tab_info = {
+            'MODELING':     ('Modeling',             'EDITMODE_HLT'),
             'RIGGING':      ('Rigging',              'ARMATURE_DATA'),
             'WEIGHT':       ('Weight Tools',         'MOD_VERTEX_WEIGHT'),
             'HAIRCARDS':    ('Haircards & Feathers', 'STRANDS'),
@@ -206,6 +209,7 @@ class ARANTOOLS_PT_main(Panel):
         tab_col.scale_y = 1.3
 
         tabs = [
+            ('MODELING',     'EDITMODE_HLT',      'COLORSET_10_VEC'),
             ('RIGGING',      'ARMATURE_DATA',     'COLORSET_11_VEC'),
             ('WEIGHT',       'MOD_VERTEX_WEIGHT', 'COLORSET_02_VEC'),
             ('HAIRCARDS',    'STRANDS',           'COLORSET_01_VEC'),
@@ -262,6 +266,7 @@ class ARANTOOLS_PT_main(Panel):
     def _draw_search(self, layout, scene, context, search):
         """Draw filtered tools from all tabs matching the search term."""
         tab_labels = {
+            'MODELING':     ('Modeling',             'EDITMODE_HLT'),
             'RIGGING':      ('Rigging',              'ARMATURE_DATA'),
             'WEIGHT':       ('Weight Tools',         'MOD_VERTEX_WEIGHT'),
             'HAIRCARDS':    ('Haircards & Feathers', 'STRANDS'),
@@ -2468,6 +2473,9 @@ class ARANTOOLS_PT_main(Panel):
     def _draw_t_vcol_flow(self, layout, context):
         data_bake.draw_vcol_flow_ui(layout, context)
 
+    def _draw_t_brick_damage(self, layout, context):
+        brick_damage.draw_ui(layout, context)
+
     def _draw_t_feather_cards(self, layout, context):
         feather_cards.draw_feather_cards_ui(layout, context)
 
@@ -2603,6 +2611,7 @@ def register():
     tree_rings.register()
     primitive_buildings.register()
     data_bake.register()
+    brick_damage.register()
     tree_retopo.register()
     feather_cards.register()
     feather_overlaps.register()
@@ -2611,6 +2620,7 @@ def register():
 
     bpy.types.Scene.arantools_active_tab = bpy.props.EnumProperty(
         items=[
+            ('MODELING',      "", "Modeling",             'EDITMODE_HLT',       11),
             ('RIGGING',       "", "Rigging",              'ARMATURE_DATA',      0),
             ('WEIGHT',        "", "Weight Tools",         'MOD_VERTEX_WEIGHT',  1),
             ('HAIRCARDS',     "", "Haircards & Feathers", 'STRANDS',            9),
@@ -2678,6 +2688,7 @@ def unregister():
         feather_overlaps,
         feather_cards,
         tree_retopo,
+        brick_damage,
         data_bake,
         primitive_buildings,
         tree_rings,
