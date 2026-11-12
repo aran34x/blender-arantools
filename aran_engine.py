@@ -23,6 +23,7 @@ bevels, geometry nodes arrive as you see them), then asks the editor on 127.0.0.
 in. The file itself is not saved or changed.
 """
 
+import hashlib
 import json
 import os
 import tempfile
@@ -193,6 +194,39 @@ def export_copy_path():
     return os.path.join(folder, stem + ".blend")
 
 
+def _name_order(name):
+    """Plain names before numbered duplicates (".001"), then the shortest."""
+    stem, dot, tail = name.rpartition(".")
+    return (bool(dot) and tail.isdigit(), len(name), name)
+
+
+def _mesh_fingerprint(mesh):
+    """Tells whether two evaluated meshes are the same shape: positions (to 0.01 mm), faces,
+    material slots, shading and UVs."""
+    import numpy
+
+    digest = hashlib.sha1()
+
+    def feed(items, attribute, kind, width):
+        values = numpy.empty(len(items) * width, dtype=kind)
+        if len(items):
+            items.foreach_get(attribute, values)
+        if kind is numpy.float32:
+            values = numpy.round(values, 5) + 0.0  # -0 and 0 are the same place
+        digest.update(values.tobytes())
+
+    feed(mesh.vertices, "co", numpy.float32, 3)
+    feed(mesh.loops, "vertex_index", numpy.int32, 1)
+    feed(mesh.polygons, "loop_start", numpy.int32, 1)
+    feed(mesh.polygons, "material_index", numpy.int32, 1)
+    feed(mesh.polygons, "use_smooth", bool, 1)
+    for layer in mesh.uv_layers:
+        feed(layer.data, "uv", numpy.float32, 2)
+    for material in mesh.materials:
+        digest.update((material.name_full if material else "").encode("utf-8") + b"\n")
+    return digest.hexdigest()
+
+
 def write_export_copy(context, path):
     """Saves a copy of the open file to `path` in which every exported mesh object holds its
     evaluated mesh (modifiers applied, as seen in the viewport). The open file is left exactly
@@ -203,6 +237,7 @@ def write_export_copy(context, path):
     depsgraph = context.evaluated_depsgraph_get()
     kept = _exported_objects(scene)
     swaps = []
+    shared = {}
     try:
         for obj in scene.objects:
             if obj.type != 'MESH' or obj.library is not None or obj not in kept:
@@ -219,8 +254,21 @@ def write_export_copy(context, path):
                 )
             except RuntimeError:
                 continue
-            mesh.name = "ARAN_EXPORT_" + obj.name
+            # Objects that share one mesh (Alt+D) and whose modifiers give the same result keep
+            # sharing one mesh in the copy, so the engine makes one asset placed several times.
+            share = (obj.data.name_full, _mesh_fingerprint(mesh))
+            first = shared.get(share)
+            if first is not None:
+                bpy.data.meshes.remove(mesh)
+                mesh = first[0]
+                first[1].append(obj.name)
+            else:
+                shared[share] = (mesh, [obj.name])
             swaps.append((obj, obj.data, mesh, [(m, m.show_viewport) for m in obj.modifiers]))
+        for mesh, names in shared.values():
+            # Named after the plainest object name, so the asset keeps its identity when
+            # numbered duplicates come and go.
+            mesh.name = "ARAN_EXPORT_" + min(names, key=_name_order)
         for obj, _original, mesh, modifiers in swaps:
             obj.data = mesh
             for modifier, _shown in modifiers:
@@ -236,7 +284,7 @@ def write_export_copy(context, path):
                     modifier.show_viewport = shown
             except Exception as error:  # never leave the scene half restored
                 print("[AranTools] could not restore %s: %s" % (obj.name, error))
-        for _obj, _original, mesh, _modifiers in swaps:
+        for mesh, _names in shared.values():
             try:
                 bpy.data.meshes.remove(mesh)
             except Exception:
