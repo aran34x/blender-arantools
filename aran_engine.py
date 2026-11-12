@@ -1,0 +1,428 @@
+"""Aran Engine link.
+
+Marks on objects and collections decide how a .blend arrives in Aran Engine, and one button
+sends the open scene to the running editor as Static Meshes plus a level that lays them out
+exactly as here. The marks are ordinary properties saved in the .blend, so importing the file
+by hand in the engine follows them too.
+
+Objects      Export Mode   Auto       the object and every Auto mesh parented under it become
+                                      one Static Mesh (default)
+                           None       not exported
+                           Self only  this object alone is one Static Mesh
+             Exclude       skipped even inside an Auto parent (boolean cutters, helpers)
+Collections  Export        Auto       decided by the objects inside (default)
+                           As asset   also sends one mesh of everything inside, collapsed
+                           Ignore     the collection and everything inside is left out
+
+The enum numbers are read by the engine (src/assets/blend/blendScene.ts): do not renumber.
+
+Sending writes a copy of the file to the temp folder with modifiers applied (so booleans,
+bevels, geometry nodes arrive as you see them), then asks the editor on 127.0.0.1 to bring it
+in. The file itself is not saved or changed.
+"""
+
+import json
+import os
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.request
+
+import bpy
+
+PORT = int(os.environ.get("ARAN_ENGINE_PORT", "5173"))
+
+OBJECT_MODES = [
+    ('NONE', "None", "Not exported", 1),
+    ('AUTO', "Auto", "This object and all Auto meshes parented under it become one Static Mesh", 0),
+    ('SELF', "Self only", "This object alone becomes one Static Mesh, without its children", 2),
+]
+COLLECTION_MODES = [
+    ('AUTO', "Auto", "Decided by the objects inside", 0),
+    ('ASSET', "As asset", "Also sends one Static Mesh of everything inside, collapsed", 1),
+    ('IGNORE', "Ignore", "The collection and everything inside is left out of the level and of every mesh", 2),
+]
+
+
+# ---------------------------------------------------------------------------
+# Properties
+# ---------------------------------------------------------------------------
+
+_spreading = False
+
+
+def _spread(prop):
+    """Changing the active object's mark sets it on every selected object."""
+    def update(self, context):
+        global _spreading
+        if _spreading or context is None:
+            return
+        layer = getattr(context, "view_layer", None)
+        if layer is None or layer.objects.active != self:
+            return
+        _spreading = True
+        try:
+            value = getattr(self, prop)
+            for other in context.selected_objects:
+                if other != self and getattr(other, prop) != value:
+                    setattr(other, prop, value)
+        finally:
+            _spreading = False
+    return update
+
+
+# ---------------------------------------------------------------------------
+# Talking to the editor
+# ---------------------------------------------------------------------------
+
+def _call(method, route, body=None, timeout=2.0):
+    data = None if body is None else json.dumps(body).encode("utf-8")
+    request = urllib.request.Request(
+        "http://127.0.0.1:%d/__project/%s" % (PORT, route),
+        data=data,
+        method=method,
+        headers={"x-aran-project": "1", "Content-Type": "application/json"},
+    )
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        return json.loads(response.read().decode("utf-8"))
+
+
+def _run_job(ops, timeout):
+    """Submits operations to the open editor and waits for its answer."""
+    job = _call('POST', "live/submit", {"ops": ops})["id"]
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        answer = _call('GET', "live/result/" + job)
+        if answer.get("done"):
+            result = answer.get("result") or {}
+            if not result.get("ok"):
+                raise RuntimeError(result.get("error") or "Aran Engine could not do it")
+            return result.get("results") or []
+        time.sleep(0.25)
+    raise TimeoutError("Aran Engine did not answer")
+
+
+# What the panel shows; filled by background threads, read by draw().
+_state = {
+    "connected": None,   # None: not asked yet
+    "level": {},         # .blend path -> level name ('' when the engine has none)
+    "checked": 0.0,
+    "checking": False,
+    "busy": False,
+    "message": "",
+    "error": False,
+}
+
+
+def _pump():
+    """Main-thread timer while a background request runs: redraws the panel when its state
+    changed (threads never touch Blender's data themselves)."""
+    if _state.pop("dirty", False):
+        wm = getattr(bpy.context, "window_manager", None)
+        if wm is not None:
+            for window in wm.windows:
+                for area in window.screen.areas:
+                    if area.type == 'VIEW_3D':
+                        area.tag_redraw()
+    return 0.25 if (_state["checking"] or _state["busy"]) else None
+
+
+def _start_pump():
+    if not bpy.app.timers.is_registered(_pump):
+        bpy.app.timers.register(_pump, first_interval=0.25)
+
+
+def _check(path, scene):
+    """Asks the editor whether it runs and whether it has this file's level."""
+    try:
+        connected = bool(_call('GET', "live/status").get("connected"))
+        _state["connected"] = connected
+        if connected and path:
+            found = _run_job([{"op": "blendLevel", "path": path, "scene": scene}], 4.0)
+            _state["level"][path] = (found[0] or {}).get("name", "") if found else ""
+    except Exception:
+        _state["connected"] = False
+    finally:
+        _state["checked"] = time.monotonic()
+        _state["checking"] = False
+        _state["dirty"] = True
+
+
+def _refresh_status(context, force=False):
+    if _state["checking"] or _state["busy"]:
+        return
+    if not force and time.monotonic() - _state["checked"] < 5.0:
+        return
+    _state["checking"] = True
+    _start_pump()
+    threading.Thread(
+        target=_check, args=(bpy.data.filepath, context.scene.name), daemon=True,
+    ).start()
+
+
+# ---------------------------------------------------------------------------
+# The copy that is sent: this file, with modifiers applied
+# ---------------------------------------------------------------------------
+
+def _exported_objects(scene):
+    """Objects reached through collections that are not ignored (as the engine reads it)."""
+    kept = set(scene.collection.objects)
+
+    def walk(collection):
+        if collection.aran_export == 'IGNORE':
+            return
+        kept.update(collection.objects)
+        for child in collection.children:
+            walk(child)
+
+    for child in scene.collection.children:
+        walk(child)
+    return kept
+
+
+def export_copy_path():
+    stem = os.path.splitext(os.path.basename(bpy.data.filepath))[0] or "untitled"
+    folder = os.path.join(tempfile.gettempdir(), "aran_engine")
+    os.makedirs(folder, exist_ok=True)
+    return os.path.join(folder, stem + ".blend")
+
+
+def write_export_copy(context, path):
+    """Saves a copy of the open file to `path` in which every exported mesh object holds its
+    evaluated mesh (modifiers applied, as seen in the viewport). The open file is left exactly
+    as it was: its meshes and modifiers are put back before this returns."""
+    scene = context.scene
+    if context.mode != 'OBJECT' and context.view_layer.objects.active is not None:
+        bpy.ops.object.mode_set(mode='OBJECT')
+    depsgraph = context.evaluated_depsgraph_get()
+    kept = _exported_objects(scene)
+    swaps = []
+    try:
+        for obj in scene.objects:
+            if obj.type != 'MESH' or obj.library is not None or obj not in kept:
+                continue
+            if obj.aran_exclude or obj.aran_export_mode == 'NONE':
+                continue
+            if not any(m.show_viewport for m in obj.modifiers):
+                continue
+            try:
+                mesh = bpy.data.meshes.new_from_object(
+                    obj.evaluated_get(depsgraph),
+                    preserve_all_data_layers=True,
+                    depsgraph=depsgraph,
+                )
+            except RuntimeError:
+                continue
+            mesh.name = "ARAN_EXPORT_" + obj.name
+            swaps.append((obj, obj.data, mesh, [(m, m.show_viewport) for m in obj.modifiers]))
+        for obj, _original, mesh, modifiers in swaps:
+            obj.data = mesh
+            for modifier, _shown in modifiers:
+                modifier.show_viewport = False
+        bpy.ops.wm.save_as_mainfile(
+            filepath=path, copy=True, compress=False, relative_remap=False, check_existing=False,
+        )
+    finally:
+        for obj, original, mesh, modifiers in swaps:
+            try:
+                obj.data = original
+                for modifier, shown in modifiers:
+                    modifier.show_viewport = shown
+            except Exception as error:  # never leave the scene half restored
+                print("[AranTools] could not restore %s: %s" % (obj.name, error))
+        for _obj, _original, mesh, _modifiers in swaps:
+            try:
+                bpy.data.meshes.remove(mesh)
+            except Exception:
+                pass
+    return path
+
+
+# ---------------------------------------------------------------------------
+# Operators
+# ---------------------------------------------------------------------------
+
+def _send(path, read_path, scene):
+    try:
+        results = _run_job(
+            [{"op": "syncBlend", "path": path, "readPath": read_path, "scene": scene}], 900.0,
+        )
+        result = results[0] if results else {}
+        _state["level"][path] = result.get("level", "")
+        meshes = result.get("meshes") or {}
+        _state["message"] = "%s %s: %d placed, %d new / %d updated meshes" % (
+            "Made level" if result.get("created") else "Updated",
+            result.get("level", ""),
+            result.get("placed", 0),
+            meshes.get("added", 0),
+            meshes.get("updated", 0),
+        )
+        _state["error"] = False
+        for note in (result.get("notes") or [])[:12]:
+            print("[AranTools] Aran Engine: " + note)
+    except Exception as error:
+        _state["message"] = str(error)
+        _state["error"] = True
+    finally:
+        _state["busy"] = False
+        _state["checked"] = time.monotonic()
+        _state["dirty"] = True
+
+
+class ARANTOOLS_OT_engine_send(bpy.types.Operator):
+    bl_idname = "arantools.engine_send"
+    bl_label = "Send to Aran Engine"
+    bl_description = (
+        "Send this scene to the running Aran Engine: its exported objects become Static Meshes "
+        "and a level laid out exactly as here. The first time it makes a folder named after the "
+        "file in the folder open in the Content Browser; after that it updates the level and "
+        "its meshes in place"
+    )
+
+    @classmethod
+    def poll(cls, context):
+        return bool(bpy.data.filepath) and not _state["busy"]
+
+    def execute(self, context):
+        try:
+            if not _call('GET', "live/status").get("connected"):
+                self.report({'ERROR'}, "Aran Engine is open but its editor is not answering "
+                                       "(apply its update, or bring its window forward once)")
+                return {'CANCELLED'}
+        except (urllib.error.URLError, OSError, ValueError):
+            self.report({'ERROR'}, "Aran Engine is not running (nothing on port %d)" % PORT)
+            return {'CANCELLED'}
+        try:
+            read_path = write_export_copy(context, export_copy_path())
+        except Exception as error:
+            self.report({'ERROR'}, "Could not write the copy to send: %s" % error)
+            return {'CANCELLED'}
+        _state["busy"] = True
+        _state["message"] = "Sending…"
+        _state["error"] = False
+        _start_pump()
+        threading.Thread(
+            target=_send, args=(bpy.data.filepath, read_path, context.scene.name), daemon=True,
+        ).start()
+        return {'FINISHED'}
+
+
+# ---------------------------------------------------------------------------
+# Panel sections (drawn by ARANTOOLS_PT_main)
+# ---------------------------------------------------------------------------
+
+def draw_object(layout, context):
+    obj = context.active_object
+    selected = context.selected_objects
+    if obj is None or (not selected and not obj.select_get()):
+        layout.label(text="Select an object.", icon='INFO')
+        return
+    col = layout.column(align=True)
+    col.label(text=obj.name, icon='OBJECT_DATA')
+    col.separator(factor=0.5)
+    col.label(text="Export Mode:")
+    row = col.row(align=True)
+    row.prop(obj, "aran_export_mode", expand=True)
+    col.separator(factor=0.5)
+    col.prop(obj, "aran_exclude")
+    others = [o for o in selected if o != obj]
+    if others:
+        col.separator(factor=0.5)
+        col.label(text="Applies to all %d selected" % (len(others) + 1), icon='RESTRICT_SELECT_OFF')
+
+
+def draw_collection(layout, context):
+    collection = context.collection
+    if collection is None or collection == context.scene.collection:
+        layout.label(text="Select a collection in the Outliner.", icon='INFO')
+        return
+    col = layout.column(align=True)
+    col.label(text="Collection: " + collection.name, icon='OUTLINER_COLLECTION')
+    col.separator(factor=0.5)
+    col.label(text="Export:")
+    row = col.row(align=True)
+    row.prop(collection, "aran_export", expand=True)
+
+
+def draw_level(layout, context):
+    _refresh_status(context)
+    col = layout.column(align=True)
+    path = bpy.data.filepath
+    connected = _state["connected"]
+    if connected is None:
+        col.label(text="Looking for Aran Engine…", icon='TIME')
+    elif connected:
+        col.label(text="Aran Engine is running", icon='CHECKMARK')
+    else:
+        col.label(text="Aran Engine is not running", icon='ERROR')
+    level = _state["level"].get(path, "")
+    if level:
+        col.label(text="Level: " + level, icon='WORLD')
+    col.separator(factor=0.5)
+    row = col.row()
+    row.scale_y = 1.5
+    if not path:
+        row.enabled = False
+        row.operator("arantools.engine_send", text="Save the file first", icon='FILE_TICK')
+    elif _state["busy"]:
+        row.enabled = False
+        row.operator("arantools.engine_send", text="Sending…", icon='TIME')
+    elif level:
+        row.operator("arantools.engine_send", text="Refresh", icon='FILE_REFRESH')
+    else:
+        row.operator("arantools.engine_send", text="Send to Aran Engine", icon='EXPORT')
+    if _state["message"] and not _state["busy"]:
+        col.separator(factor=0.5)
+        col.label(text=_state["message"], icon='ERROR' if _state["error"] else 'INFO')
+    if not level and path:
+        col.separator(factor=0.5)
+        col.label(text="Goes into the folder open in", icon='FILE_FOLDER')
+        col.label(text="the Content Browser.", icon='BLANK1')
+
+
+classes = (
+    ARANTOOLS_OT_engine_send,
+)
+
+
+def register():
+    bpy.types.Object.aran_export_mode = bpy.props.EnumProperty(
+        name="Export Mode",
+        description="How this object arrives in Aran Engine",
+        items=OBJECT_MODES,
+        default='AUTO',
+        update=_spread("aran_export_mode"),
+    )
+    bpy.types.Object.aran_exclude = bpy.props.BoolProperty(
+        name="Exclude from export",
+        description="Skipped by Aran Engine even when a parent is Auto (boolean cutters, helpers)",
+        default=False,
+        update=_spread("aran_exclude"),
+    )
+    bpy.types.Collection.aran_export = bpy.props.EnumProperty(
+        name="Export",
+        description="How this collection arrives in Aran Engine",
+        items=COLLECTION_MODES,
+        default='AUTO',
+    )
+    for cls in classes:
+        bpy.utils.register_class(cls)
+
+
+def unregister():
+    for cls in reversed(classes):
+        try:
+            bpy.utils.unregister_class(cls)
+        except Exception:
+            pass
+    for owner, name in (
+        (bpy.types.Object, "aran_export_mode"),
+        (bpy.types.Object, "aran_exclude"),
+        (bpy.types.Collection, "aran_export"),
+    ):
+        if hasattr(owner, name):
+            try:
+                delattr(owner, name)
+            except Exception:
+                pass
