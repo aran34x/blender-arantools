@@ -13,6 +13,8 @@ Objects      Export Mode   Auto       the object and every Auto mesh parented un
 Collections  Export        Auto       decided by the objects inside (default)
                            As asset   also sends one mesh of everything inside, collapsed
                            Ignore     the collection and everything inside is left out
+                           Landscape  everything inside becomes one voxel landscape (not
+                                      Static Meshes), voxelized from the meshes at Voxel Size
 
 The enum numbers are read by the engine (src/assets/blend/blendScene.ts): do not renumber.
 
@@ -42,6 +44,9 @@ COLLECTION_MODES = [
     ('AUTO', "Auto", "Decided by the objects inside", 0),
     ('ASSET', "As asset", "Also sends one Static Mesh of everything inside, collapsed", 1),
     ('IGNORE', "Ignore", "The collection and everything inside is left out of the level and of every mesh", 2),
+    ('LANDSCAPE', "Landscape",
+     "Everything inside becomes one voxel landscape in the level instead of Static Meshes: "
+     "closed meshes are solid, an open terrain surface is solid below it", 3),
 ]
 
 
@@ -327,6 +332,9 @@ def _send(path, read_path, scene):
             meshes.get("added", 0),
             meshes.get("updated", 0),
         )
+        landscapes = result.get("landscapes", 0)
+        if landscapes:
+            _state["message"] += ", %d landscape%s" % (landscapes, "" if landscapes == 1 else "s")
         _state["error"] = False
         for note in (result.get("notes") or [])[:12]:
             print("[AranTools] Aran Engine: " + note)
@@ -344,7 +352,8 @@ class ARANTOOLS_OT_engine_send(bpy.types.Operator):
     bl_label = "Send to Aran Engine"
     bl_description = (
         "Send this scene to the running Aran Engine: its exported objects become Static Meshes "
-        "and a level laid out exactly as here. The first time it makes a folder named after the "
+        "and a level laid out exactly as here (collections set to Landscape become voxel "
+        "landscapes). The first time it makes a folder named after the "
         "file in the folder open in the Content Browser; after that it updates the level and "
         "its meshes in place"
     )
@@ -410,8 +419,15 @@ def draw_collection(layout, context):
     col.label(text="Collection: " + collection.name, icon='OUTLINER_COLLECTION')
     col.separator(factor=0.5)
     col.label(text="Export:")
-    row = col.row(align=True)
-    row.prop(collection, "aran_export", expand=True)
+    grid = col.grid_flow(row_major=True, columns=2, even_columns=True, even_rows=True, align=True)
+    for mode in COLLECTION_MODES:
+        grid.prop_enum(collection, "aran_export", mode[0])
+    if collection.aran_export == 'LANDSCAPE':
+        col.separator(factor=0.5)
+        col.prop(collection, "aran_landscape_voxel")
+        col.separator(factor=0.5)
+        col.label(text="Its meshes become one voxel", icon='INFO')
+        col.label(text="landscape, not Static Meshes.", icon='BLANK1')
 
 
 def draw_level(layout, context):
@@ -475,6 +491,20 @@ def register():
         items=COLLECTION_MODES,
         default='AUTO',
     )
+    bpy.types.Collection.aran_landscape_voxel = bpy.props.FloatProperty(
+        name="Voxel Size",
+        description=(
+            "Edge of one landscape voxel. Smaller keeps more of the mesh's detail and takes "
+            "longer to build; a very large landscape is made coarser by the engine"
+        ),
+        default=0.5,
+        min=0.1,
+        max=4.0,
+        step=5,
+        precision=2,
+        subtype='DISTANCE',
+        unit='LENGTH',
+    )
     for cls in classes:
         bpy.utils.register_class(cls)
 
@@ -489,6 +519,7 @@ def unregister():
         (bpy.types.Object, "aran_export_mode"),
         (bpy.types.Object, "aran_exclude"),
         (bpy.types.Collection, "aran_export"),
+        (bpy.types.Collection, "aran_landscape_voxel"),
     ):
         if hasattr(owner, name):
             try:
