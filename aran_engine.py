@@ -31,6 +31,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import uuid
 
 import bpy
 
@@ -40,6 +41,9 @@ OBJECT_MODES = [
     ('NONE', "None", "Not exported", 1),
     ('AUTO', "Auto", "This object and all Auto meshes parented under it become one Static Mesh", 0),
     ('SELF', "Self only", "This object alone becomes one Static Mesh, without its children", 2),
+    ('ASSET', "Asset only",
+     "Like Auto (this object and the Auto meshes parented under it become one Static Mesh), "
+     "but it is not placed in the level: the mesh only arrives in the Content Browser", 3),
 ]
 COLLECTION_MODES = [
     ('AUTO', "Auto", "Decided by the objects inside", 0),
@@ -200,6 +204,21 @@ def _name_order(name):
     return (bool(dot) and tail.isdigit(), len(name), name)
 
 
+def _stamp_ids():
+    """Gives every object, mesh, collection, material and scene of the file a hidden permanent
+    id (aran_id), so the engine still knows them after a rename. A duplicate (Shift+D copies the
+    id too) gets a new one; the plainest name keeps the original."""
+    for items in (bpy.data.objects, bpy.data.meshes, bpy.data.collections,
+                  bpy.data.materials, bpy.data.scenes):
+        seen = set()
+        for item in sorted(items, key=lambda i: _name_order(i.name)):
+            if item.library is not None:
+                continue
+            if not item.aran_id or item.aran_id in seen:
+                item.aran_id = uuid.uuid4().hex[:16]
+            seen.add(item.aran_id)
+
+
 def _mesh_fingerprint(mesh):
     """Tells whether two evaluated meshes are the same shape: positions (to 0.01 mm), faces,
     material slots, shading and UVs."""
@@ -234,6 +253,7 @@ def write_export_copy(context, path):
     scene = context.scene
     if context.mode != 'OBJECT' and context.view_layer.objects.active is not None:
         bpy.ops.object.mode_set(mode='OBJECT')
+    _stamp_ids()
     depsgraph = context.evaluated_depsgraph_get()
     kept = _exported_objects(scene)
     swaps = []
@@ -268,7 +288,10 @@ def write_export_copy(context, path):
         for mesh, names in shared.values():
             # Named after the plainest object name, so the asset keeps its identity when
             # numbered duplicates come and go.
-            mesh.name = "ARAN_EXPORT_" + min(names, key=_name_order)
+            plainest = min(names, key=_name_order)
+            mesh.name = "ARAN_EXPORT_" + plainest
+            # Its identity is that object's, so renaming the object keeps the asset.
+            mesh.aran_id = "o" + bpy.data.objects[plainest].aran_id
         for obj, _original, mesh, modifiers in swaps:
             obj.data = mesh
             for modifier, _shown in modifiers:
@@ -371,6 +394,13 @@ def _send(path, read_path, scene):
         )
         result = results[0] if results else {}
         _focus_engine(result.get("window", ""))
+        if result.get("asking"):
+            # Something was renamed or removed that the engine cannot place by itself: it asks
+            # there, and applies the Refresh when answered.
+            _state["message"] = "Aran Engine is asking how to apply this: answer there"
+            _state["error"] = False
+            _state["level"].pop(path, None)
+            return
         _state["level"][path] = result.get("level", "")
         meshes = result.get("meshes") or {}
         _state["message"] = "%s %s: %d placed, %d new / %d updated meshes" % (
@@ -448,8 +478,9 @@ def draw_object(layout, context):
     col.label(text=obj.name, icon='OBJECT_DATA')
     col.separator(factor=0.5)
     col.label(text="Export Mode:")
-    row = col.row(align=True)
-    row.prop(obj, "aran_export_mode", expand=True)
+    grid = col.grid_flow(row_major=True, columns=2, even_columns=True, even_rows=True, align=True)
+    for mode in OBJECT_MODES:
+        grid.prop_enum(obj, "aran_export_mode", mode[0])
     col.separator(factor=0.5)
     col.prop(obj, "aran_exclude")
     others = [o for o in selected if o != obj]
@@ -519,6 +550,11 @@ classes = (
 )
 
 
+ID_OWNERS = (
+    bpy.types.Object, bpy.types.Mesh, bpy.types.Collection, bpy.types.Material, bpy.types.Scene,
+)
+
+
 def register():
     bpy.types.Object.aran_export_mode = bpy.props.EnumProperty(
         name="Export Mode",
@@ -553,6 +589,13 @@ def register():
         subtype='DISTANCE',
         unit='LENGTH',
     )
+    for owner in ID_OWNERS:
+        owner.aran_id = bpy.props.StringProperty(
+            name="Aran Engine ID",
+            description="Permanent id by which Aran Engine knows this after a rename",
+            default="",
+            options={'HIDDEN'},
+        )
     for cls in classes:
         bpy.utils.register_class(cls)
 
@@ -568,6 +611,7 @@ def unregister():
         (bpy.types.Object, "aran_exclude"),
         (bpy.types.Collection, "aran_export"),
         (bpy.types.Collection, "aran_landscape_voxel"),
+        *((owner, "aran_id") for owner in ID_OWNERS),
     ):
         if hasattr(owner, name):
             try:
