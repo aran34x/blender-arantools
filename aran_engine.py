@@ -243,12 +243,81 @@ def write_export_copy(context, path):
 # Operators
 # ---------------------------------------------------------------------------
 
+def _focus_engine(title=""):
+    """Brings the Aran Engine window in front of Blender (Windows). Blender is the foreground
+    app when its button is pressed, so it may hand the foreground over. `title` is the title of
+    the editor window that took the job, when the editor told us."""
+    if os.name != 'nt' or bpy.app.background:
+        return False
+    try:
+        import ctypes
+        from ctypes import wintypes
+        user32 = ctypes.windll.user32
+        kernel32 = ctypes.windll.kernel32
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+        kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
+        kernel32.QueryFullProcessImageNameW.argtypes = (
+            wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD),
+        )
+        found = []
+
+        def exe_of(hwnd):
+            pid = wintypes.DWORD()
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            handle = kernel32.OpenProcess(0x1000, False, pid.value)  # QUERY_LIMITED_INFORMATION
+            if not handle:
+                return ""
+            try:
+                size = wintypes.DWORD(1024)
+                buffer = ctypes.create_unicode_buffer(size.value)
+                if not kernel32.QueryFullProcessImageNameW(handle, 0, buffer, ctypes.byref(size)):
+                    return ""
+                return os.path.basename(buffer.value).lower()
+            finally:
+                kernel32.CloseHandle(handle)
+
+        @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        def each(hwnd, _lparam):
+            if not user32.IsWindowVisible(hwnd):
+                return True
+            text = ctypes.create_unicode_buffer(512)
+            user32.GetWindowTextW(hwnd, text, 512)
+            name = text.value
+            if not name.startswith("AranEngine"):
+                return True
+            exe = exe_of(hwnd)
+            # The desktop app, or the editor open in a browser window.
+            if exe == "aranengine.exe":
+                rank = 0
+            elif exe in ("chrome.exe", "msedge.exe") and "World Editor" in name:
+                rank = 2
+            else:
+                return True
+            if title and name != title:
+                rank += 1
+            found.append((rank, hwnd))
+            return True
+
+        user32.EnumWindows(each, 0)
+        if not found:
+            return False
+        hwnd = min(found, key=lambda item: item[0])[1]
+        if user32.IsIconic(hwnd):
+            user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+        return bool(user32.SetForegroundWindow(hwnd))
+    except Exception as error:
+        print("[AranTools] could not bring Aran Engine forward: %s" % error)
+        return False
+
+
 def _send(path, read_path, scene):
     try:
         results = _run_job(
             [{"op": "syncBlend", "path": path, "readPath": read_path, "scene": scene}], 900.0,
         )
         result = results[0] if results else {}
+        _focus_engine(result.get("window", ""))
         _state["level"][path] = result.get("level", "")
         meshes = result.get("meshes") or {}
         _state["message"] = "%s %s: %d placed, %d new / %d updated meshes" % (
