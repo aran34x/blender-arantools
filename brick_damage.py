@@ -15,7 +15,12 @@ Then on all bricks:
   4. The cut — OCD 2.5.0's breakage (`OCD_Plus_2.5.0`), rebuilt
      node-for-node by `ocd_breakage.py` and verified bit-identical to the
      original. All of OCD's inputs are mirrored on this modifier with
-     OCD's own defaults.
+     OCD's own defaults. Switched by the `OCD Breakage` checkbox (the
+     header of the "Breakage (OCD)" panel), off by default — it's the
+     expensive part.
+
+The N-panel only has Add / Reseed / OCD on-off; every setting is edited
+in the modifier itself.
 
 A `brick_id` point attribute is written before the cut.
 """
@@ -31,7 +36,10 @@ MOD_NAME = "Brick Damage"
 
 # Bumped whenever the node tree definition changes, so an outdated group in an
 # old .blend can be detected and offered for rebuild.
-GEONODE_VERSION = 2
+GEONODE_VERSION = 3
+
+OCD_TOGGLE = "OCD Breakage"     # bool input switching the OCD cut on/off
+_SEED_INPUTS = ("Seed", "Noise Seed")   # ours + OCD's, both rerolled by Reseed
 
 
 # ============================================================================
@@ -77,7 +85,11 @@ _INPUTS = [
      "Subdivision levels added so the brick has vertices to bend"),
 ]
 
-_OCD_PANEL = "Breakage (OCD)"
+# A panel-toggle socket takes its panel's name, so the OCD panel and its
+# on/off checkbox share one name.
+_OCD_PANEL = OCD_TOGGLE
+# Old panel names → current, so Rebuild carries settings across renames.
+_PANEL_ALIASES = {"Breakage (OCD)": _OCD_PANEL}
 
 
 def _build_interface(nt):
@@ -103,7 +115,17 @@ def _build_interface(nt):
 
     # OCD's interface, same order / types / defaults / ranges. Its top-level
     # sockets go into one panel; its sub-panels become sibling panels.
-    main = nt.interface.new_panel(_OCD_PANEL, default_closed=False)
+    main = nt.interface.new_panel(_OCD_PANEL, default_closed=True)
+    # On/off for the whole (expensive) OCD cut — shown as the checkbox in
+    # the panel header. Off by default.
+    toggle = nt.interface.new_socket(OCD_TOGGLE, in_out='INPUT',
+                                     socket_type='NodeSocketBool', parent=main)
+    toggle.default_value = False
+    toggle.description = "Run OCD's breakage on the bricks. Expensive — keep it off while you block out"
+    try:
+        toggle.is_panel_toggle = True
+    except Exception:
+        pass
     ocd_panels = {}
     links, menu_defaults = [], []
     ocd_index = 0
@@ -125,7 +147,7 @@ def _build_interface(nt):
         ocd_breakage.copy_socket_settings(s, it, menu_defaults)
         links.append((s.identifier, index))
     nt.interface.new_socket("Geometry", in_out='OUTPUT', socket_type='NodeSocketGeometry')
-    return links, menu_defaults
+    return links, menu_defaults, toggle.identifier
 
 
 
@@ -215,7 +237,7 @@ def _ensure_geonode_group(rebuild=False):
     nt["arantools_version"] = GEONODE_VERSION
     nt.description = "Aran Tools — per-brick OCD-style damage (apply when happy)"
 
-    ocd_links, ocd_menu_defaults = _build_interface(nt)
+    ocd_links, ocd_menu_defaults, toggle_id = _build_interface(nt)
     b = _B(nt)
 
     gi = b.at(-3200, 0).node('NodeGroupInput')
@@ -373,8 +395,15 @@ def _ensure_geonode_group(rebuild=False):
         out = next(o for o in gi.outputs if o.identifier == sock_id)
         b.link(out, ocd.inputs[ocd_index])
 
-    go = b.at(-700, 600).node('NodeGroupOutput')
-    b.link(ocd.outputs[0], go.inputs['Geometry'])
+    # OCD on/off. A Switch only evaluates the branch it picks, so with the
+    # toggle off OCD costs nothing.
+    sw_ocd = b.at(-750, 600).node('GeometryNodeSwitch', input_type='GEOMETRY')
+    b.link(next(o for o in gi.outputs if o.identifier == toggle_id), sw_ocd.inputs['Switch'])
+    b.link(zout.outputs['Generation_0'], sw_ocd.inputs['False'])
+    b.link(ocd.outputs[0], sw_ocd.inputs['True'])
+
+    go = b.at(-500, 600).node('NodeGroupOutput')
+    b.link(sw_ocd.outputs[0], go.inputs['Geometry'])
 
     for s, value in ocd_menu_defaults:     # menus resolve once linked
         s.default_value = value
@@ -419,7 +448,8 @@ def _input_sockets(ng):
     for item in ng.interface.items_tree:
         if item.item_type == 'SOCKET' and item.in_out == 'INPUT' \
                 and item.socket_type != 'NodeSocketGeometry':
-            out[(item.parent.name if item.parent else "", item.name)] = item
+            panel = item.parent.name if item.parent else ""
+            out[(_PANEL_ALIASES.get(panel, panel), item.name)] = item
     return out
 
 
@@ -468,10 +498,43 @@ def find_modifier(obj):
 # Operators
 # ============================================================================
 
+def _all_modifiers():
+    return [m for o in bpy.data.objects for m in o.modifiers
+            if m.type == 'NODES' and m.node_group is not None
+            and m.node_group.name == GEONODE_NAME]
+
+
+def rebuild_all():
+    """Rebuild the OCD + Brick Damage groups, keeping every modifier's values.
+
+    A rebuild gives every input a fresh identifier and modifiers don't
+    re-initialise them (they'd read 0), so each Brick Damage modifier's
+    values are saved by panel + name and put back afterwards."""
+    saved = [(m, _snapshot_inputs(m)) for m in _all_modifiers()]
+    ocd_breakage.ensure_group(rebuild=True)
+    ng = _ensure_geonode_group(rebuild=True)
+    for m, snap in saved:
+        _restore_inputs(m, snap)
+    return ng, len(saved)
+
+
+def _selected_modifiers(context):
+    return [m for m in (find_modifier(o) for o in context.selected_objects) if m]
+
+
+def _get_input(mod, name):
+    item = _input_sockets(mod.node_group).get((_OCD_PANEL, name)) \
+        or next((it for (_, n), it in _input_sockets(mod.node_group).items() if n == name), None)
+    if item is None:
+        return None
+    data, prop = _input_owner(mod, item.identifier)
+    return data.value if prop == "value" else mod[item.identifier]
+
+
 class ARANTOOLS_OT_BrickDamageAdd(Operator):
     """Add the Brick Damage geometry-nodes modifier to every selected mesh.
-Each mesh island is treated as one brick: random transform, noisy bevel,
-global warp, edge chips, then volume remesh"""
+Each mesh island is one brick: random transform, noisy bevel, global warp,
+and (when switched on) OCD's breakage. Tweak it in the modifier stack"""
     bl_idname = "arantools.brick_damage_add"
     bl_label = "Add Brick Damage"
     bl_options = {'REGISTER', 'UNDO'}
@@ -481,7 +544,10 @@ global warp, edge chips, then volume remesh"""
         return any(o.type == 'MESH' for o in context.selected_objects)
 
     def execute(self, context):
-        ng = _ensure_geonode_group()
+        if group_is_outdated():
+            ng, _ = rebuild_all()
+        else:
+            ng = _ensure_geonode_group()
         added = 0
         for obj in context.selected_objects:
             if obj.type != 'MESH' or find_modifier(obj) is not None:
@@ -496,32 +562,51 @@ global warp, edge chips, then volume remesh"""
         return {'FINISHED'}
 
 
-class ARANTOOLS_OT_BrickDamageApply(Operator):
-    """Apply the Brick Damage modifier on every selected mesh, baking the
-damaged result into the mesh data"""
-    bl_idname = "arantools.brick_damage_apply"
-    bl_label = "Apply Brick Damage"
+class ARANTOOLS_OT_BrickDamageReseed(Operator):
+    """New random seeds for every selected Brick Damage object — the per-brick
+transform / bevel / warp seed and OCD's noise seed"""
+    bl_idname = "arantools.brick_damage_reseed"
+    bl_label = "Reseed"
     bl_options = {'REGISTER', 'UNDO'}
 
     @classmethod
     def poll(cls, context):
-        return context.mode == 'OBJECT' and any(
-            find_modifier(o) for o in context.selected_objects)
+        return bool(_selected_modifiers(context))
 
     def execute(self, context):
-        done = 0
-        for obj in list(context.selected_objects):
-            mod = find_modifier(obj)
-            if mod is None:
-                continue
-            with context.temp_override(object=obj, active_object=obj):
+        import random
+        mods = _selected_modifiers(context)
+        for mod in mods:
+            for name in _SEED_INPUTS:
                 try:
-                    bpy.ops.object.modifier_apply(modifier=mod.name)
-                    done += 1
-                except RuntimeError as e:
-                    self.report({'WARNING'}, f"{obj.name}: {e}")
-        self.report({'INFO'}, f"Applied Brick Damage on {done} object(s).")
-        return {'FINISHED'} if done else {'CANCELLED'}
+                    set_input(mod, name, random.randint(0, 9999))
+                except KeyError:
+                    pass
+        self.report({'INFO'}, f"Reseeded {len(mods)} object(s).")
+        return {'FINISHED'}
+
+
+class ARANTOOLS_OT_BrickDamageToggleOCD(Operator):
+    """Switch OCD's breakage on or off for every selected Brick Damage
+object (expensive — leave it off while blocking out)"""
+    bl_idname = "arantools.brick_damage_toggle_ocd"
+    bl_label = "OCD Breakage"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        return bool(_selected_modifiers(context))
+
+    def execute(self, context):
+        mods = _selected_modifiers(context)
+        # Follow the active object's state so a mixed selection lines up.
+        lead = find_modifier(context.active_object) or mods[0]
+        state = not bool(_get_input(lead, OCD_TOGGLE))
+        for mod in mods:
+            set_input(mod, OCD_TOGGLE, state)
+        self.report({'INFO'}, f"OCD breakage {'on' if state else 'off'} for "
+                              f"{len(mods)} object(s).")
+        return {'FINISHED'}
 
 
 class ARANTOOLS_OT_BrickDamageRebuild(Operator):
@@ -532,19 +617,9 @@ Modifiers keep pointing at it; manual edits inside the group are lost"""
     bl_options = {'REGISTER', 'UNDO'}
 
     def execute(self, context):
-        # A rebuild gives every input a fresh identifier and modifiers don't
-        # re-initialise them (they'd read 0), so save each Brick Damage
-        # modifier's values by panel + name and put them back afterwards.
-        mods = [m for o in bpy.data.objects for m in o.modifiers
-                if m.type == 'NODES' and m.node_group is not None
-                and m.node_group.name == GEONODE_NAME]
-        saved = [(m, _snapshot_inputs(m)) for m in mods]
-        ocd_breakage.ensure_group(rebuild=True)
-        _ensure_geonode_group(rebuild=True)
-        for m, snap in saved:
-            _restore_inputs(m, snap)
+        _, count = rebuild_all()
         self.report({'INFO'}, f"Rebuilt '{GEONODE_NAME}' and the OCD breakage group "
-                              f"({len(mods)} modifier(s) kept their settings).")
+                              f"({count} modifier(s) kept their settings).")
         return {'FINISHED'}
 
 
@@ -553,44 +628,20 @@ Modifiers keep pointing at it; manual edits inside the group are lost"""
 # ============================================================================
 
 def draw_ui(layout, context):
-    obj = context.active_object
+    """Add / Reseed / OCD on-off only — every setting lives in the modifier."""
     col = layout.column(align=True)
+    col.scale_y = 1.3
+    col.operator("arantools.brick_damage_add", icon='MOD_EXPLODE')
     row = col.row(align=True)
-    row.scale_y = 1.3
-    row.operator("arantools.brick_damage_add", icon='MOD_EXPLODE')
-    row.operator("arantools.brick_damage_apply", text="Apply", icon='CHECKMARK')
+    row.operator("arantools.brick_damage_reseed", icon='FILE_REFRESH')
+    mod = find_modifier(context.active_object)
+    on = bool(mod and _get_input(mod, OCD_TOGGLE))
+    row.operator("arantools.brick_damage_toggle_ocd", icon='MOD_EXPLODE', depress=on)
 
     if group_is_outdated():
         box = layout.box()
         box.label(text="Node group is from an older version.", icon='ERROR')
         box.operator("arantools.brick_damage_rebuild", icon='FILE_REFRESH')
-
-    mod = find_modifier(obj)
-    if mod is None:
-        layout.label(text="Each mesh island = one brick.", icon='INFO')
-        return
-
-    ng = mod.node_group
-    current = None
-    box = None
-    for item in ng.interface.items_tree:
-        if item.item_type == 'PANEL':
-            current = item.name
-            box = layout.box()
-            box.label(text=current)
-            continue
-        if item.in_out != 'INPUT' or item.socket_type == 'NodeSocketGeometry':
-            continue
-        target = box if box is not None else layout
-        data, prop = _input_owner(mod, item.identifier)
-        try:
-            target.prop(data, prop, text=item.name)
-        except Exception:
-            pass
-
-    row = layout.row(align=True)
-    row.prop(mod, "show_viewport", text="Viewport")
-    row.operator("arantools.brick_damage_rebuild", text="", icon='FILE_REFRESH')
 
 
 # ============================================================================
@@ -599,7 +650,8 @@ def draw_ui(layout, context):
 
 classes = [
     ARANTOOLS_OT_BrickDamageAdd,
-    ARANTOOLS_OT_BrickDamageApply,
+    ARANTOOLS_OT_BrickDamageReseed,
+    ARANTOOLS_OT_BrickDamageToggleOCD,
     ARANTOOLS_OT_BrickDamageRebuild,
 ]
 
