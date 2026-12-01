@@ -246,10 +246,102 @@ def _mesh_fingerprint(mesh):
     return digest.hexdigest()
 
 
-def write_export_copy(context, path):
+# How each attribute type is read for the change fingerprint: (field, values per item, dtype).
+_ATTRIBUTE_FIELDS = {
+    'FLOAT': ("value", 1, 'f'),
+    'INT': ("value", 1, 'i'),
+    'INT8': ("value", 1, 'i'),
+    'BOOLEAN': ("value", 1, 'b'),
+    'FLOAT_VECTOR': ("vector", 3, 'f'),
+    'FLOAT2': ("vector", 2, 'f'),
+    'INT32_2D': ("value", 2, 'i'),
+    'INT16_2D': ("value", 2, 'i'),
+    'FLOAT_COLOR': ("color", 4, 'f'),
+    'BYTE_COLOR': ("color", 4, 'f'),
+    'QUATERNION': ("value", 4, 'f'),
+    'FLOAT4X4': ("value", 16, 'f'),
+}
+
+
+def _change_fingerprint(mesh):
+    """Everything of a mesh the engine can read, hashed: positions, edges, faces, every named
+    attribute (UVs, colours, sharp edges and faces, custom normals, material indices…), the
+    corner normals Blender shades with, shape keys and material slots. Used to tell the engine
+    which meshes changed since the last Send. Selection and hiding are left out (they change
+    nothing in the engine). None when something could not be read: the engine then reads the
+    mesh to be sure."""
+    import numpy
+
+    kinds = {'f': numpy.float32, 'i': numpy.int32, 'b': bool}
+    digest = hashlib.sha1()
+
+    def feed(items, attribute, kind, width):
+        values = numpy.empty(len(items) * width, dtype=kinds[kind])
+        if len(items):
+            items.foreach_get(attribute, values)
+        if kind == 'f':
+            values = numpy.round(values, 5) + 0.0  # -0 and 0 are the same
+        digest.update(values.tobytes())
+
+    try:
+        digest.update(b"%d %d %d %d\n" % (
+            len(mesh.vertices), len(mesh.edges), len(mesh.loops), len(mesh.polygons)))
+        feed(mesh.vertices, "co", 'f', 3)
+        feed(mesh.edges, "vertices", 'i', 2)
+        feed(mesh.loops, "vertex_index", 'i', 1)
+        feed(mesh.polygons, "loop_start", 'i', 1)
+        for attribute in sorted(mesh.attributes, key=lambda a: a.name):
+            # Internal attributes (".select_vert", ".hide_poly", UV pin/select layers) are
+            # selection and display state; topology is fed above.
+            if attribute.name.startswith("."):
+                continue
+            field = _ATTRIBUTE_FIELDS.get(attribute.data_type)
+            digest.update(("%s %s %s\n" % (
+                attribute.name, attribute.domain, attribute.data_type)).encode("utf-8"))
+            if field is None:
+                if attribute.data_type == 'STRING':
+                    continue
+                return None
+            feed(attribute.data, field[0], field[2], field[1])
+        normals = getattr(mesh, "corner_normals", None)
+        if normals is not None:
+            feed(normals, "vector", 'f', 3)
+        if mesh.shape_keys is not None:
+            for block in mesh.shape_keys.key_blocks:
+                digest.update(("%s %s %r %r\n" % (
+                    block.name, block.relative_key.name, round(block.value, 6), block.mute)).encode("utf-8"))
+                feed(block.data, "co", 'f', 3)
+        for material in mesh.materials:
+            digest.update((material.name_full if material else "").encode("utf-8") + b"\n")
+    except Exception as error:
+        print("[AranTools] could not fingerprint %s: %s" % (mesh.name, error))
+        return None
+    return digest.hexdigest()
+
+
+def _object_print(obj, mesh_prints):
+    """One exported object's fingerprint for the engine: `g` its mesh (as sent) and the
+    materials of its slots, `m` its world matrix (row-major)."""
+    key = obj.data.as_pointer()
+    if key not in mesh_prints:
+        mesh_prints[key] = _change_fingerprint(obj.data)
+    mesh = mesh_prints[key]
+    matrix = [round(v, 6) + 0.0 for row in obj.matrix_world for v in row]
+    if mesh is None:
+        return {"m": matrix}
+    slots = "\n".join(
+        "%s %s" % (slot.link, slot.material.name_full if slot.material else "")
+        for slot in obj.material_slots
+    )
+    return {"g": hashlib.sha1((mesh + "\n" + slots).encode("utf-8")).hexdigest(), "m": matrix}
+
+
+def write_export_copy(context, path, prints=None):
     """Saves a copy of the open file to `path` in which every exported mesh object holds its
     evaluated mesh (modifiers applied, as seen in the viewport). The open file is left exactly
-    as it was: its meshes and modifiers are put back before this returns."""
+    as it was: its meshes and modifiers are put back before this returns. `prints`, when given,
+    is filled with each exported mesh object's fingerprint (object name -> {g, m}), by which the
+    engine leaves what did not change alone."""
     scene = context.scene
     if context.mode != 'OBJECT' and context.view_layer.objects.active is not None:
         bpy.ops.object.mode_set(mode='OBJECT')
@@ -296,6 +388,15 @@ def write_export_copy(context, path):
             obj.data = mesh
             for modifier, _shown in modifiers:
                 modifier.show_viewport = False
+        if prints is not None:
+            # Fingerprints of the meshes exactly as the copy holds them (one per shared mesh).
+            mesh_prints = {}
+            for obj in scene.objects:
+                if obj.type != 'MESH' or obj.library is not None or obj not in kept:
+                    continue
+                if obj.aran_exclude or obj.aran_export_mode == 'NONE':
+                    continue
+                prints[obj.name] = _object_print(obj, mesh_prints)
         bpy.ops.wm.save_as_mainfile(
             filepath=path, copy=True, compress=False, relative_remap=False, check_existing=False,
         )
@@ -387,11 +488,43 @@ def _focus_engine(title=""):
         return False
 
 
-def _send(path, read_path, scene):
+def _plural(count, one, many):
+    return "%d %s" % (count, one if count == 1 else many)
+
+
+def send_summary(result, seconds=None):
+    """The panel's line after a Send: what changed and what was left alone."""
+    meshes = result.get("meshes") or {}
+    added = meshes.get("added", 0)
+    updated = meshes.get("updated", 0)
+    unchanged = meshes.get("unchanged", 0)
+    landscapes = result.get("landscapes", 0)
+    calm = result.get("landscapesUnchanged", 0)
+    parts = []
+    if added:
+        parts.append(_plural(added, "new mesh", "new meshes"))
+    if updated:
+        parts.append(_plural(updated, "mesh changed", "meshes changed"))
+    if unchanged:
+        parts.append("%d unchanged" % unchanged)
+    if landscapes - calm:
+        parts.append(_plural(landscapes - calm, "landscape rebuilt", "landscapes rebuilt"))
+    if calm:
+        parts.append("landscape unchanged" if landscapes == 1 else _plural(calm, "landscape unchanged", "landscapes unchanged"))
+    if not parts:
+        parts.append("%d placed" % result.get("placed", 0))
+    head = "%s %s" % ("Made level" if result.get("created") else "Updated", result.get("level", ""))
+    if seconds is not None:
+        head += " in %.1f s" % seconds
+    return head + ": " + ", ".join(parts)
+
+
+def _send(path, read_path, scene, prints=None, started=None):
     try:
-        results = _run_job(
-            [{"op": "syncBlend", "path": path, "readPath": read_path, "scene": scene}], 900.0,
-        )
+        op = {"op": "syncBlend", "path": path, "readPath": read_path, "scene": scene}
+        if prints:
+            op["prints"] = prints
+        results = _run_job([op], 900.0)
         result = results[0] if results else {}
         _focus_engine(result.get("window", ""))
         if result.get("asking"):
@@ -402,18 +535,12 @@ def _send(path, read_path, scene):
             _state["level"].pop(path, None)
             return
         _state["level"][path] = result.get("level", "")
-        meshes = result.get("meshes") or {}
-        _state["message"] = "%s %s: %d placed, %d new / %d updated meshes" % (
-            "Made level" if result.get("created") else "Updated",
-            result.get("level", ""),
-            result.get("placed", 0),
-            meshes.get("added", 0),
-            meshes.get("updated", 0),
-        )
-        landscapes = result.get("landscapes", 0)
-        if landscapes:
-            _state["message"] += ", %d landscape%s" % (landscapes, "" if landscapes == 1 else "s")
+        seconds = time.monotonic() - started if started is not None else None
+        _state["message"] = send_summary(result, seconds)
         _state["error"] = False
+        print("[AranTools] Aran Engine: " + _state["message"])
+        if result.get("changed"):
+            print("[AranTools] Aran Engine: built again: " + ", ".join(result["changed"]))
         for note in (result.get("notes") or [])[:12]:
             print("[AranTools] Aran Engine: " + note)
     except Exception as error:
@@ -449,17 +576,22 @@ class ARANTOOLS_OT_engine_send(bpy.types.Operator):
         except (urllib.error.URLError, OSError, ValueError):
             self.report({'ERROR'}, "Aran Engine is not running (nothing on port %d)" % PORT)
             return {'CANCELLED'}
+        started = time.monotonic()
+        prints = {}
         try:
-            read_path = write_export_copy(context, export_copy_path())
+            read_path = write_export_copy(context, export_copy_path(), prints)
         except Exception as error:
             self.report({'ERROR'}, "Could not write the copy to send: %s" % error)
             return {'CANCELLED'}
+        print("[AranTools] Aran Engine: copy written in %.1f s" % (time.monotonic() - started))
         _state["busy"] = True
         _state["message"] = "Sending…"
         _state["error"] = False
         _start_pump()
         threading.Thread(
-            target=_send, args=(bpy.data.filepath, read_path, context.scene.name), daemon=True,
+            target=_send,
+            args=(bpy.data.filepath, read_path, context.scene.name, prints, started),
+            daemon=True,
         ).start()
         return {'FINISHED'}
 
