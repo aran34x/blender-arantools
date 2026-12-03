@@ -520,9 +520,35 @@ class ARANTOOLS_CycleProps(PropertyGroup):
                     "lowest (fraction of the loop)")
     fit_reach: BoolProperty(
         update=_upd,
-        name="Fit Hips to Legs", default=True,
-        description="Lower the hips until no knee locks straight (needs Hip "
-                    "Bounce and an Auto-Rig Pro leg)")
+        name="Fit Hips to Legs", default=False,
+        description="IK snap avoidance, hip system: lower the hips until no "
+                    "knee locks straight (needs Hip Bounce and an Auto-Rig Pro leg)")
+    limit_legs: BoolProperty(
+        update=_upd,
+        name="Limit Leg Extension", default=True,
+        description="IK snap avoidance, leg system: wherever a foot in the air "
+                    "would stretch the leg too far, pull it progressively toward "
+                    "the hip so the knee never locks straight and snaps")
+    leg_soft: FloatProperty(
+        update=_upd,
+        name="Soft Start", default=0.88, min=0.5, max=0.99, subtype='FACTOR',
+        description="Leg extension (share of the leg's length) where the "
+                    "limiting starts to ease in")
+    leg_max: FloatProperty(
+        update=_upd,
+        name="Max Extension", default=0.96, min=0.6, max=1.0, subtype='FACTOR',
+        description="The leg never stretches past this share of its length")
+    hold_up: FloatProperty(
+        update=_upd,
+        name="Hold Feet Up", default=0.0, min=0.0, max=1.0, subtype='FACTOR',
+        description="High-speed mode: the feet don't have to touch the ground. "
+                    "Lifts the lowest point of the foot path by this share of "
+                    "Foot Lift (the top stays). Above 0 no foot is on the ground")
+    foot_ease: FloatProperty(
+        update=_upd,
+        name="Exponential Easing", default=0.0, min=0.0, max=1.0, subtype='FACTOR',
+        description="0 = a linear roll. Higher = the foot lingers at the front "
+                    "and back extremes and whips through the middle (cartoony)")
 
     # --- Toes --------------------------------------------------------------
     toe_curl: BoolProperty(
@@ -734,6 +760,7 @@ class ARANTOOLS_CycleProps(PropertyGroup):
     show_intent_more: BoolProperty(name="More", default=False)
     show_check: BoolProperty(name="Check", default=False)
     show_hips: BoolProperty(name="Hips", default=False)
+    show_ik: BoolProperty(name="IK Snap Avoidance", default=False)
     show_tail: BoolProperty(name="Tail", default=False)
     show_toes: BoolProperty(name="Toes", default=False)
     show_body: BoolProperty(name="Spine & Head", default=False)
@@ -926,6 +953,8 @@ class _FootRig:
         self.reach = (thigh.length + shin.length) if (thigh and shin) else None
         ankle_rest = bones[shin.name].tail_local if shin else pb.bone.head_local
         self.ankle0 = rest_point(ankle_rest)
+        self._M, self._B_inv = M, B_inv
+        self._toe_cache = {}
         # ankle as a point fixed to the controller (pose-matrix space)
         self.ankle_local = B_inv @ ankle_rest
         # How far the middle of the foot (ankle to toe tip) sits from the
@@ -950,6 +979,77 @@ class _FootRig:
         probe = Matrix.Rotation(0.1, 3, axis) @ fwd
         self.pitch_sign = 1.0 if probe.z < 0 else -1.0
         self.pitch_axis = axis * self.pitch_sign      # +theta = toes down
+
+    def toe_tips(self, p, w):
+        """[(offset from the controller, floor height)] of the toe tips with
+        the captured toe poses blended open (w=0) -> folded (w=1), Toe
+        Intensity and the base pose applied, mirrored for the right foot.
+        Empty when no toe poses are captured or toes are off."""
+        if not p.toe_curl:
+            return []
+        key = round(w, 2)
+        if key in self._toe_cache:
+            return self._toe_cache[key]
+        ob = self.ob
+        poses = toe_poses(ob)
+        out = []
+        if "OPEN" in poses and "FOLD" in poses:
+            bones = ob.data.bones
+            suf = _side_suffix(self.name) or ""
+            # toe bones of THIS foot: authored ones, or mirrors of them
+            mine = {}
+            for b in _toe_bones(ob, poses):
+                if b.endswith(suf):
+                    mine[b] = (b, False)
+                else:
+                    m = mirror_anim._mirror_name(b)
+                    if m and m in ob.pose.bones and m.endswith(suf) and m not in mine:
+                        mine[m] = (b, True)
+            cache = {}
+
+            def basis(name):
+                src, flip = mine[name]
+                pb = ob.pose.bones[name]
+                chans = {}
+                for prop, cur in _bone_channels(ob.pose.bones[src]).items():
+                    vals = []
+                    for i in range(len(cur)):
+                        o = toe_channel(p, poses, src, prop, i, cur[i], 'OPEN')
+                        f = toe_channel(p, poses, src, prop, i, cur[i], 'FOLD')
+                        v = o + (f - o) * w
+                        if flip and i in mirror_anim._FLIP.get(prop, ()):
+                            v = -v
+                        vals.append(v)
+                    chans[prop] = vals
+                rp = _rot_prop(pb)
+                q = _to_quat(pb, chans.get(rp, list(_DEFAULTS[rp])))
+                return Matrix.LocRotScale(Vector(chans.get('location', (0, 0, 0))), q,
+                                          Vector(chans.get('scale', (1, 1, 1))))
+
+            def pose_m(name):
+                """Rest-space pose matrix; bones outside the toe set stay at rest."""
+                if name in cache:
+                    return cache[name]
+                b = bones[name]
+                if name not in mine or b.parent is None:
+                    m = b.matrix_local.copy()
+                else:
+                    par = b.parent
+                    m = pose_m(par.name) @ (par.matrix_local.inverted_safe() @ b.matrix_local)                         @ basis(name)
+                cache[name] = m
+                return m
+
+            parents = {bones[n].parent.name for n in mine if bones[n].parent}
+            for n in mine:
+                if n in parents:
+                    continue                      # only chain ends are tips
+                b = bones[n]
+                tip = pose_m(n) @ Vector((0.0, b.length, 0.0))
+                pt = self._M @ (self._B_inv @ tip)
+                floor = (self._M @ (self._B_inv @ b.tail_local)).z
+                out.append((pt - self.h0, floor))
+        self._toe_cache[key] = out
+        return out
 
     def to_local(self, head, theta):
         loc = self.Jinv @ (head - self.h0)
@@ -988,7 +1088,10 @@ def _plan_foot(fr, p, L, fwd, width_dir):
     Dc = min(p.contact_frames, L * 0.8)
     Dp = min(p.toe_off_frames, Dc * 0.6)
     Ds = Dc - Dp
-    Dr = min(p.reach_frames, (L - Dc) * 0.4)
+    e = p.foot_ease
+    # Easing holds the foot at the extremes: up behind sooner, reached
+    # forward sooner (and held there until it lands).
+    Dr = min(p.reach_frames * (1 + 1.5 * e), (L - Dc) * 0.45)
     half = p.contact_length / 2
     v = p.contact_length / Dc
     side0 = fr.h0 - fwd * fr.h0.dot(fwd)
@@ -1011,7 +1114,7 @@ def _plan_foot(fr, p, L, fwd, width_dir):
         keys.append((t, toe - fr.rot(theta) @ o_toe, theta, 'BEZIER'))
     peel_head = keys[-1][1]
     swing = L - Dc - Dr
-    t_lift = Dc + p.lift_at * swing
+    t_lift = Dc + p.lift_at * (1 - 0.5 * e) * swing
     back = (peel_head - base).dot(fwd)
     f_lift = back + (half - back) * 0.2
     keys.append((t_lift, base + fwd * f_lift + Vector((0, 0, p.lift_height)),
@@ -1019,7 +1122,24 @@ def _plan_foot(fr, p, L, fwd, width_dir):
     keys.append((L - Dr, base + fwd * (half + p.reach_overshoot * p.contact_length)
                  + Vector((0, 0, p.lift_height * 0.25)), -p.reach_angle, 'BEZIER'))
     keys.append((float(L), planted(0.0), 0.0, 'LINEAR'))
-    return _ground_clear(fr, keys, L, Dc)
+    keys = _hold_up(keys, base.z, p)
+    return _ground_clear(fr, keys, L, Dc, p)
+
+
+def _hold_up(keys, base_z, p):
+    """Hold Feet Up: raise the lowest part of the foot path off the ground
+    by a share of Foot Lift, keeping the top where it is."""
+    raise_ = p.hold_up * p.lift_height
+    if raise_ <= 1e-6:
+        return keys
+    top = max(k[1].z - base_z for k in keys)
+    squash = 1 - raise_ / top if top > raise_ else 0.0
+    out = []
+    for t, head, theta, interp in keys:
+        zr = head.z - base_z
+        out.append((t, Vector((head.x, head.y, base_z + raise_ + zr * squash)), theta,
+                    'BEZIER' if interp == 'LINEAR' else interp))
+    return out
 
 
 def _plan_air(fr, p, L, fwd, width_dir):
@@ -1034,7 +1154,7 @@ def _plan_air(fr, p, L, fwd, width_dir):
             + fwd * (fr.center_shift + p.contact_offset))
     up = Vector((0, 0, 1))
     # (angle around the loop from the bottom, toes-down pitch there)
-    poses = [
+    poses_list = [
         (0.00, 0.0),                                   # bottom, under the body
         (0.25, p.toe_off_angle),                       # back: pushing off
         (0.375, p.curl_angle),                         # back and up: curled
@@ -1042,23 +1162,59 @@ def _plan_air(fr, p, L, fwd, width_dir):
         (0.625, 0.0),                                  # swinging forward
         (0.75, -p.reach_angle),                        # front: reaching
         (0.875, -p.reach_angle * 0.5),                 # coming down
+        (1.0, 0.0),
     ]
+
+    def pitch_at(ua):
+        ua %= 1.0
+        for (u0, t0_), (u1, t1_) in zip(poses_list, poses_list[1:]):
+            if u0 <= ua <= u1:
+                k = (ua - u0) / (u1 - u0)
+                return t0_ + (t1_ - t0_) * k
+        return 0.0
+    # Exponential easing: time runs slow at the back and front extremes of
+    # the loop (angle 1/4 and 3/4) and fast through the middle.
+    c = 0.45 * p.foot_ease
+    n = 12 if c > 0.15 else 8
     keys = []
-    for u, theta in poses:
-        a = 2 * math.pi * u
+    for k in range(n):
+        th = 2 * math.pi * k / n
+        a = th + c * math.sin(2 * th)
         x = -half * math.sin(a)           # backward first, forward over the top
         z = p.lift_height * (1 - math.cos(a)) / 2
-        keys.append((u * L, base + fwd * x + up * z, theta, 'BEZIER'))
+        keys.append((k * L / n, base + fwd * x + up * z, pitch_at(a / (2 * math.pi)), 'BEZIER'))
     keys.append((float(L), keys[0][1].copy(), keys[0][2], 'BEZIER'))
-    return _ground_clear(fr, keys, L, 0.0)
+    keys = _hold_up(keys, base.z, p)
+    return _ground_clear(fr, keys, L, 0.0, p)
 
 
-def _ground_clear(fr, keys, L, Dc):
+def _clear_count(fr, p, L):
+    """How many keys the floor clearance had to add for this foot."""
+    fwd = _FORWARD[p.forward]
+    out = Vector((fr.h0.x, fr.h0.y, 0))
+    out = out - fwd * out.dot(fwd)
+    wd = out.normalized() if out.length > 1e-6 else Vector((0, 0, 0))
+    _CLEAR["n"] = 0
+    _plan_foot(fr, p, L, fwd, wd)
+    return _CLEAR["n"]
+
+
+_CLEAR = {"n": 0}
+
+
+def _ground_clear(fr, keys, L, Dc, p=None):
     """In the swing, lift the foot wherever the toes would dip under the
-    ground (a strong curl or a low lift), adding a key only where needed."""
+    ground (a strong curl, a low lift, or the toe-fold poses), adding a key
+    only where needed."""
     # each contact point: its offset from the controller, and its height
     # when the foot is flat on the ground (= the floor for that point)
     pts = [(c - fr.h0, c.z) for c in getattr(fr, "contacts", [fr.toe0])]
+    use_toes = p is not None and hasattr(fr, "toe_tips")
+
+    def points(t):
+        if not use_toes:
+            return pts
+        return pts + fr.toe_tips(p, toe_weight(p, L, t))
     for _ in range(8):
         sample = keys_sampler(keys, L)
         worst = (0.0, None)
@@ -1066,13 +1222,14 @@ def _ground_clear(fr, keys, L, Dc):
         while t < L - 0.25:
             head, theta = sample(t)
             R = fr.rot(theta)
-            depth = max(floor - (head + R @ o).z for o, floor in pts)
+            depth = max(floor - (head + R @ o).z for o, floor in points(t))
             if depth > worst[0]:
                 worst = (depth, t)
             t += 0.25
         if worst[0] <= 1e-4:
             break
         tw = worst[1]
+        _CLEAR["n"] += 1
         lift = Vector((0, 0, worst[0] + 0.003))
         near = [i for i, k in enumerate(keys) if abs(k[0] - tw) < 0.3]
         if near:                          # on a key: raise that key
@@ -1624,6 +1781,111 @@ def L_of(p):
     return loop_range(p.id_data)[1]
 
 
+def _limit_extension(ob, p, fr, keys, t0, start, L):
+    """Limit Leg Extension: wherever the foot (not while planted) would
+    stretch the leg past Soft Start, pull it toward the hip so the extension
+    eases toward Max Extension and never reaches it. Keys are moved or added
+    only where needed. Returns the new keys."""
+    hip_pb = ob.pose.bones.get(p.hip_bone)
+    shin = _arp_bone(ob, _ARP_SHIN, fr.name)
+    if not fr.reach or not fr.thigh_name or hip_pb is None or shin is None:
+        return keys
+    action = ob.animation_data.action
+    M = hip_pb.matrix @ hip_pb.matrix_basis.inverted_safe()
+    base = _hip_base(ob, action, p.hip_bone, start, L)
+    up_l = _hip_up(ob, p.hip_bone)
+    fw_l = _hip_dir(ob, p.hip_bone, _FORWARD[p.forward])
+    thigh_local = hip_pb.matrix.inverted_safe() @ ob.pose.bones[fr.thigh_name].head
+    hips_keyed = (p.bounce or p.surge > 1e-6)
+    land = start + p.contact_start
+    R = fr.reach
+    s0, sm = p.leg_soft * R, max(p.leg_max, p.leg_soft + 0.01) * R
+
+    def soft(d):
+        if d <= s0:
+            return d
+        r = sm - s0
+        return s0 + r * (1 - math.exp(-(d - s0) / r))
+
+    o_ank = fr.ankle0 - fr.h0
+    # roll over the frontmost toe tip (a bird's toes reach well past the IK
+    # toe pivot; rolling over the pivot would push them into the ground)
+    fwd_ = _FORWARD[p.forward]
+    tip = max(getattr(fr, "contacts", [fr.toe0]), key=lambda c: c.dot(fwd_))
+    o_toe = tip - fr.h0
+    # Planted feet can't move (they'd slide): there the heel lifts instead,
+    # rolling the foot over its planted toe tip, which brings the ankle
+    # toward the hip while the toe stays put.
+    t_free = 0.0
+    Dc = 0.0
+    if not is_air_run(p) and p.hold_up <= 1e-6:
+        Dc = min(p.contact_frames, L * 0.8)
+        t_free = Dc - min(p.toe_off_frames, Dc * 0.6)
+
+    def heel_lift(t, head, theta, thigh):
+        """(head, theta) with the heel raised just enough, toe fixed."""
+        toe = head + fr.rot(theta) @ o_toe
+        best = (head, theta)
+        for k in range(1, 61):
+            th = theta + math.radians(k)
+            h = toe - fr.rot(th) @ o_toe
+            d = (h + fr.rot(th) @ o_ank - thigh).length
+            best = (h, th)
+            if d <= soft(d) + 0.0005:
+                break
+        return best
+
+    def thigh_at(t):
+        if hips_keyed:
+            H = _hip_matrix_at(ob, p, action, hip_pb, M, base, up_l, fw_l, t0 + t, land,
+                               p.hip_height)
+            return H @ thigh_local
+        return ob.pose.bones[fr.thigh_name].head
+
+    for _ in range(24):
+        sample = keys_sampler(keys, L)
+        worst = (0.0, None, None)
+        t = 0.25 if t_free > 0 else t_free + 0.25
+        while t < L - 0.25:
+            head, theta = sample(t)
+            ankle = head + fr.rot(theta) @ o_ank
+            w = ankle - thigh_at(t)
+            d = w.length
+            excess = d - soft(d)
+            if excess > worst[0]:
+                worst = (excess, t, w)
+            t += 0.25
+        if worst[0] <= 0.0005:
+            break
+        excess, tw, w = worst
+        if tw < t_free:                       # planted: heel lift, toe stays
+            head, theta = sample(tw)
+            h2, th2 = heel_lift(tw, head, theta, thigh_at(tw))
+            near = [i for i, k in enumerate(keys) if abs(k[0] - tw) < 0.4]
+            if near and all(0.0 < keys[i][0] < t_free for i in near):
+                for i in near:
+                    tk, hk, thk, ik = keys[i]
+                    hh, tth = heel_lift(tk, hk, thk, thigh_at(tk))
+                    keys[i] = (tk, hh, tth, ik)
+            else:
+                keys.append((tw, h2, th2, 'LINEAR'))
+                keys.sort(key=lambda k: k[0])
+            continue
+        shift = -w.normalized() * (excess + 0.001)
+        near = [i for i, k in enumerate(keys) if abs(k[0] - tw) < 0.4 and k[0] > t_free]
+        if near:
+            for i in near:
+                tk, head, theta, interp = keys[i]
+                keys[i] = (tk, head + shift, theta, interp)
+            if keys[0][0] == 0.0 and keys[-1][0] == float(L):
+                keys[-1] = (keys[-1][0], keys[0][1].copy(), keys[0][2], keys[-1][3])
+        else:
+            head, theta = sample(tw)
+            keys.append((tw, head + shift, theta, 'BEZIER'))
+            keys.sort(key=lambda k: k[0])
+    return _ground_clear(fr, keys, L, Dc, p)
+
+
 def _reach_fit(ob, p, feet, plans, start, L):
     """How far the hips must come down so no knee locks straight, worked out
     from the planned keys and the hip's own curves (no frame stepping, so it
@@ -1712,6 +1974,9 @@ def analyze(context, ob):
         out = out - fwd * out.dot(fwd)
         width_dir = out.normalized() if out.length > 1e-6 else Vector((0, 0, 0))
         plans.append((_plan_foot(fr, p, L, fwd, width_dir), start + p.contact_start + k * L / 2))
+    if p.limit_legs:
+        plans = [(_limit_extension(ob, p, fr, keys, t0, start, L), t0)
+                 for fr, (keys, t0) in zip(feet, plans)]
     hips = (p.bounce or p.surge > 1e-6) and p.hip_bone in ob.pose.bones
     lowered, hard = _reach_fit(ob, p, feet, plans, start, L) if hips else (0.0, {})
     return jerk_report(ob, p, feet, plans, start, L, lowered, hard)
@@ -1823,21 +2088,38 @@ def key_character(context, ob):
         out = out - fwd * out.dot(fwd)
         width_dir = out.normalized() if out.length > 1e-6 else Vector((0, 0, 0))
         t0 = start + p.contact_start + k * L / 2
-        keys = _plan_foot(fr, p, L, fwd, width_dir)
+        plans.append((_plan_foot(fr, p, L, fwd, width_dir), t0))
+
+    # body first: the leg limit and the hip fit follow the hips' real tilt
+    toes = _key_toes(ob, action, p, start, L) if p.toe_curl else 0
+    if not p.toe_curl:                 # toes off: back to the original keys
+        poses = toe_poses(ob)
+        for b in _toe_bones(ob, poses):
+            for name in (b, mirror_anim._mirror_name(b)):
+                if name and name in ob.pose.bones:
+                    pb = ob.pose.bones[name]
+                    _restore_rotation(ob, action, name,
+                                      ['location', _rot_prop(pb), 'scale'])
+    body = _key_body(ob, action, p, start, L) if p.body_with_apply else (0, 0, 0)
+    if hips:
+        _key_hips(ob, action, p, start, L, p.hip_height)
+
+    # IK snap avoidance: legs first (pull feet in), then hips (lower them)
+    if p.limit_legs:
+        plans = [(_limit_extension(ob, p, fr, keys, t0, start, L), t0)
+                 for fr, (keys, t0) in zip(feet, plans)]
+    lowered, hard = (0.0, {})
+    if hips:
+        lowered, hard = _reach_fit(ob, p, feet, plans, start, L)
+        if lowered:
+            _key_hips(ob, action, p, start, L, p.hip_height - lowered)
+
+    for fr, (keys, t0) in zip(feet, plans):
         _key_foot(ob, action, fr, keys, t0)
         if p.knee_poles == 'FOLLOW':
             _key_pole(ob, action, fr, keys, t0)
         elif p.knee_poles == 'FIXED':
             _key_pole_fixed(ob, action, p, fr, start, L)
-        plans.append((keys, t0))
-
-    toes = _key_toes(ob, action, p, start, L) if p.toe_curl else 0
-    body = _key_body(ob, action, p, start, L) if p.body_with_apply else (0, 0, 0)
-
-    lowered, hard = (0.0, {})
-    if hips:
-        lowered, hard = _reach_fit(ob, p, feet, plans, start, L)
-        _key_hips(ob, action, p, start, L, p.hip_height - lowered)
     CHAR_CACHE.pop(ob.name, None)           # old strobes no longer match
     try:
         JERK[context.scene.name] = jerk_report(ob, p, feet, plans, start, L, lowered, hard)
@@ -1948,19 +2230,20 @@ def jerk_report(ob, p, feet, plans, start, L, lowered, hard=None):
         straight = sorted({int(round(t0 + ts[i])) % L + start
                            for i in range(n) if ext[i] > 0.985})
         if straight:
-            _warn(out, ["hip_height", "contact_length", "lift_height"],
+            _warn(out, ["leg_max", "contact_length", "lift_height", "hip_height"],
                   f"The leg is stretched straight on frames {_frame_ranges(straight)}",
-                  "Lower Base Height, shorter Step Length or less Foot Lift "
-                  "(or turn Fit Hips to Legs on)")
+                  "Lower Max Extension (IK Snap Avoidance), shorter Step Length, "
+                  "less Foot Lift or lower Base Height")
         kr = [abs(bends[(i + 1) % n] - bends[i]) / dt for i in range(n)]
         i_k = max(range(n), key=lambda i: kr[i])
         if kr[i_k] > 20:
             ph, props = _phase_name(p, L, ts[i_k])
             if ext[i_k] > 0.93:
-                _warn(out, ["hip_height", "contact_length", "lift_height"],
+                _warn(out, ["leg_soft", "leg_max", "contact_length", "lift_height"],
                       f"The knee whips {kr[i_k]:.0f}° in one frame: the leg is almost "
                       f"straight ({ext[i_k] * 100:.0f}% of its length) while {ph}",
-                      "Lower Base Height, shorter Step Length or less Foot Lift")
+                      "Lower Soft Start (IK Snap Avoidance), shorter Step Length "
+                      "or less Foot Lift")
             else:
                 _warn(out, props, f"The knee whips {kr[i_k]:.0f}° in one frame while {ph}",
                       "Soften this setting")
@@ -1988,7 +2271,7 @@ def jerk_report(ob, p, feet, plans, start, L, lowered, hard=None):
                   f"{v_out * 100:.1f} cm per frame)",
                   "Balance Heel Rise Time with Highest At")
 
-    extra = len(keys) - (8 if is_air_run(p) else 7)
+    extra = _clear_count(fr, p, L)
     if extra > 0:
         _warn(out, ["lift_height", "curl_angle"],
               f"The toes would scrape the floor, so the foot is lifted with "
@@ -2361,15 +2644,19 @@ def body_waves(p, L, ch, land, hip_name=None):
     return W
 
 
-def _restore_rotation(ob, action, bone):
-    """Put a bone's rotation curves back to the original animation (the
-    backup). Used when a motion is turned down to 0, so the tool's old keys
-    don't stay behind."""
+def _restore_rotation(ob, action, bone, props=None):
+    """Put a bone's curves (rotation, or the given props) back to the
+    original animation (the backup). Used when a motion is turned off or
+    down to 0, so the tool's old keys don't stay behind."""
     src = backup_of(action)
     if src is None or bone not in ob.pose.bones:
         return
     pb = ob.pose.bones[bone]
-    prop = _rot_prop(pb)
+    for prop in (props or [_rot_prop(pb)]):
+        _restore_prop(ob, action, src, bone, prop)
+
+
+def _restore_prop(ob, action, src, bone, prop):
     n = 4 if prop in ('rotation_quaternion', 'rotation_axis_angle') else 3
     for i in range(n):
         path = _bone_path(bone, prop)
@@ -2720,9 +3007,11 @@ def read_from_animation(context, ob):
             p.lift_height = max(0.0, hz[k_top])
             # same timing formula as the planner (_plan_foot)
             Dc = min(p.contact_frames, L * 0.8)
-            Dr = min(p.reach_frames, (L - Dc) * 0.4)
+            e = p.foot_ease
+            Dr = min(p.reach_frames * (1 + 1.5 * e), (L - Dc) * 0.45)
             t_top = (k_top - i0) % L
-            p.lift_at = min(0.9, max(0.05, (t_top - Dc) / max(L - Dc - Dr, 1e-6)))
+            p.lift_at = min(0.9, max(0.05, (t_top - Dc)
+                                     / max((L - Dc - Dr) * (1 - 0.5 * e), 1e-6)))
             # where the contact sits and how wide, against the same centring
             # the planner keeps (stored the first time it keyed this rig)
             apply_centers(ob, p, feet, start, L)

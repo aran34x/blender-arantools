@@ -150,6 +150,9 @@ def draw_feet(c, context, p, ob):
     _p(c, p, "contact_length", context)
     _p(c, p, "center_pull", context, slider=True)
     c.separator()
+    _p(c, p, "hold_up", context, slider=True)
+    _p(c, p, "foot_ease", context, slider=True)
+    c.separator()
     _p(c, p, "lift_height", context)
     _p(c, p, "lift_at", context, slider=True)
     c.separator()
@@ -165,16 +168,7 @@ def draw_feet(c, context, p, ob):
 
 
 def draw_hips(c, context, p, ob):
-    if _warnings(context, "hip_height"):
-        r = c.row(align=True)
-        r.prop(p, "hip_height")
-        r.prop(p, "fit_reach", toggle=True, text="", icon='CON_KINEMATIC')
-        op = r.operator("arantools.cycle_hint", text="", icon=DOT, emboss=False)
-        op.key = "hip_height"
-    else:
-        r = c.row(align=True)
-        r.prop(p, "hip_height")
-        r.prop(p, "fit_reach", toggle=True, text="", icon='CON_KINEMATIC')
+    _p(c, p, "hip_height", context)
     c.prop(p, "bounce", toggle=True)
     if p.bounce:
         _p(c, p, "bounce_scale", context, slider=True)
@@ -185,6 +179,18 @@ def draw_hips(c, context, p, ob):
     _p(c, p, "surge", context)
     _p(c, p, "push_timing", context, slider=True)
     _p(c, p, "lean", context)
+
+
+def draw_ik(c, context, p, ob):
+    c.label(text="Keeps knees from locking straight and popping.")
+    c.prop(p, "limit_legs", toggle=True, icon='CON_KINEMATIC')
+    if p.limit_legs:
+        _p(c, p, "leg_soft", context, slider=True)
+        _p(c, p, "leg_max", context, slider=True)
+    c.separator()
+    c.prop(p, "fit_reach", toggle=True, icon='ORIENTATION_GIMBAL')
+    if p.fit_reach:
+        c.label(text="Lowers the hips when the legs still can't reach.", icon='BLANK1')
 
 
 def draw_spine(c, context, p, ob):
@@ -303,12 +309,14 @@ def draw_check(c, context, p, ob):
 # (id, label, icon, draw, settings it holds (for the header dot), closed?)
 SECTIONS = [
     ("feet", "Feet", 'CON_FLOOR', draw_feet,
-     {"land_at", "contact", "contact_length", "center_pull", "lift_height", "lift_at",
+     {"land_at", "contact", "contact_length", "center_pull", "hold_up", "foot_ease",
+      "lift_height", "lift_at",
       "toe_off", "toe_off_angle", "curl_angle", "reach_angle", "reach",
       "reach_overshoot", "contact_offset", "step_width"}, False),
     ("hips", "Hips", 'ORIENTATION_GIMBAL', draw_hips,
      {"hip_height", "bounce_scale", "bounce_up", "bounce_down", "bounce_shift", "surge",
       "push_timing", "lean"}, True),
+    ("ik", "IK Snap Avoidance", 'CON_KINEMATIC', draw_ik, {"leg_soft", "leg_max"}, True),
     ("spine", "Spine & Head", 'BONE_DATA', draw_spine,
      {"bob_amount", "bob_freq", "bob_timing", "bob_lag", "head_stabilize", "sway_amount"}, True),
     ("neck", "Neck (Head Thrust)", 'FORWARD', draw_neck,
@@ -327,7 +335,7 @@ SECTIONS = [
 # Inside the Aran Tools N-panel (Animation tab > Cycle Tool)
 # ---------------------------------------------------------------------------
 
-_SHOW = {"feet": "show_intent", "hips": "show_hips", "spine": "show_body",
+_SHOW = {"feet": "show_intent", "hips": "show_hips", "ik": "show_ik", "spine": "show_body",
          "neck": "show_neck", "tail": "show_tail", "toes": "show_toes",
          "setup": "show_apply", "manual": "show_swing", "check": "show_check"}
 
