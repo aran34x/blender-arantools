@@ -1,0 +1,365 @@
+"""Cycle Tool UI, drawn inside the Aran Tools N-panel (Animation tab >
+Cycle Tool) as collapsible sections.
+
+Problems with the motion are not listed as text: the setting that causes
+one gets a small yellow dot, and hovering the dot explains it and says what
+to change. A section whose settings have a dot shows one in its header.
+"""
+
+import bpy
+from bpy.types import Operator, Panel
+from bpy.props import StringProperty
+
+from . import cycle_tool as ct
+
+
+
+def _pick_dot():
+    try:
+        icons = bpy.types.UILayout.bl_rna.functions['label'].parameters['icon'].enum_items.keys()
+    except Exception:
+        return 'ERROR'
+    for name in ('STRIP_COLOR_03', 'SEQUENCE_COLOR_03', 'KEYTYPE_KEYFRAME_VEC', 'ERROR'):
+        if name in icons:
+            return name
+    return 'ERROR'
+
+
+DOT = _pick_dot()
+
+
+def _warnings(context, key):
+    return ct.warnings_for(context.scene.name, key)
+
+
+class ARANTOOLS_OT_CycleHint(Operator):
+    """Something about this setting makes the motion jerky"""
+    bl_idname = "arantools.cycle_hint"
+    bl_label = "Jump to Safe Value"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    key: StringProperty(options={'HIDDEN'})
+
+    @classmethod
+    def description(cls, context, properties):
+        ws = _warnings(context, properties.key)
+        if not ws:
+            return "Nothing to fix here now"
+        text = "\n\n".join(f"{w['problem']}.\n> {w['fix']}." for w in ws)
+        if properties.key == "#fix_loop":
+            return text + "\n\nClick: Fix Loop Problems"
+        return text + "\n\nClick: jump to the closest safe value"
+
+    def execute(self, context):
+        if self.key == "#fix_loop":
+            return bpy.ops.arantools.cycle_fix()
+        p = context.scene.arantools_cycle
+        ob = bpy.data.objects.get(p.live_rig) or ct._rig(context)
+        if ob is None:
+            self.report({'WARNING'}, "Select the character's armature.")
+            return {'CANCELLED'}
+        rna = p.bl_rna.properties[self.key]
+        old = getattr(p, self.key)
+        value, others = ct.safe_value(context, ob, self.key)
+        if value is None:
+            names = ", ".join(p.bl_rna.properties[o].name for o in others
+                              if o in p.bl_rna.properties)
+            self.report({'WARNING'}, f"No value of {rna.name} alone fixes this"
+                        + (f": try {names}" if names else "") + ".")
+            return {'CANCELLED'}
+        setattr(p, self.key, value)      # re-checks, and re-keys when Update is on
+        if rna.subtype == 'ANGLE':
+            self.report({'INFO'}, f"{rna.name}: {old * 57.2958:.1f}° > {value * 57.2958:.1f}°")
+        else:
+            self.report({'INFO'}, f"{rna.name}: {old:.3g} > {value:.3g}")
+        return {'FINISHED'}
+
+
+def _p(col, p, name, context, **kw):
+    """A setting, with a yellow dot beside it when a warning points at it."""
+    if _warnings(context, name):
+        row = col.row(align=True)
+        row.prop(p, name, **kw)
+        op = row.operator("arantools.cycle_hint", text="", icon=DOT, emboss=False)
+        op.key = name
+    else:
+        col.prop(p, name, **kw)
+
+
+def _chain_row(col, ob, kind, label):
+    names = ct.chains(ob)[kind] if ob is not None else []
+    r = col.row(align=True)
+    r.label(text=f"{label}: {names[0]} > {names[-1]}" if names else f"{label}: not set",
+            icon='CHECKMARK' if names else 'ERROR')
+    o = r.operator("arantools.cycle_set_chain", text="", icon='RESTRICT_SELECT_OFF')
+    o.kind = kind
+    o = r.operator("arantools.cycle_set_chain", text="", icon='LIGHT')
+    o.kind = kind
+    o.guess = True
+    o = r.operator("arantools.cycle_select_chain", text="", icon='BONE_DATA')
+    o.kind = kind
+    if names:
+        offs = ct.chain_off(ob, kind)
+        grid = col.grid_flow(columns=2, even_columns=True, align=True)
+        for n in names:
+            o = grid.operator("arantools.cycle_toggle_chain_bone", text=n,
+                              icon='CHECKBOX_DEHLT' if n in offs else 'CHECKBOX_HLT',
+                              depress=n not in offs)
+            o.kind = kind
+            o.bone = n
+
+
+# ---------------------------------------------------------------------------
+# Section contents
+# ---------------------------------------------------------------------------
+
+def draw_top(layout, context):
+    scene = context.scene
+    p = scene.arantools_cycle
+    start, L = ct.loop_range(scene)
+    fps = scene.render.fps / scene.render.fps_base
+    col = layout.column(align=True)
+    r = col.row(align=True)
+    r.scale_y = 1.6
+    r.prop(p, "update_character", toggle=True,
+           icon='REC' if p.update_character else 'PAUSE',
+           text=(f"Updating {p.live_rig}" if p.update_character and p.live_rig
+                 else "Update Character: Off"))
+    r.prop(p, "show_preview", toggle=True, text="",
+           icon='HIDE_OFF' if p.show_preview else 'HIDE_ON')
+    r = col.row(align=True)
+    r.operator("arantools.cycle_read", icon='EYEDROPPER')
+    r.operator("arantools.cycle_restore", icon='LOOP_BACK')
+
+    info = layout.column(align=True)
+    info.scale_y = 0.8
+    n = len(ct.JERK.get(scene.name, []))
+    if n:
+        info.label(text=f"{n} thing(s) to smooth: click a yellow dot to fix it", icon=DOT)
+    elif scene.name in ct.JERK:
+        info.label(text="Smooth: nothing to fix", icon='CHECKMARK')
+    info.label(text=f"Frames {start}-{start + L - 1}, loops every {L} at {fps:g} fps · "
+                    f"{ct.speed_text(p, fps)}",
+               icon='TIME')
+
+
+def draw_feet(c, context, p, ob):
+    c.label(text="Timings are parts of the loop (0.5 = half way)")
+    _p(c, p, "land_at", context, slider=True)
+    _p(c, p, "contact", context, slider=True)
+    _p(c, p, "contact_length", context)
+    _p(c, p, "center_pull", context, slider=True)
+    c.separator()
+    _p(c, p, "lift_height", context)
+    _p(c, p, "lift_at", context, slider=True)
+    c.separator()
+    _p(c, p, "toe_off", context, slider=True)
+    _p(c, p, "toe_off_angle", context)
+    _p(c, p, "curl_angle", context)
+    _p(c, p, "reach_angle", context)
+    c.separator()
+    _p(c, p, "reach", context, slider=True)
+    _p(c, p, "reach_overshoot", context)
+    _p(c, p, "contact_offset", context)
+    _p(c, p, "step_width", context)
+
+
+def draw_hips(c, context, p, ob):
+    if _warnings(context, "hip_height"):
+        r = c.row(align=True)
+        r.prop(p, "hip_height")
+        r.prop(p, "fit_reach", toggle=True, text="", icon='CON_KINEMATIC')
+        op = r.operator("arantools.cycle_hint", text="", icon=DOT, emboss=False)
+        op.key = "hip_height"
+    else:
+        r = c.row(align=True)
+        r.prop(p, "hip_height")
+        r.prop(p, "fit_reach", toggle=True, text="", icon='CON_KINEMATIC')
+    c.prop(p, "bounce", toggle=True)
+    if p.bounce:
+        _p(c, p, "bounce_scale", context, slider=True)
+        _p(c, p, "bounce_up", context)
+        _p(c, p, "bounce_down", context)
+        _p(c, p, "bounce_shift", context)
+    c.separator()
+    _p(c, p, "surge", context)
+    _p(c, p, "push_timing", context, slider=True)
+    _p(c, p, "lean", context)
+
+
+def draw_spine(c, context, p, ob):
+    _chain_row(c, ob, 'SPINE', "Bones")
+    _p(c, p, "bob_amount", context)
+    _p(c, p, "bob_freq", context)
+    _p(c, p, "bob_timing", context, slider=True)
+    _p(c, p, "bob_lag", context)
+    _p(c, p, "head_stabilize", context, slider=True)
+    _p(c, p, "sway_amount", context)
+
+
+def draw_neck(c, context, p, ob):
+    _chain_row(c, ob, 'NECK', "Bones")
+    _p(c, p, "neck_thrust", context)
+    _p(c, p, "neck_timing", context, slider=True)
+    _p(c, p, "neck_snap", context, slider=True)
+    _p(c, p, "neck_level", context, slider=True)
+    _p(c, p, "neck_lag", context)
+
+
+def draw_tail(c, context, p, ob):
+    _chain_row(c, ob, 'TAIL', "Bones")
+    _p(c, p, "tail_lift", context)
+    _p(c, p, "tail_swing", context)
+    _p(c, p, "tail_timing", context, slider=True)
+    _p(c, p, "tail_lag", context)
+    _p(c, p, "tail_boost", context)
+
+
+def draw_toes(c, context, p, ob):
+    poses = ct.toe_poses(ob) if ob is not None else {}
+    c.label(text="Pose one foot's toes (extreme), then capture:")
+    for kind, label in (('OPEN', "Open (landing)"), ('FOLD', "Folded (in the air)")):
+        r = c.row(align=True)
+        n = len(poses.get(kind, {}))
+        o = r.operator("arantools.cycle_capture_toes", text=f"Capture {label}",
+                       icon='CHECKMARK' if n else 'ADD')
+        o.kind = kind
+        o = r.operator("arantools.cycle_show_toes", text="", icon='HIDE_OFF')
+        o.kind = kind
+    _p(c, p, "toe_intensity", context, slider=True)
+    c.label(text="Base Pose (Intensity 0):")
+    c.row(align=True).prop(p, "toe_base", expand=True)
+    if p.toe_base == 'BLEND':
+        c.prop(p, "toe_base_point", slider=True)
+    r = c.row(align=True)
+    o = r.operator("arantools.cycle_show_toes", text="Show Base", icon='HIDE_OFF')
+    o.kind = 'BASE'
+    o = r.operator("arantools.cycle_capture_toes", text="Capture Base",
+                   icon='CHECKMARK' if 'BASE' in poses else 'ADD')
+    o.kind = 'BASE'
+    c.separator()
+    _p(c, p, "fold", context, slider=True)
+    _p(c, p, "open", context, slider=True)
+
+
+def draw_setup(c, context, p, ob):
+    if ob is not None:
+        c.prop_search(p, "foot_l", ob.pose, "bones")
+        c.prop_search(p, "foot_r", ob.pose, "bones")
+        c.prop_search(p, "hip_bone", ob.pose, "bones")
+    c.prop(p, "forward")
+    c.prop(p, "body_type", expand=True)
+    c.label(text="Knee Poles:")
+    c.row(align=True).prop(p, "knee_poles", expand=True)
+    if p.knee_poles != 'KEEP':
+        c.prop(p, "pole_forward")
+        c.prop(p, "pole_height")
+        c.prop(p, "pole_side")
+    c.separator()
+    r = c.row(align=True)
+    r.prop(p, "toe_curl", toggle=True)
+    r.prop(p, "body_with_apply", toggle=True)
+    c.prop(p, "preview_scale", slider=True)
+
+
+def draw_manual(c, context, p, ob):
+    c.label(text="Swing a bone between two poses:")
+    r = c.row(align=True)
+    r.operator("arantools.cycle_capture_a", text="Capture Pose A", icon='COPYDOWN')
+    r.operator("arantools.cycle_key_swing", text="Key Swing to Current", icon='IPO_SINE')
+    r = c.row(align=True)
+    r.prop(p, "swings")
+    r.prop(p, "swing_phase", slider=True)
+    c.separator()
+    c.label(text="Slide selected bones' keys in time:")
+    r = c.row(align=True)
+    r.prop(p, "offset_amount", slider=True)
+    r.prop(p, "cascade", toggle=True)
+    r = c.row(align=True)
+    o = r.operator("arantools.cycle_offset", text="Earlier", icon='TRIA_LEFT')
+    o.direction = -1.0
+    o = r.operator("arantools.cycle_offset", text="Later", icon='TRIA_RIGHT')
+    o.direction = 1.0
+    c.separator()
+    c.operator("arantools.cycle_mirror_half", icon='MOD_MIRROR')
+
+
+def draw_check(c, context, p, ob):
+    c.operator("arantools.cycle_check", icon='VIEWZOOM')
+    r = c.row(align=True)
+    r.operator("arantools.cycle_fix", icon='FILE_REFRESH')
+    if _warnings(context, "#fix_loop"):
+        op = r.operator("arantools.cycle_hint", text="", icon=DOT, emboss=False)
+        op.key = "#fix_loop"
+    r.operator("arantools.cycle_clean", icon='TRASH')
+    lines = ct._REPORT.get(context.scene.name)
+    if lines:
+        rc = c.column(align=True)
+        rc.scale_y = 0.8
+        for icon, text in lines:
+            rc.label(text=text, icon=icon)
+
+
+# (id, label, icon, draw, settings it holds (for the header dot), closed?)
+SECTIONS = [
+    ("feet", "Feet", 'CON_FLOOR', draw_feet,
+     {"land_at", "contact", "contact_length", "center_pull", "lift_height", "lift_at",
+      "toe_off", "toe_off_angle", "curl_angle", "reach_angle", "reach",
+      "reach_overshoot", "contact_offset", "step_width"}, False),
+    ("hips", "Hips", 'ORIENTATION_GIMBAL', draw_hips,
+     {"hip_height", "bounce_scale", "bounce_up", "bounce_down", "bounce_shift", "surge",
+      "push_timing", "lean"}, True),
+    ("spine", "Spine & Head", 'BONE_DATA', draw_spine,
+     {"bob_amount", "bob_freq", "bob_timing", "bob_lag", "head_stabilize", "sway_amount"}, True),
+    ("neck", "Neck (Head Thrust)", 'FORWARD', draw_neck,
+     {"neck_thrust", "neck_timing", "neck_snap", "neck_level", "neck_lag"}, True),
+    ("tail", "Tail", 'GP_SELECT_STROKES', draw_tail,
+     {"tail_lift", "tail_swing", "tail_timing", "tail_lag", "tail_boost"}, True),
+    ("toes", "Toes (Fold & Open)", 'HAND', draw_toes,
+     {"toe_intensity", "fold", "open"}, True),
+    ("setup", "Rig Setup", 'ARMATURE_DATA', draw_setup, set(), True),
+    ("manual", "Manual Keys", 'IPO_SINE', draw_manual, set(), True),
+    ("check", "Check", 'VIEWZOOM', draw_check, {"#fix_loop"}, True),
+]
+
+
+# ---------------------------------------------------------------------------
+# Inside the Aran Tools N-panel (Animation tab > Cycle Tool)
+# ---------------------------------------------------------------------------
+
+_SHOW = {"feet": "show_intent", "hips": "show_hips", "spine": "show_body",
+         "neck": "show_neck", "tail": "show_tail", "toes": "show_toes",
+         "setup": "show_apply", "manual": "show_swing", "check": "show_check"}
+
+
+def draw_inline(layout, context):
+    p = context.scene.arantools_cycle
+    ob = ct._rig(context)
+    draw_top(layout, context)
+    for sid, label, icon, fn, props, _closed in SECTIONS:
+        flag = _SHOW[sid]
+        box = layout.box()
+        row = box.row(align=True)
+        open_ = getattr(p, flag)
+        row.prop(p, flag, text="", icon='TRIA_DOWN' if open_ else 'TRIA_RIGHT', emboss=False)
+        row.label(text=label, icon=icon)
+        if any(_warnings(context, k) for k in props):
+            row.label(text="", icon=DOT)
+        if open_:
+            fn(box.column(align=True), context, p, ob)
+
+
+_classes = [ARANTOOLS_OT_CycleHint]
+
+
+def register():
+    for c in _classes:
+        bpy.utils.register_class(c)
+
+
+def unregister():
+    for c in reversed(_classes):
+        try:
+            bpy.utils.unregister_class(c)
+        except Exception:
+            pass

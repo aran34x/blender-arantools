@@ -17,6 +17,7 @@ from . import animation
 from . import inertia
 from . import jiggle_wave
 from . import mirror_anim
+from . import cycle_tool
 from . import naming
 from . import weight_tools
 from . import organization
@@ -29,11 +30,18 @@ from . import tree_branch
 from . import tree_uv_geonode
 from . import tree_tubes_geonode
 from . import tree_blend_geonode
+from . import tree_object
+from . import tree_wood_gen
+from . import tree_lod
 from . import tree_rings
 from . import tree_retopo
 from . import primitive_buildings
 from . import data_bake
 from . import brick_damage
+from . import edge_lining
+from . import modeling_pie
+from . import aran_engine
+from . import scene_rescale
 import importlib as _importlib
 from . import feather_cards
 _importlib.reload(feather_cards)
@@ -100,6 +108,11 @@ class ARANTOOLS_OT_reload_addon(bpy.types.Operator):
 _TOOL_REGISTRY = [
     # (id, name, description, tab, icon, draw_method, is_small)
     # is_small=True: always expanded, no collapse toggle (for single-button tools)
+    ('engine_level',      'Level',             'Send this scene to the running Aran Engine as Static Meshes and a level laid out exactly as here, and refresh it after changes', 'ARANENGINE', 'WORLD', '_draw_t_engine_level', True),
+    ('engine_object',     'Object Export',     'How the selected objects arrive in Aran Engine: Export Mode (None, Auto, Self only) and Exclude from export', 'ARANENGINE', 'OBJECT_DATA', '_draw_t_engine_object', True),
+    ('engine_collection', 'Collection Export', 'How the active collection arrives in Aran Engine: Auto, As asset or Ignore', 'ARANENGINE', 'OUTLINER_COLLECTION', '_draw_t_engine_collection', True),
+    ('rescale_scene',  'Rescale Scene',          'Rescale everything in the scene by a factor: object positions and the mesh/data inside each object are scaled, while every object keeps its own Scale value. Location animation, light power and viewport framing follow along; modifiers are left as they are. Objects can be marked to skip the rescale', 'SCENE', 'FULLSCREEN_ENTER', '_draw_t_rescale_scene', True),
+    ('edge_lining', 'Edge Lining', 'Create surface bands along marked edges and optionally place fasteners along them', 'MODELING', 'MOD_SOLIDIFY', '_draw_t_edge_lining', False),
     ('brick_damage',   'Brick Damage',           'Damage brick and stone walls with one appliable Geometry Nodes modifier. Every mesh island is a brick: random rotation/scale/offset, noise-width bevel and a global noise warp, then OCD 2.5.0\'s exact breakage as the cut', 'MODELING', 'MOD_EXPLODE', '_draw_t_brick_damage', False),
     ('select_deform',  'Select Deform Bones',   'Select all bones with the Deform flag enabled',                                    'RIGGING',      'BONE_DATA',          '_draw_t_select_deform',  True),
     ('snap_bones',     'Snap Bones to Empties',  'In Armature Edit Mode, snap the selected bones\' joints to the closest visible empty in the scene', 'RIGGING', 'EMPTY_ARROWS',   '_draw_t_snap_bones',     False),
@@ -119,17 +132,14 @@ _TOOL_REGISTRY = [
     ('coll_baker',     'Collection Baker',       'Bake and rename meshes from one collection into another',                         'ORGANIZATION', 'RENDER_STILL',       '_draw_t_coll_baker',     False),
     ('mod_sync',       'Modifier Sync',          'Save a modifier stack from one object and copy or sync it to other objects',       'ORGANIZATION', 'MODIFIER',           '_draw_t_mod_sync',       False),
     ('match_bounds',   'Match Bounding Box',     'Move and scale selected objects to match the bounding box of the active object',  'ORGANIZATION', 'OBJECT_ORIGIN',      '_draw_t_match_bounds',   False),
-    ('tree_branch',    'Branch Skeleton',        'Author a tree as a vertex-only mesh. Select the trunk-base vertex, hit Setup, and the tool partitions the skeleton into branches and writes radius/tilt/branch_id attributes for the geonode to read', 'TREE', 'CURVE_PATH', '_draw_t_tree_branch',    False),
-    ('tree_tubes',     'Branch Tubes Geonode',   'Add a Geometry Nodes modifier that sweeps a circular profile along each branch of a skeleton, producing closed-tip / open-base tubes with auto UV0', 'TREE', 'MESH_CYLINDER', '_draw_t_tree_tubes', False),
-    ('tree_uv',        'Branch UV Geonode',      'Add a Geometry Nodes modifier that bakes wind/identification UVs (UVMap2, UVMap3) and the vertex-color Attribute onto a branch mesh, matching the SpeedTree-style encoding', 'TREE', 'NODETREE', '_draw_t_tree_uv',     False),
-    ('tree_blend',     'Branch Blend Geonode',   'Weld the disconnected per-branch tubes into one connected mesh — pulls each child branch base ring inward to its junction point and merges by distance, preserving UVs and color attributes', 'TREE', 'MOD_REMESH',         '_draw_t_tree_blend',     False),
-    ('tree_inspect',   'Tree Inspector',         'Dump UV layers, vertex colors, materials, modifiers, and collection hierarchy as a JSON report for reverse-engineering foliage/tree setups', 'TREE', 'VIEWZOOM',          '_draw_t_tree_inspect',   False),
+    ('tree',           'Tree',                   'Select a skeleton drawn with vertices + edges and click Make Tree: branches are analyzed from the root (picked automatically) and the tubes, junction blending and UV/vertex-color encoding are added in one go. Recalculate after editing the skeleton; attach leaf meshes to the tree', 'TREE', 'OUTLINER_OB_CURVES', '_draw_t_tree', False),
     ('arp_export',     'ARP Batch Export',       'Export selected meshes as FBX files using Auto-Rig Pro naming conventions',       'EXPORT',       'EXPORT',             '_draw_t_arp_export',     False),
     ('export_sets',    'ARP Export Sets',        'Group meshes into named sets and batch-export each as its own FBX via Auto-Rig Pro. Overwrites existing files', 'EXPORT', 'GROUP',          '_draw_t_export_sets',    False),
     ('normal_bake',    'Normal Map Baker',       'Scan for <name> / <name>_High mesh pairs and bake a tangent-space normal map onto each low mesh, writing a PNG per texture to a folder. Selected-to-active or from-multires; per-object, by-material, or manual groups. Restores the scene afterward', 'BAKING', 'NORMALS_FACE', '_draw_t_normal_bake', False),
     ('multires_setup', 'Multires from High Poly','Add a Multires modifier to each low mesh, subdivide it, and shrinkwrap the detail onto the matching high mesh — baking the high-poly shape into the multires for a clean from-multires normal bake', 'BAKING', 'MOD_MULTIRES', '_draw_t_multires_setup', False),
     ('seq_namer',      'Object Sequence Namer',  'Name selected objects as a numbered sequence (e.g. Monkey_01, Monkey_02), filling gaps and respecting existing names', 'NAMING', 'LINENUMBERS_ON', '_draw_t_seq_namer', False),
     ('bone_renamer',   'Bone Renamer',           'Rename bones using a custom token-based format string with auto-counters',        'NAMING',       'SORTALPHA',          '_draw_t_bone_renamer',   False),
+    ('cycle_tool',     'Cycle Tool',             'Build looping run/walk cycles from a few settings: feet, hips, spine, neck, tail and toes, written as minimal keys. Yellow dots mark settings that make the motion jerky (hover them)', 'ANIMATION', 'CON_FLOOR', '_draw_t_cycle_tool', False),
     ('anim_org',       'Animation Organization', 'Manage an armature\'s actions: list, create (with Fake User), and auto-set the timeline from a "_NNN" duration suffix', 'ANIMATION', 'ACTION',           '_draw_t_anim_org',       False),
     ('spring_smooth',  'Spring Smooth Curves',   'Damped-spring resample of selected pose bones\' transform curves. Smooths motion between keyframes while preserving stop points', 'ANIMATION', 'IPO_BOUNCE',     '_draw_t_spring_smooth',  False),
     ('inertia_fix',    'Inertia Fix',            'Weighted inertia that moves your existing keys and re-aims handles instead of baking samples. Loop-aware', 'ANIMATION', 'FORCE_DRAG', '_draw_t_inertia_fix', False),
@@ -196,6 +206,8 @@ class ARANTOOLS_PT_main(Panel):
             'TREE':         ('Tree Tools',   'OUTLINER_OB_CURVES'),
             'EXTRAS':       ('Extras',       'PLUS'),
             'DATABAKE':     ('Data Bake',    'GROUP_VCOL'),
+            'ARANENGINE':   ('Aran Engine',  'WORLD'),
+            'SCENE':        ('Scene Tools',  'SCENE_DATA'),
         }
         tab_name, tab_icon = tab_info[scene.arantools_active_tab]
         layout.label(text=tab_name, icon=tab_icon)
@@ -221,6 +233,8 @@ class ARANTOOLS_PT_main(Panel):
             ('TREE',         'OUTLINER_OB_CURVES','COLORSET_04_VEC'),
             ('EXTRAS',       'PLUS',              'COLORSET_07_VEC'),
             ('DATABAKE',     'GROUP_VCOL',        'COLORSET_08_VEC'),
+            ('ARANENGINE',   'WORLD',             'COLORSET_13_VEC'),
+            ('SCENE',        'SCENE_DATA',        'COLORSET_14_VEC'),
         ]
 
         for tab_value, tab_icon, color_icon in tabs:
@@ -278,6 +292,8 @@ class ARANTOOLS_PT_main(Panel):
             'TREE':         ('Tree Tools',   'OUTLINER_OB_CURVES'),
             'EXTRAS':       ('Extras',       'PLUS'),
             'DATABAKE':     ('Data Bake',    'GROUP_VCOL'),
+            'ARANENGINE':   ('Aran Engine',  'WORLD'),
+            'SCENE':        ('Scene Tools',  'SCENE_DATA'),
         }
         found = False
         current_tab = None
@@ -296,6 +312,15 @@ class ARANTOOLS_PT_main(Panel):
             layout.label(text="No tools match your search.", icon='INFO')
 
     # ── Individual tool content ───────────────────────────────────────────────
+
+    def _draw_t_engine_level(self, layout, context):
+        aran_engine.draw_level(layout, context)
+
+    def _draw_t_engine_object(self, layout, context):
+        aran_engine.draw_object(layout, context)
+
+    def _draw_t_engine_collection(self, layout, context):
+        aran_engine.draw_collection(layout, context)
 
     def _draw_t_select_deform(self, layout, context):
         layout.operator("arantools.select_deform_bones", icon='BONE_DATA')
@@ -1256,311 +1281,8 @@ class ARANTOOLS_PT_main(Panel):
                      text="Build Multires from High Poly", icon='MOD_MULTIRES')
         layout.label(text="Then bake with method 'From Multires'.", icon='INFO')
 
-    def _draw_t_tree_branch(self, layout, context):
-        from . import tree_branch as _tb
-        obj = context.active_object
-        col = layout.column(align=True)
-
-        # ── Object Mode: offer to spawn a fresh skeleton ──────────────────
-        if obj is None or obj.type != 'MESH':
-            col.label(text="No mesh active.", icon='INFO')
-            col.operator("arantools.tree_new_skeleton",
-                         text="New Tree Skeleton", icon='ADD')
-            return
-
-        if obj.mode != 'EDIT':
-            col.label(text="Object Mode.", icon='OBJECT_DATA')
-            col.operator("arantools.tree_new_skeleton",
-                         text="New Tree Skeleton", icon='ADD')
-            # Root status is still meaningful in object mode (read-only)
-            root_idx = _tb.get_root_vert_index(obj.data)
-            rbox = layout.box()
-            if root_idx is None:
-                rbox.label(text="Root: (not set)", icon='X')
-            else:
-                rbox.label(text=f"Root: vertex #{root_idx}",
-                           icon='RADIOBUT_ON')
-            self._draw_branch_attr_status(layout, obj.data)
-            col2 = layout.column(align=True)
-            col2.label(text="Enter Edit Mode to author / re-analyze.",
-                       icon='INFO')
-            col2.operator("arantools.tree_clear_branch_skeleton",
-                          text="Clear Attributes", icon='X')
-            return
-
-        # ── Edit Mode ─────────────────────────────────────────────────────
-        # Setup button at the TOP — the artist's primary action.
-        props = context.scene.arantools_tree_branch
-        root_idx = _tb.get_root_vert_index(obj.data)
-
-        top = layout.column(align=True)
-        op_row = top.row()
-        op_row.scale_y = 1.6
-        op_row.enabled = root_idx is not None
-        op_row.operator("arantools.tree_setup_branch_skeleton",
-                        text="Setup Branch Skeleton", icon='CURVE_PATH')
-        if root_idx is None:
-            top.label(text="Designate a root vertex first.", icon='INFO')
-
-        # ── Root vertex: the persistent trunk base ────────────────────────
-        rbox = layout.box()
-        if root_idx is None:
-            rbox.label(text="Root: (not set)", icon='X')
-        else:
-            rbox.label(text=f"Root: vertex #{root_idx}", icon='RADIOBUT_ON')
-        rrow = rbox.row(align=True)
-        rrow.operator("arantools.tree_set_root_from_selection",
-                      text="Set From Selection", icon='RESTRICT_SELECT_OFF')
-        sub = rrow.row(align=True)
-        sub.enabled = root_idx is not None
-        sub.operator("arantools.tree_select_root",
-                     text="Select", icon='RESTRICT_SELECT_OFF')
-        sub.operator("arantools.tree_clear_root", text="", icon='X')
-
-        # ── Collapsible settings ──────────────────────────────────────────
-        settings = layout.box()
-        header = settings.row(align=True)
-        header.prop(props, "show_settings",
-                    icon='TRIA_DOWN' if props.show_settings else 'TRIA_RIGHT',
-                    text="", emboss=False)
-        header.label(text="Trunk Base / Taper Curves / Preserve",
-                     icon='SETTINGS')
-
-        if props.show_settings:
-            settings.prop(props, "base_radius", text="Base Radius")
-            settings.label(text="Child branches inherit from the parent's "
-                                "radius at the junction.", icon='INFO')
-
-            # Three per-category taper curves (X = 0 base → 1 tip)
-            settings.separator()
-            settings.label(text="Taper Curves   (X: base → tip,  Y: radius mul)",
-                           icon='IPO_EASE_IN_OUT')
-            any_missing = any(_tb.get_taper_curve_node(n) is None
-                              for n in (_tb.CURVE_TRUNK, _tb.CURVE_BRANCH,
-                                        _tb.CURVE_ROOT))
-            if any_missing:
-                settings.operator("arantools.tree_ensure_taper_curves",
-                                  text="Create Taper Curves", icon='FCURVE')
-            else:
-                for label_text, curve_name in (("Trunk",    _tb.CURVE_TRUNK),
-                                               ("Branches", _tb.CURVE_BRANCH),
-                                               ("Roots",    _tb.CURVE_ROOT)):
-                    node = _tb.get_taper_curve_node(curve_name)
-                    sub = settings.box()
-                    sub.label(text=label_text, icon='FCURVE')
-                    sub.template_curve_mapping(node, "mapping")
-
-            settings.separator()
-            settings.label(text="Preserve On Re-bake", icon='LOCKED')
-            prow = settings.column(align=True)
-            prow.prop(props, "preserve_radius")
-            prow.prop(props, "preserve_tilt")
-
-        # ── Workflow hint + Clear ─────────────────────────────────────────
-        layout.label(
-            text="Extrude verts → Set Root → Setup. Root is sticky.",
-            icon='INFO')
-        layout.operator("arantools.tree_clear_branch_skeleton",
-                        text="Clear Attributes", icon='X')
-
-        self._draw_branch_attr_status(layout, obj.data)
-
-    def _draw_branch_attr_status(self, layout, mesh):
-        """Show which skeleton attributes are present on the mesh."""
-        wanted = ('branch_id', 'branch_depth', 'is_branch_entry',
-                  'branch_t', 'radius', 'tilt', 'is_root')
-        present = [n for n in wanted if n in mesh.attributes]
-        if not present:
-            return
-        box = layout.box()
-        box.label(text="Skeleton attributes present:", icon='CHECKMARK')
-        grid = box.grid_flow(columns=2, align=True)
-        for n in present:
-            grid.label(text=n, icon='DOT')
-        if len(present) < len(wanted):
-            missing = [n for n in wanted if n not in present]
-            box.label(text=f"Missing: {', '.join(missing)}", icon='ERROR')
-
-    def _draw_t_tree_tubes(self, layout, context):
-        from . import tree_tubes_geonode as _tubes
-        col = layout.column(align=True)
-
-        obj = context.active_object
-        if obj is None or obj.type != 'MESH':
-            col.label(text="Select a mesh object.", icon='INFO')
-            return
-
-        # Pre-flight: the skeleton attrs must exist
-        wanted_attrs = ('is_branch_entry', 'radius')
-        missing = [a for a in wanted_attrs if a not in obj.data.attributes]
-        if missing:
-            col.label(text=f"Missing attributes: {', '.join(missing)}",
-                      icon='ERROR')
-            col.label(text="Run Branch Skeleton → Setup first.", icon='INFO')
-
-        ng = bpy.data.node_groups.get(_tubes.GEONODE_NAME)
-        if ng is None:
-            col.label(text="Node group not yet created.", icon='INFO')
-        else:
-            col.label(text=f"Node group: {ng.name}", icon='NODETREE')
-
-        has_mod = any(m.type == 'NODES' and m.node_group == ng
-                      for m in obj.modifiers) if ng else False
-        if has_mod:
-            col.label(text="Modifier is on this mesh.", icon='CHECKMARK')
-
-        col.separator()
-        op_row = col.row()
-        op_row.scale_y = 1.4
-        op_row.enabled = not has_mod and not missing
-        op_row.operator("arantools.tree_add_tubes_geonode",
-                        text="Add to Active Mesh", icon='ADD')
-        col.operator("arantools.tree_rebuild_tubes_geonode",
-                     text="Rebuild Group from Source", icon='FILE_REFRESH')
-
-        info = layout.box()
-        info.label(text="Output:", icon='MESH_CYLINDER')
-        info.label(text="• One tube per branch, joined by branch_id")
-        info.label(text="• Tip caps closed, base caps open")
-        info.label(text="• Auto UV map 'UVMap' (editable after apply)")
-        info.label(text="• Skeleton attrs carry through for the UV geonode",
-                   icon='INFO')
-
-    def _draw_t_tree_blend(self, layout, context):
-        from . import tree_blend_geonode as _blend
-        col = layout.column(align=True)
-
-        obj = context.active_object
-        if obj is None or obj.type != 'MESH':
-            col.label(text="Select a mesh object.", icon='INFO')
-            return
-
-        ng = bpy.data.node_groups.get(_blend.GEONODE_BLEND_NAME)
-        if ng is None:
-            col.label(text="Node group not yet created.", icon='INFO')
-        else:
-            col.label(text=f"Node group: {ng.name}", icon='NODETREE')
-
-        has_mod = any(m.type == 'NODES' and m.node_group == ng
-                      for m in obj.modifiers) if ng else False
-        if has_mod:
-            col.label(text="Modifier is on this mesh.", icon='CHECKMARK')
-
-        col.separator()
-        op_row = col.row()
-        op_row.scale_y = 1.4
-        op_row.enabled = not has_mod
-        op_row.operator("arantools.tree_add_blend_geonode",
-                        text="Add to Active Mesh", icon='ADD')
-        col.operator("arantools.tree_rebuild_blend_geonode",
-                     text="Rebuild Group from Source", icon='FILE_REFRESH')
-
-        info = layout.box()
-        info.label(text="Place in modifier stack:", icon='MOD_REMESH')
-        info.label(text="  Tubes → Blend → Branch UV")
-        info.label(text="  (UVs are written AFTER blending)", icon='INFO')
-        info.separator()
-        info.label(text="What it does:", icon='QUESTION')
-        info.label(text="• Instances a flared frustum (the 'collar') at")
-        info.label(text="  each child branch's junction with its parent.")
-        info.label(text="• Collar top welds to the child base ring.")
-        info.label(text="• Collar bottom flares outward to hide the gap.")
-        info.label(text="• Subdivision Surface smooths the seam.")
-        info.label(text="• UVs / color / branch_* propagate to the collar.")
-        info.label(text="• Trunk is left alone (no parent to bridge to).")
-        info.separator()
-        info.label(text="Needs parent_junction_x/y/z on the skeleton —",
-                   icon='INFO')
-        info.label(text="re-run Setup Branch Skeleton if missing.")
-
-    def _draw_t_tree_uv(self, layout, context):
-        from . import tree_uv_geonode as _uv
-        col = layout.column(align=True)
-
-        obj = context.active_object
-        if obj is None or obj.type != 'MESH':
-            col.label(text="Select a mesh object.", icon='INFO')
-            return
-
-        # Group status
-        ng = bpy.data.node_groups.get(_uv.GEONODE_NAME)
-        if ng is None:
-            col.label(text="Node group not yet created.", icon='INFO')
-        else:
-            col.label(text=f"Node group: {ng.name}", icon='NODETREE')
-
-        # Modifier status on active obj
-        has_mod = any(m.type == 'NODES' and m.node_group == ng
-                      for m in obj.modifiers) if ng else False
-        if has_mod:
-            col.label(text="Modifier is on this mesh.", icon='CHECKMARK')
-        col.separator()
-
-        op_row = col.row()
-        op_row.scale_y = 1.4
-        op_row.enabled = not has_mod
-        op_row.operator("arantools.tree_add_uv_geonode",
-                        text="Add to Active Mesh", icon='ADD')
-
-        col.operator("arantools.tree_rebuild_uv_geonode",
-                     text="Rebuild Group from Source", icon='FILE_REFRESH')
-
-        col.separator()
-        info = layout.box()
-        # Post-conversion helper: fix UV layer order after Apply Modifiers
-        layout.separator()
-        fix_box = layout.box()
-        fix_box.label(text="After Convert-to-Mesh / Apply Modifiers:",
-                      icon='UV_DATA')
-        fix_box.label(text="UV layers may be jumbled — force the order:")
-        fix_box.label(text="  [0] UVMap  [1] UVMap1  [2] UVMap2  [3] UVMap3")
-        fr = fix_box.row()
-        fr.scale_y = 1.3
-        fr.operator("arantools.tree_fix_uv_order",
-                    text="Fix UV Layer Order on Selected",
-                    icon='FILE_REFRESH')
-
-        info = layout.box()
-        info.label(text="Wood outputs (FACE_CORNER):", icon='UV_DATA')
-        info.label(text="• UVMap2 = (branch_base_z, tree_max_z)")
-        info.label(text="• UVMap3 = (0, 1)   (placeholder)")
-        info.label(text="• UVMap1 = (branch_base_x, branch_base_y + 1)")
-        info.label(text="• Attribute:")
-        info.label(text="    trunk    = (0.0001, 0, 0, 1)")
-        info.label(text="    branch   = (0.001,  0, 0, branch_t)")
-
-        # ── Leaves UV geonode (separate node group, separate modifier) ──
-        layout.separator()
-        leaves = layout.column(align=True)
-        leaves.label(text="Leaves UV Geonode", icon='OUTLINER_OB_GREASEPENCIL')
-        ng_l = bpy.data.node_groups.get(_uv.GEONODE_LEAVES_NAME)
-        if ng_l is None:
-            leaves.label(text="Node group not yet created.", icon='INFO')
-        else:
-            leaves.label(text=f"Node group: {ng_l.name}", icon='NODETREE')
-        has_leaves_mod = any(m.type == 'NODES' and m.node_group == ng_l
-                             for m in obj.modifiers) if ng_l else False
-        if has_leaves_mod:
-            leaves.label(text="Modifier is on this mesh.", icon='CHECKMARK')
-
-        lrow = leaves.row()
-        lrow.scale_y = 1.3
-        lrow.enabled = not has_leaves_mod
-        lrow.operator("arantools.tree_add_leaves_uv_geonode",
-                      text="Add to Active Mesh", icon='ADD')
-        leaves.operator("arantools.tree_rebuild_leaves_uv_geonode",
-                        text="Rebuild Leaves Group", icon='FILE_REFRESH')
-
-        linfo = layout.box()
-        linfo.label(text="Leaves outputs (sampled from nearest trunk tip):",
-                    icon='UV_DATA')
-        linfo.label(text="• UVMap2 = (tip.branch_base_z, tree_max_z)")
-        linfo.label(text="• UVMap3 = (0, 1)")
-        linfo.label(text="• UVMap1 = (tip.bx, tip.by + 1)")
-        linfo.label(text="• Attribute = (0.001, 0.001, random_B, 1)")
-        linfo.label(text="    B is a per-face random in [0, 1]")
-        linfo.label(text="Set 'Trunk' object input on the modifier!",
-                    icon='INFO')
+    def _draw_t_tree(self, layout, context):
+        tree_object.draw_tree_panel(layout, context)
 
     def _draw_t_primitive_buildings(self, layout, context):
         props = context.scene.arantools_primitive_buildings
@@ -1881,74 +1603,6 @@ class ARANTOOLS_PT_main(Panel):
                        text="Detect Skeleton", icon='OUTLINER_OB_CURVES')
             c.operator("arantools.tree_retopo_full",
                        text="Full Auto Retopo", icon='SHADERFX')
-
-    def _draw_t_tree_inspect(self, layout, context):
-        props = context.scene.arantools_tree_inspect
-        col = layout.column(align=True)
-
-        col.prop(props, "scope", expand=True)
-        col.prop(props, "output_folder", text="Folder")
-        col.prop(props, "output_filename", text="File")
-        col.prop(props, "copy_to_clipboard")
-        col.separator()
-        csv_row = col.column(align=True)
-        csv_row.prop(props, "export_loop_csv")
-        if props.export_loop_csv:
-            csv_row.prop(props, "csv_max_rows", text="Row Limit (0 = all)")
-        col.separator()
-
-        # Status line — how many meshes the operator will hit
-        if props.scope == 'SELECTED':
-            count = sum(1 for o in context.selected_objects if o.type == 'MESH')
-            if count == 0:
-                col.label(text="No mesh selected.", icon='ERROR')
-            else:
-                col.label(text=f"{count} selected mesh(es) will be inspected.",
-                          icon='MESH_DATA')
-        else:
-            count = sum(1 for o in bpy.data.objects if o.type == 'MESH')
-            col.label(text=f"{count} mesh(es) in file will be inspected.",
-                      icon='MESH_DATA')
-
-        run = col.row()
-        run.scale_y = 1.4
-        run.operator("arantools.tree_inspect",
-                     text="Inspect & Dump Report", icon='VIEWZOOM')
-        col.label(text="Reports UV ranges, vcolor distributions, shaders, mods.",
-                  icon='INFO')
-
-        # ── UV validator: checks the final evaluated mesh matches the
-        # SpeedTree-style encoding the geonodes are supposed to produce.
-        layout.separator()
-        vbox = layout.box()
-        vbox.label(text="UV Encoding Validator", icon='CHECKMARK')
-        vbox.label(text="Runs on the FINAL evaluated mesh (post-modifiers).",
-                   icon='INFO')
-        sel_count = sum(1 for o in context.selected_objects
-                        if o.type == 'MESH')
-        vrow = vbox.row()
-        vrow.scale_y = 1.3
-        vrow.enabled = sel_count > 0
-        vrow.operator("arantools.tree_validate_uvs",
-                      text=f"Validate UVs ({sel_count} mesh)" if sel_count == 1
-                           else f"Validate UVs ({sel_count} meshes)",
-                      icon='UV_DATA')
-        vbox.label(text="Results: info bar summary + clipboard + console.",
-                   icon='CONSOLE')
-
-        # ── Hand-edited geonode → source dump ─────────────────────────
-        layout.separator()
-        dbox = layout.box()
-        dbox.label(text="Capture Hand-Edited Geonodes", icon='NODETREE')
-        dbox.label(text="Serializes both UV node groups to JSON",
-                   icon='COPYDOWN')
-        dbox.label(text="(clipboard + tree_uv_geonodes_dump.json).",
-                   icon='BLANK1')
-        drow = dbox.row()
-        drow.scale_y = 1.3
-        drow.operator("arantools.tree_dump_uv_geonodes",
-                      text="Dump UV Geonodes to Clipboard",
-                      icon='NODETREE')
 
     def _draw_t_mod_sync(self, layout, context):
         props = context.scene.arantools_mod_sync
@@ -2293,7 +1947,8 @@ class ARANTOOLS_PT_main(Panel):
         if ob is None or ob.type != 'ARMATURE':
             col.label(text="Select an armature.", icon='ERROR')
             return
-        col.label(text=f"Loop range: {scene.frame_start} - {scene.frame_end}", icon='TIME')
+        col.label(text=f"Loop: {scene.frame_start}-{scene.frame_end}, "
+                       f"{scene.frame_end - scene.frame_start + 1} frames", icon='TIME')
         col.prop(scene, 'arantools_time_scale', slider=True)
 
         # -- Groups --
@@ -2334,6 +1989,7 @@ class ARANTOOLS_PT_main(Panel):
         col.prop(p, "limit_softness", slider=True)
         col.prop(p, "substeps")
         col.separator()
+        col.prop(scene, "arantools_jiggle_auto", toggle=True, icon='FILE_REFRESH')
         r = col.row(align=True)
         r.scale_y = 1.4
         o = r.operator("arantools.jiggle_bake", text="Bake All Groups", icon='FORCE_HARMONIC')
@@ -2345,6 +2001,10 @@ class ARANTOOLS_PT_main(Panel):
         o.kind = 'JIGGLE'
         o = row.operator("arantools.rot_bake_commit", text="Keep Result", icon='CHECKMARK')
         o.kind = 'JIGGLE'
+    def _draw_t_cycle_tool(self, layout, context):
+        from . import cycle_panels
+        cycle_panels.draw_inline(layout, context)
+
     def _draw_t_mirror_anim(self, layout, context):
         col = layout.column(align=True)
         col.label(text='Select bones (Pose Mode).', icon='INFO')
@@ -2357,7 +2017,8 @@ class ARANTOOLS_PT_main(Panel):
         scene = context.scene
         p = scene.arantools_wave
         col = layout.column(align=True)
-        col.label(text=f"Loop range: {scene.frame_start} - {scene.frame_end}", icon='TIME')
+        col.label(text=f"Loop: {scene.frame_start}-{scene.frame_end}, "
+                       f"{scene.frame_end - scene.frame_start + 1} frames", icon='TIME')
         col.label(text="Selected bones = chain (root to tip).", icon='INFO')
         col.prop(p, "cycles", text="Frequency (x)")
         col.prop(p, "phase_mode", text="Shape")
@@ -2376,7 +2037,29 @@ class ARANTOOLS_PT_main(Panel):
         row = col.row(align=True)
         row.prop(p, "reverse", toggle=True)
         row.prop(p, "additive", toggle=True)
+        col.prop(p, "from_current", text="Use Start Pose", toggle=True, icon='TIME')
+        if p.from_current:
+            ob = context.active_object
+            raw = ob.get("arantools_wave_start") if ob else None
+            box = col.box()
+            if raw:
+                import json as _json
+                try:
+                    d = _json.loads(raw)
+                    box.label(text=f"Stored: frame {d['frame']}, {len(d['bones'])} bone(s)",
+                              icon='PINNED')
+                except ValueError:
+                    box.label(text="Stored pose unreadable", icon='ERROR')
+            else:
+                box.label(text="Nothing stored: uses current pose", icon='INFO')
+            r = box.row(align=True)
+            r.operator("arantools.wave_store_start", text="Store", icon='PINNED')
+            r.operator("arantools.wave_recall_start", text="Recall", icon='LOOP_BACK')
+            r.operator("arantools.wave_clear_start", text="", icon='X')
         col.separator()
+        col.prop(p, "auto_rebake", toggle=True, icon='FILE_REFRESH')
+        if p.auto_rebake and jiggle_wave._auto_state.get('msg'):
+            col.label(text=jiggle_wave._auto_state['msg'], icon='INFO')
         r = col.row()
         r.scale_y = 1.4
         r.operator("arantools.wave_bake", icon='MOD_WAVE')
@@ -2466,15 +2149,32 @@ class ARANTOOLS_PT_main(Panel):
 
     def _draw_t_anim_loop(self, layout, context):
         col = layout.column(align=True)
-        col.prop(context.scene, 'arantools_fix_loop_duration')
+        sc = context.scene
+        r = col.row(align=True)
+        r.prop(sc, 'arantools_fix_loop_duration',
+               text=("Loop Duration (scene range)" if sc.arantools_fix_loop_duration <= 0
+                     else "Loop Duration"))
+        if sc.arantools_fix_loop_duration > 0:
+            o = r.operator("wm.context_set_float", text="", icon='TIME')
+            o.data_path = "scene.arantools_fix_loop_duration"
+            o.value = 0.0
+        if sc.arantools_fix_loop_duration <= 0:
+            col.label(text=f"= {sc.frame_end - sc.frame_start + 1} frames "
+                           f"({sc.frame_start}-{sc.frame_end}, no hold)", icon='BLANK1')
         col.operator("arantools.fix_loop", icon='FILE_REFRESH', text="Fix Loop")
         col.operator("arantools.apply_cycles", icon='FILE_REFRESH', text="Add Cycles Before Noise")
 
     def _draw_t_vcol_flow(self, layout, context):
         data_bake.draw_vcol_flow_ui(layout, context)
 
+    def _draw_t_edge_lining(self, layout, context):
+        edge_lining.draw(layout, context)
+
     def _draw_t_brick_damage(self, layout, context):
         brick_damage.draw_ui(layout, context)
+
+    def _draw_t_rescale_scene(self, layout, context):
+        scene_rescale.draw_ui(layout, context)
 
     def _draw_t_feather_cards(self, layout, context):
         feather_cards.draw_feather_cards_ui(layout, context)
@@ -2589,6 +2289,53 @@ classes = [
 ]
 
 
+_TAB_VALUES = ('MODELING', 'RIGGING', 'WEIGHT', 'HAIRCARDS', 'ORGANIZATION', 'EXPORT',
+               'BAKING', 'NAMING', 'ANIMATION', 'TREE', 'EXTRAS', 'DATABAKE', 'ARANENGINE', 'SCENE')
+
+
+def _tab_file():
+    import os
+    return os.path.join(bpy.utils.user_resource('CONFIG'), "arantools_last_tab.json")
+
+
+def _load_last_tab():
+    import json
+    try:
+        with open(_tab_file(), encoding="utf-8") as fh:
+            tab = json.load(fh).get("tab")
+        return tab if tab in _TAB_VALUES else None
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
+def _save_last_tab(self, context):
+    import json
+    try:
+        with open(_tab_file(), "w", encoding="utf-8") as fh:
+            json.dump({"tab": self.arantools_active_tab}, fh)
+    except OSError:
+        pass
+
+
+def _apply_last_tab(*_args):
+    """Put the remembered tab on every scene (new session, new file, reload)."""
+    tab = _load_last_tab()
+    if tab is None:
+        return None
+    try:
+        for sc in bpy.data.scenes:
+            if sc.arantools_active_tab != tab:
+                sc.arantools_active_tab = tab
+    except Exception:
+        pass
+    return None
+
+
+@bpy.app.handlers.persistent
+def _on_load_post(*_args):
+    _apply_last_tab()
+
+
 def register():
     rigging.register()
     auto_weights.register()
@@ -2596,6 +2343,7 @@ def register():
     inertia.register()
     jiggle_wave.register()
     mirror_anim.register()
+    cycle_tool.register()
     naming.register()
     weight_tools.register()
     organization.register()
@@ -2608,10 +2356,15 @@ def register():
     tree_uv_geonode.register()
     tree_tubes_geonode.register()
     tree_blend_geonode.register()
+    tree_object.register()
+    tree_lod.register()
     tree_rings.register()
     primitive_buildings.register()
     data_bake.register()
     brick_damage.register()
+    modeling_pie.register()
+    aran_engine.register()
+    scene_rescale.register()
     tree_retopo.register()
     feather_cards.register()
     feather_overlaps.register()
@@ -2632,8 +2385,11 @@ def register():
             ('TREE',          "", "Tree Tools",           'OUTLINER_OB_CURVES', 7),
             ('EXTRAS',        "", "Extras",               'PLUS',               8),
             ('DATABAKE',      "", "Data Bake",            'GROUP_VCOL',         10),
+            ('ARANENGINE',    "", "Aran Engine",          'WORLD',              12),
+            ('SCENE',         "", "Scene Tools",          'SCENE_DATA',         13),
         ],
-        default='HAIRCARDS',
+        default=_load_last_tab() or 'HAIRCARDS',
+        update=_save_last_tab,
     )
 
     bpy.types.Scene.arantools_time_scale = bpy.props.FloatProperty(
@@ -2642,6 +2398,7 @@ def register():
                     "1 = real time, 0.5 = calculated in half-speed slow motion "
                     "(softer, lazier, bigger swings), 2 = fast-forward",
         default=1.0, min=0.05, soft_min=0.1, soft_max=2.0, max=10.0,
+        update=lambda self, ctx: jiggle_wave._auto_jiggle(self, ctx),
     )
 
     bpy.types.Scene.arantools_search = bpy.props.StringProperty(
@@ -2665,8 +2422,15 @@ def register():
     # Add the always-accessible Export-for-Unreal button to the topbar.
     _install_topbar_button()
 
+    # Remember the last open tab across sessions / file loads / reloads.
+    if _on_load_post not in bpy.app.handlers.load_post:
+        bpy.app.handlers.load_post.append(_on_load_post)
+    bpy.app.timers.register(_apply_last_tab, first_interval=0.1)
+
 
 def unregister():
+    if _on_load_post in bpy.app.handlers.load_post:
+        bpy.app.handlers.load_post.remove(_on_load_post)
     _uninstall_topbar_button()
     for attr in ('arantools_active_tab', 'arantools_search', *[f'arantools_open_{tid}' for tid in _OPEN_TOOL_IDS]):
         if hasattr(bpy.types.Scene, attr):
@@ -2680,6 +2444,9 @@ def unregister():
         except Exception:
             pass
     for _mod in (
+        scene_rescale,
+        aran_engine,
+        cycle_tool,
         mirror_anim,
         jiggle_wave,
         inertia,
@@ -2688,10 +2455,13 @@ def unregister():
         feather_overlaps,
         feather_cards,
         tree_retopo,
+        modeling_pie,
         brick_damage,
         data_bake,
         primitive_buildings,
         tree_rings,
+        tree_lod,
+        tree_object,
         tree_blend_geonode,
         tree_tubes_geonode,
         tree_uv_geonode,

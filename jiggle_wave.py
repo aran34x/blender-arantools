@@ -314,6 +314,18 @@ class ARANTOOLS_Wave_Props(PropertyGroup):
         name="Additive",
         description="Add the wave to the existing animation (otherwise replace it)",
         default=True)
+    auto_rebake: BoolProperty(
+        name="Auto Rebake",
+        description="Re-bake the keys automatically every time a wave setting changes "
+                    "(always restarts from the original animation / stored start pose)",
+        default=False)
+    from_current: BoolProperty(
+        name="From Current Frame",
+        description="Treat the pose at the current frame as the neutral pose: the wave "
+                    "starts from it (zero offset) at this frame and the pose is held "
+                    "for the whole range. Straighten the chain first, then bake. "
+                    "Overrides Additive",
+        default=True)
     key_mode: EnumProperty(
         name="Keys",
         description="Which keys the wave creates",
@@ -426,7 +438,9 @@ def bake_jiggle(context, obj, entries):
     own group's settings; all bones are processed parent-first so groups still
     influence each other correctly."""
     scene = context.scene
-    f0, f1 = scene.frame_start, scene.frame_end
+    # Every frame of the range is its own pose; the loop wraps right after
+    # frame_end, so f1 (= frame_end + 1) is the start pose again (no hold).
+    f0, f1 = scene.frame_start, scene.frame_end + 1
     N = f1 - f0
     if N < 2:
         raise ValueError("Frame range is too short.")
@@ -454,12 +468,14 @@ def bake_jiggle(context, obj, entries):
     orig = {n: [] for n in need}
     saved_frame = scene.frame_current
     try:
-        for f in range(f0, f1 + 1):
+        for f in range(f0, f1):
             scene.frame_set(f)
             for n, pb in need.items():
                 orig[n].append(pb.matrix.copy())
     finally:
         scene.frame_set(saved_frame)
+    for n in orig:                     # the wrap frame = the start pose
+        orig[n].append(orig[n][0].copy())
 
     new_m = {}   # name -> per-frame simulated armature-space matrices
     inv_cache = {}
@@ -528,13 +544,28 @@ def bake_jiggle(context, obj, entries):
     scene.frame_set(scene.frame_current)
     return len(bones)
 
+_START_KEY = "arantools_wave_start"
+
+
+def _get_start_pose(obj):
+    """Stored wave start pose: {"frame": int, "bones": {name: {"prop", "vals"}}} or None."""
+    raw = obj.get(_START_KEY)
+    if not raw:
+        return None
+    try:
+        return json.loads(raw)
+    except ValueError:
+        return None
+
+
 # ---------------------------------------------------------------------------
 # Wave bake
 # ---------------------------------------------------------------------------
 
 def bake_wave(context, obj, names, p):
     scene = context.scene
-    f0, f1 = scene.frame_start, scene.frame_end
+    # Loop wraps right after frame_end: f1 = frame_end + 1 is the start again.
+    f0, f1 = scene.frame_start, scene.frame_end + 1
     N = f1 - f0
     if N < 2:
         raise ValueError("Frame range is too short.")
@@ -557,6 +588,24 @@ def bake_wave(context, obj, names, p):
     bones.sort(key=_bone_depth)
 
     bnames = [b.name for b in bones]
+    # "From Current Frame": the pose you see right now is the neutral pose
+    # (wave offset 0 there) and is held for the whole range. Must be read
+    # BEFORE the restore below, which would put the old pose back.
+    from_cur = p.from_current
+    stored = _get_start_pose(obj) if from_cur else None
+    if stored:
+        f_ref = min(max(int(stored["frame"]), f0), f1)
+    else:
+        f_ref = min(max(scene.frame_current, f0), f1) if from_cur else f0
+    live = {}
+    if from_cur:
+        for pb in bones:
+            ent = stored["bones"].get(pb.name) if stored else None
+            if ent is not None and ent["prop"] == _rot_prop(pb)[0]:
+                vals = tuple(ent["vals"])
+            else:
+                vals = tuple(getattr(pb, _rot_prop(pb)[0]))
+            live[pb.name] = _quat_from_vals(pb.rotation_mode, vals)
     _backup_bones(obj, 'WAVE', bnames)
     _restore_bones(obj, 'WAVE', set(bnames))
     action = obj.animation_data.action
@@ -586,13 +635,13 @@ def bake_wave(context, obj, names, p):
             n0 = int(math.floor((-base) / step)) - 1
             n1 = int(math.ceil((two_pi - base) / step)) + 1
             for n in range(n0, n1 + 1):
-                f = f0 + N / two_pi * (base + n * step)
+                f = f_ref + N / two_pi * (base + n * step)
                 if f0 - 1e-6 <= f <= f1 + 1e-6:
                     out.append(min(max(f, f0), f1))
         return out
 
     def wave_quat(i, env, f):
-        theta = p.cycles * two_pi * (f - f0) / N - sgn * step_rad * i
+        theta = p.cycles * two_pi * (f - f_ref) / N - sgn * step_rad * i
         return Euler((amp[0] * env * math.sin(theta + axis_ph[0]),
                       amp[1] * env * math.sin(theta + axis_ph[1]),
                       amp[2] * env * math.sin(theta + axis_ph[2])),
@@ -605,15 +654,19 @@ def bake_wave(context, obj, names, p):
         mode = pb.rotation_mode
 
         def vals_at(f, prev):
-            base = (_quat_from_vals(mode, _eval_rot_vals(action, pb, f))
-                    if p.additive else Quaternion())
+            if from_cur:
+                base = live[pb.name]
+            elif p.additive:
+                base = _quat_from_vals(mode, _eval_rot_vals(action, pb, f))
+            else:
+                base = Quaternion()
             return _vals_from_quat(mode, base @ wave_quat(i, env, f), prev)
 
         if p.key_mode == 'STEPS':
             frames = frames_step
         else:
             fs = [float(f0), float(f1)] + extreme_frames(i)
-            if p.additive:
+            if p.additive and not from_cur:
                 # Keep the keys the original animation already had.
                 prop, ncomp = _rot_prop(pb)
                 for c in range(ncomp):
@@ -822,7 +875,7 @@ class ARANTOOLS_OT_JiggleSelectBones(_GroupOp, Operator):
             return {'CANCELLED'}
         names = {b.name for b in grp.bones}
         for pb in ob.pose.bones:
-            pb.bone.select = pb.name in names
+            _set_selected(pb, pb.name in names)
         return {'FINISHED'}
 
 
@@ -878,6 +931,79 @@ the scene frame range. Restarts from the original animation on every run"""
             self.report({'ERROR'}, str(e))
             return {'CANCELLED'}
         self.report({'INFO'}, f"Wave baked on {n} bone(s).")
+        return {'FINISHED'}
+
+
+class ARANTOOLS_OT_WaveStoreStart(Operator):
+    """Store the current pose of the selected bones (and the current frame) as the
+wave's start pose. Every bake from then on uses it, until you store a new one"""
+    bl_idname = "arantools.wave_store_start"
+    bl_label = "Store Start Pose"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        ob = context.active_object
+        return context.mode == 'POSE' and ob is not None and ob.type == 'ARMATURE'
+
+    def execute(self, context):
+        ob = context.active_object
+        sel = context.selected_pose_bones or []
+        if not sel:
+            self.report({'WARNING'}, "Select the bones to store.")
+            return {'CANCELLED'}
+        data = _get_start_pose(ob) or {"frame": context.scene.frame_current, "bones": {}}
+        data["frame"] = context.scene.frame_current
+        for pb in sel:
+            prop, _n = _rot_prop(pb)
+            data["bones"][pb.name] = {"prop": prop, "vals": list(getattr(pb, prop))}
+        ob[_START_KEY] = json.dumps(data)
+        self.report({'INFO'}, f"Stored start pose: {len(sel)} bone(s) at frame "
+                              f"{data['frame']} ({len(data['bones'])} total).")
+        return {'FINISHED'}
+
+
+class ARANTOOLS_OT_WaveRecallStart(Operator):
+    """Jump to the stored start frame and put the stored start pose back on the bones"""
+    bl_idname = "arantools.wave_recall_start"
+    bl_label = "Recall Start Pose"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        ob = context.active_object
+        return (context.mode == 'POSE' and ob is not None and ob.type == 'ARMATURE'
+                and _get_start_pose(ob) is not None)
+
+    def execute(self, context):
+        ob = context.active_object
+        data = _get_start_pose(ob)
+        context.scene.frame_set(int(data["frame"]))
+        n = 0
+        for name, ent in data["bones"].items():
+            pb = ob.pose.bones.get(name)
+            if pb is None or ent["prop"] != _rot_prop(pb)[0]:
+                continue
+            setattr(pb, ent["prop"], ent["vals"])
+            n += 1
+        context.view_layer.update()
+        self.report({'INFO'}, f"Recalled start pose on {n} bone(s).")
+        return {'FINISHED'}
+
+
+class ARANTOOLS_OT_WaveClearStart(Operator):
+    """Forget the stored wave start pose (bakes use the current pose again)"""
+    bl_idname = "arantools.wave_clear_start"
+    bl_label = "Clear Start Pose"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        ob = context.active_object
+        return ob is not None and _START_KEY in ob
+
+    def execute(self, context):
+        del context.active_object[_START_KEY]
         return {'FINISHED'}
 
 
@@ -941,21 +1067,177 @@ classes = [
     ARANTOOLS_OT_JiggleSelectBones,
     ARANTOOLS_OT_JiggleBake,
     ARANTOOLS_OT_WaveBake,
-    ARANTOOLS_OT_RotBakeRestore,
+    ARANTOOLS_OT_WaveStoreStart,
+    ARANTOOLS_OT_WaveRecallStart,
+    ARANTOOLS_OT_WaveClearStart,    ARANTOOLS_OT_RotBakeRestore,
     ARANTOOLS_OT_RotBakeCommit,
 ]
 
 
+# ---------------------------------------------------------------------------
+# Auto rebake: when the checkbox is on, any change of the settings re-bakes
+# the keys (polled, so dragging a slider re-bakes a few times per second).
+# ---------------------------------------------------------------------------
+
+_auto_state = {'wave': None, 'jiggle': None, 'msg': ""}
+
+
+def _props_sig(pg):
+    out = []
+    for prop in pg.bl_rna.properties:
+        ident = prop.identifier
+        if ident == 'rna_type':
+            continue
+        try:
+            v = getattr(pg, ident)
+        except AttributeError:
+            continue
+        if hasattr(v, 'bl_rna') and not isinstance(v, str):
+            continue
+        try:
+            v = tuple(v)
+        except TypeError:
+            pass
+        out.append(v)
+    return tuple(out)
+
+
+def _ensure_wave_start_stored(obj, pbs):
+    """Before the first auto bake: remember the pose of bones that were never
+    baked, so repeated auto bakes always start from it (no accumulation)."""
+    action = obj.animation_data.action
+    baked = json.loads(action.get(_BACKUP_KEYS['WAVE'], "{}"))
+    data = _get_start_pose(obj) or {"frame": bpy.context.scene.frame_current, "bones": {}}
+    changed = False
+    for pb in pbs:
+        if pb.name in data["bones"] or pb.name in baked:
+            continue
+        prop, _n = _rot_prop(pb)
+        data["bones"][pb.name] = {"prop": prop, "vals": list(getattr(pb, prop))}
+        changed = True
+    if changed:
+        obj[_START_KEY] = json.dumps(data)
+
+
+def _selected_pbs(context, ob):
+    """Selected pose bones, working across Blender versions."""
+    sel = context.selected_pose_bones
+    if sel:
+        return [pb for pb in sel if pb.id_data == ob]
+    out = []
+    for pb in ob.pose.bones:
+        s = getattr(pb, 'select', None)
+        if s is None:
+            s = getattr(pb.bone, 'select', False)
+        if s:
+            out.append(pb)
+    return out
+
+
+def _set_selected(pb, state):
+    if hasattr(pb, 'select'):
+        pb.select = state
+    elif hasattr(pb.bone, 'select'):
+        pb.bone.select = state
+
+
+_auto_busy = [False]
+
+
+def _auto_target(ctx):
+    ob = ctx.active_object
+    if (ob is None or ob.type != 'ARMATURE' or ob.mode != 'POSE'
+            or ob.animation_data is None or ob.animation_data.action is None):
+        return None
+    return ob
+
+
+def _auto_wave(self, context):
+    """Update callback of every wave setting: rebake right away."""
+    if _auto_busy[0]:
+        return
+    wp = context.scene.arantools_wave
+    if not wp.auto_rebake:
+        return
+    ob = _auto_target(context)
+    if ob is None:
+        _auto_state['msg'] = "Auto Rebake: need an armature in Pose Mode with an action"
+        return
+    pbs = _selected_pbs(context, ob)
+    if not pbs:
+        _auto_state['msg'] = "Auto Rebake: select the chain's bones"
+        return
+    _auto_busy[0] = True
+    try:
+        if wp.from_current:
+            _ensure_wave_start_stored(ob, pbs)
+        n = bake_wave(context, ob, [pb.name for pb in pbs], wp)
+        _auto_state['msg'] = f"Auto-rebaked wave on {n} bone(s)"
+    except ValueError as e:
+        _auto_state['msg'] = f"Auto Rebake: {e}"
+    except Exception as e:
+        import traceback
+        traceback.print_exc()
+        _auto_state['msg'] = f"Auto Rebake error: {e}"
+    finally:
+        _auto_busy[0] = False
+
+
+def _auto_jiggle(self, context):
+    """Update callback of every jiggle setting / time scale: rebake right away."""
+    if _auto_busy[0]:
+        return
+    if not context.scene.arantools_jiggle_auto:
+        return
+    ob = _auto_target(context)
+    if ob is None:
+        _auto_state['msg'] = "Auto Rebake: need an armature in Pose Mode with an action"
+        return
+    entries = _all_group_entries(ob)
+    if not entries:
+        _auto_state['msg'] = "Auto Rebake: add bones to a jiggle group"
+        return
+    _auto_busy[0] = True
+    try:
+        n = bake_jiggle(context, ob, entries)
+        _auto_state['msg'] = f"Auto-rebaked jiggle on {n} bone(s)"
+    except ValueError as e:
+        _auto_state['msg'] = f"Auto Rebake: {e}"
+    except Exception as e:
+        import traceback
+        traceback.print_exc()
+        _auto_state['msg'] = f"Auto Rebake error: {e}"
+    finally:
+        _auto_busy[0] = False
+
+
+def _hook_updates():
+    """Attach the auto-rebake update callback to every property of the wave
+    and jiggle settings (must run before the classes are registered)."""
+    for cls, cb in ((ARANTOOLS_Wave_Props, _auto_wave),
+                    (ARANTOOLS_Jiggle_Props, _auto_jiggle)):
+        for key, deferred in getattr(cls, '__annotations__', {}).items():
+            kw = getattr(deferred, 'keywords', None)
+            if kw is not None:
+                kw['update'] = cb
+
 def register():
+    _hook_updates()
     for c in classes:
         bpy.utils.register_class(c)
     bpy.types.Scene.arantools_wave = PointerProperty(type=ARANTOOLS_Wave_Props)
+    bpy.types.Scene.arantools_jiggle_auto = BoolProperty(
+        name="Auto Rebake",
+        description="Re-bake the jiggle automatically every time a setting, group "
+                    "or time scale changes (always restarts from the original animation)",
+        default=False, update=_auto_jiggle)
     bpy.types.Object.arantools_jiggle_groups = CollectionProperty(type=ARANTOOLS_JiggleGroup)
     bpy.types.Object.arantools_jiggle_group_index = IntProperty(default=0)
 
 
 def unregister():
     for attr, owner in (('arantools_wave', bpy.types.Scene),
+                        ('arantools_jiggle_auto', bpy.types.Scene),
                         ('arantools_jiggle_groups', bpy.types.Object),
                         ('arantools_jiggle_group_index', bpy.types.Object)):
         if hasattr(owner, attr):

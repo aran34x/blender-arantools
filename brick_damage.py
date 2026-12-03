@@ -25,8 +25,10 @@ settings are exactly OCD's and nothing wraps it. The N-panel's OCD button
 adds / enables it, and turning it off disables it (viewport + render) so it
 costs nothing.
 
-The N-panel only has Add / Reseed / OCD on-off; every setting is edited
-in the modifiers themselves.
+Each step (per-brick transform, bevel, global warp, per-brick warp) has a
+checkbox in its modifier panel header. The N-panel has matching checkboxes
+for what Add puts on (or switches on an existing modifier), plus Reseed and
+OCD on-off; every other setting is edited in the modifiers themselves.
 """
 
 import bpy
@@ -40,7 +42,7 @@ MOD_NAME = "Brick Damage"
 
 # Bumped whenever the node tree definition changes, so an outdated group in an
 # old .blend can be detected and offered for rebuild.
-GEONODE_VERSION = 5
+GEONODE_VERSION = 8
 
 OCD_MOD_NAME = "OCD Breakage"   # the separate OCD modifier
 _OCD_SEED = "Noise Seed"        # OCD's seed input, rerolled by Reseed
@@ -50,9 +52,21 @@ _OCD_SEED = "Noise Seed"        # OCD's seed input, rerolled by Reseed
 # Interface
 # ============================================================================
 # (panel, name, socket_type, default, min, max, subtype, description)
+# panel "" = top level. A Bool named after its panel is that panel's header
+# checkbox (panel toggle) and switches the whole step on / off.
+_TOGGLES = ('Per Brick', 'Bevel', 'Global Warp', 'Per Brick Warp')
 _INPUTS = [
-    ('Per Brick', 'Seed', 'NodeSocketInt', 0, -10000, 10000, None,
+    ('', 'Seed', 'NodeSocketInt', 0, -10000, 10000, None,
      "Random seed for the per-brick transform, bevel noise and warp"),
+    ('', 'World Scale', 'NodeSocketFloat', 1.0, 0.001, 1000.0, None,
+     "Multiplies the distances of the per-brick, bevel and warp settings (and divides "
+     "their noise scales). Defaults are tuned for a ~20 cm brick. Does not touch the "
+     "OCD settings"),
+    ('', 'Warp Subdivisions', 'NodeSocketInt', 0, 0, 6, None,
+     "Subdivision levels added so the bricks have vertices to bend (used by both warps)"),
+
+    ('Per Brick', 'Per Brick', 'NodeSocketBool', True, None, None, None,
+     "Random rotation / scale / offset per brick"),
     ('Per Brick', 'Random Rotation', 'NodeSocketVector', (0.04, 0.04, 0.04), 0.0, 3.1416, 'EULER',
      "Maximum random rotation per brick, around its own centre"),
     ('Per Brick', 'Scale Min', 'NodeSocketFloat', 0.97, 0.01, 10.0, None,
@@ -63,11 +77,9 @@ _INPUTS = [
      "Extra random scale per axis (0.03 = ±3 %), so bricks aren't uniformly scaled copies"),
     ('Per Brick', 'Random Offset', 'NodeSocketVector', (0.002, 0.002, 0.002), 0.0, 10.0, 'TRANSLATION',
      "Maximum random offset per brick"),
-    ('Per Brick', 'World Scale', 'NodeSocketFloat', 1.0, 0.001, 1000.0, None,
-     "Multiplies the distances of the per-brick, bevel and warp settings (and divides "
-     "their noise scales). Defaults are tuned for a ~20 cm brick. Does not touch the "
-     "OCD settings"),
 
+    ('Bevel', 'Bevel', 'NodeSocketBool', True, None, None, None,
+     "Bevel every brick with a noise-varied width"),
     ('Bevel', 'Bevel Width', 'NodeSocketFloat', 0.006, 0.0, 10.0, 'DISTANCE',
      "Base bevel width. 0 = no bevel"),
     ('Bevel', 'Width Noise', 'NodeSocketFloat', 0.7, 0.0, 1.0, 'FACTOR',
@@ -79,12 +91,16 @@ _INPUTS = [
     ('Bevel', 'Sharp Angle', 'NodeSocketFloat', 0.5236, 0.0, 3.1416, 'ANGLE',
      "Edges sharper than this get bevelled"),
 
+    ('Global Warp', 'Global Warp', 'NodeSocketBool', True, None, None, None,
+     "Warp the whole wall with one shared noise"),
     ('Global Warp', 'Warp Strength', 'NodeSocketFloat', 0.004, 0.0, 10.0, 'DISTANCE',
      "How far the wall is warped by ONE world-space noise shared by all bricks, so neighbours bend together. 0 = off"),
     ('Global Warp', 'Warp Scale', 'NodeSocketFloat', 5.0, 0.0, 1000.0, None,
      "Frequency of the warp noise (per metre)"),
     ('Global Warp', 'Warp Detail', 'NodeSocketFloat', 2.0, 0.0, 15.0, None,
      "Octaves of the warp noise"),
+    ('Per Brick Warp', 'Per Brick Warp', 'NodeSocketBool', True, None, None, None,
+     "Warp each brick with its own noise"),
     ('Per Brick Warp', 'Brick Warp Strength', 'NodeSocketFloat', 0.003, 0.0, 10.0, 'DISTANCE',
      "How far each brick is warped by its OWN noise (each brick gets a different shape). 0 = off"),
     ('Per Brick Warp', 'Brick Warp Scale', 'NodeSocketFloat', 8.0, 0.0, 1000.0, None,
@@ -93,9 +109,6 @@ _INPUTS = [
      "Octaves of the per-brick warp noise"),
     ('Per Brick Warp', 'Brick Warp Random', 'NodeSocketFloat', 0.6, 0.0, 1.0, 'FACTOR',
      "Random strength per brick: 0 = every brick warped equally, 1 = anywhere from none to full"),
-
-    ('Global Warp', 'Warp Subdivisions', 'NodeSocketInt', 3, 0, 6, None,
-     "Subdivision levels added so the bricks have vertices to bend (used by both warps)"),
 ]
 
 # Old panel names → current, so Rebuild carries settings across renames.
@@ -113,11 +126,16 @@ def _build_interface(nt):
     nt.interface.new_socket("Geometry", in_out='INPUT', socket_type='NodeSocketGeometry')
     panels = {}
     for panel, name, stype, default, mn, mx, subtype, desc in _INPUTS:
-        if panel not in panels:
+        if panel and panel not in panels:
             panels[panel] = nt.interface.new_panel(panel, default_closed=(panel != 'Per Brick'))
         s = nt.interface.new_socket(name, in_out='INPUT', socket_type=stype,
-                                    parent=panels[panel])
+                                    parent=panels.get(panel))
         s.description = desc
+        if name == panel:
+            try:
+                s.is_panel_toggle = True
+            except Exception:
+                pass
         if subtype:
             try:
                 s.subtype = subtype
@@ -191,10 +209,14 @@ class _B:
         self.link(self.math('ADD', seed, float(seed_off)), n.inputs['Seed'])
         return n.outputs['Value']
 
-    def noise(self, vec, scale, detail=0.0, roughness=0.5):
+    def noise(self, coord, scale, seed_off, detail=0.0, roughness=0.5):
+        """Noise at `coord * scale + seed_off`. The seed offset is added AFTER
+        scaling (the node's own Scale would multiply it too), so changing the
+        scale zooms the pattern around `coord = 0` instead of sliding it to
+        a different, unrelated patch."""
         n = self.node('ShaderNodeTexNoise', noise_dimensions='3D')
-        self._set(n.inputs['Vector'], vec)
-        self._set(n.inputs['Scale'], scale)
+        self._set(n.inputs['Vector'], self.vmath('ADD', self.vmath('SCALE', coord, scale=scale), seed_off))
+        self._set(n.inputs['Scale'], 1.0)
         self._set(n.inputs['Detail'], detail)
         self._set(n.inputs['Roughness'], roughness)
         return n
@@ -278,17 +300,28 @@ def _ensure_geonode_group(rebuild=False):
     b.link(scale, t2.inputs['Scale'])
     t3 = b.node('GeometryNodeTransform')
     b.link(t2.outputs[0], t3.inputs['Geometry'])
-    center_t = b.vmath('ADD', center, off)      # brick centre after the transform
-    b.link(center_t, t3.inputs['Translation'])
-    brick_t = t3.outputs[0]
+    b.link(b.vmath('ADD', center, off), t3.inputs['Translation'])
+    # "Per Brick" off → the brick stays as it is.
+    on_xf = I['Per Brick']
+    sw_xf = b.node('GeometryNodeSwitch', input_type='GEOMETRY')
+    b.link(on_xf, sw_xf.inputs['Switch'])
+    b.link(brick, sw_xf.inputs['False'])
+    b.link(t3.outputs[0], sw_xf.inputs['True'])
+    brick_t = sw_xf.outputs[0]
+    # brick centre after the transform
+    center_t = b.vmath('ADD', center, b.vmath('SCALE', off, scale=on_xf))
 
-    # Per-brick noise space: position / World Scale + a random offset, so
-    # every brick reads a different patch of every noise below.
+    # Per-brick noise space: brick-local position / World Scale, plus a
+    # random offset so every brick reads a different patch of every noise
+    # below. Local to the brick centre, so a noise Scale change zooms each
+    # brick's pattern around its own centre (it stays in place).
     b.at(-2000, -600)
     boff = b.random('FLOAT_VECTOR', (-500, -500, -500), (500, 500, 500), idx, seed, 15)
     pos = b.node('GeometryNodeInputPosition').outputs[0]
     inv_w = b.math('DIVIDE', 1.0, W)
-    ps = b.vmath('ADD', b.vmath('SCALE', pos, scale=inv_w), boff)
+
+    def local_of(p):
+        return b.vmath('SCALE', b.vmath('SUBTRACT', p, center_t), scale=inv_w)
 
     # ── 2. Bevel with noise-driven width ────────────────────────────────
     b.at(-2000, 300)
@@ -303,8 +336,8 @@ def _ensure_geonode_group(rebuild=False):
     bev_scale = b.math('MULTIPLY', L('Bevel Width'), 1.0)
 
     def width_at(p_world, side_off):
-        p = b.vmath('ADD', b.vmath('ADD', b.vmath('SCALE', p_world, scale=inv_w), boff), side_off)
-        n = b.noise(p, I['Width Noise Scale'], detail=1.0)
+        n = b.noise(local_of(p_world), I['Width Noise Scale'],
+                    b.vmath('ADD', boff, side_off), detail=1.0)
         n01 = b.node('ShaderNodeMapRange', clamp=True)
         b.link(n.outputs['Fac'], n01.inputs['Value'])
         n01.inputs['From Min'].default_value = 0.3
@@ -327,7 +360,10 @@ def _ensure_geonode_group(rebuild=False):
     b.link(bev_scale, bevel.inputs['Offset'])
     b.link(I['Bevel Segments'], bevel.inputs['Segments'])
 
-    use_bevel = b.compare('GREATER_THAN', I['Bevel Width'], 0.0)
+    use_bevel = b.node('FunctionNodeBooleanMath', operation='AND')
+    b.link(I['Bevel'], use_bevel.inputs[0])
+    b.link(b.compare('GREATER_THAN', I['Bevel Width'], 0.0), use_bevel.inputs[1])
+    use_bevel = use_bevel.outputs[0]
     sw_bevel = b.node('GeometryNodeSwitch', input_type='GEOMETRY')
     b.link(use_bevel, sw_bevel.inputs['Switch'])
     b.link(brick_t, sw_bevel.inputs['False'])
@@ -347,8 +383,8 @@ def _ensure_geonode_group(rebuild=False):
     b.link(src, subdiv.inputs['Mesh'])
     b.link(I['Warp Subdivisions'], subdiv.inputs['Level'])
 
-    def vnoise(coord, scale, detail, amplitude):
-        n = b.noise(coord, scale, detail=detail)
+    def vnoise(coord, scale, seed_off, detail, amplitude):
+        n = b.noise(coord, scale, seed_off, detail=detail)
         v = b.vmath('SUBTRACT', n.outputs['Color'], (0.5, 0.5, 0.5))
         return b.vmath('SCALE', v, scale=b.math('MULTIPLY', amplitude, 2.0))
 
@@ -356,24 +392,23 @@ def _ensure_geonode_group(rebuild=False):
     # Reseed moves the field but it stays continuous across bricks.
     gseed = b.random('FLOAT_VECTOR', (-500, -500, -500), (500, 500, 500),
                      b.node('FunctionNodeInputInt').outputs[0], seed, 16)
-    g_coord = b.vmath('ADD', b.vmath('SCALE', pos, scale=inv_w), gseed)
-    g_warp = vnoise(g_coord, I['Warp Scale'], I['Warp Detail'], L('Warp Strength'))
+    g_amp = b.math('MULTIPLY', L('Warp Strength'), I['Global Warp'])
+    g_warp = vnoise(b.vmath('SCALE', pos, scale=inv_w), I['Warp Scale'], gseed,
+                    I['Warp Detail'], g_amp)
 
     # Per brick: brick-local position + the brick's own noise patch.
-    local = b.vmath('SCALE', b.vmath('SUBTRACT', pos, center_t), scale=inv_w)
-    b_coord = b.vmath('ADD', local, boff)
-    b_amp = b.math('MULTIPLY', L('Brick Warp Strength'),
+    b_on = b.math('MULTIPLY', L('Brick Warp Strength'), I['Per Brick Warp'])
+    b_amp = b.math('MULTIPLY', b_on,
                    b.random('FLOAT', b.math('SUBTRACT', 1.0, I['Brick Warp Random']), 1.0,
                             idx, seed, 17))
-    b_warp = vnoise(b_coord, I['Brick Warp Scale'], I['Brick Warp Detail'], b_amp)
+    b_warp = vnoise(local_of(pos), I['Brick Warp Scale'], boff, I['Brick Warp Detail'], b_amp)
     warp = b.vmath('ADD', g_warp, b_warp)
 
     b.at(-1300, 300)
     set_pos = b.node('GeometryNodeSetPosition')
     b.link(subdiv.outputs['Mesh'], set_pos.inputs['Geometry'])
     b.link(warp, set_pos.inputs['Offset'])
-    use_warp = b.compare('GREATER_THAN',
-                         b.math('ADD', I['Warp Strength'], I['Brick Warp Strength']), 0.0)
+    use_warp = b.compare('GREATER_THAN', b.math('ADD', g_amp, b_on), 0.0)
     sw_warp = b.node('GeometryNodeSwitch', input_type='GEOMETRY')
     b.link(use_warp, sw_warp.inputs['Switch'])
     b.link(src, sw_warp.inputs['False'])
@@ -464,8 +499,17 @@ def _snapshot_inputs(mod):
 
 def _restore_inputs(mod, snap):
     """Put saved values back; inputs that didn't exist before get the default."""
+    by_name = {}
+    for (_, n), v in snap.items():
+        by_name.setdefault(n, []).append(v)
     for key, item in _input_sockets(mod.node_group).items():
-        value = snap.get(key, getattr(item, "default_value", None))
+        # Same panel + name; else an input that moved panel (unique name).
+        if key in snap:
+            value = snap[key]
+        elif len(by_name.get(key[1], ())) == 1:
+            value = by_name[key[1]][0]
+        else:
+            value = getattr(item, "default_value", None)
         if value is None:
             continue
         data, prop = _input_owner(mod, item.identifier)
@@ -590,10 +634,24 @@ def _selected_modifiers(context):
     return [m for m in (find_modifier(o) for o in context.selected_objects) if m]
 
 
+def _selected_meshes(context):
+    return [o for o in context.selected_objects if o.type == 'MESH']
+
+
+# N-panel checkboxes → the modifier's panel toggles they set on Add.
+# (scene property, checkbox label, modifier toggle)
+_PARTS = [
+    ("arantools_bd_transform", "Transform", "Per Brick"),
+    ("arantools_bd_bevel", "Bevel", "Bevel"),
+    ("arantools_bd_warp", "Global Warp", "Global Warp"),
+    ("arantools_bd_brick_warp", "Brick Warp", "Per Brick Warp"),
+]
+
+
 class ARANTOOLS_OT_BrickDamageAdd(Operator):
-    """Add the Brick Damage geometry-nodes modifier to every selected mesh.
-Each mesh island is one brick: random transform, noisy bevel, global and
-per-brick warp. OCD's breakage is a separate modifier (OCD button)"""
+    """Add the Brick Damage modifier to every selected mesh with the parts
+ticked in the panel (transform, bevel, global / per-brick warp). Objects that
+already have it get those parts switched on / off to match"""
     bl_idname = "arantools.brick_damage_add"
     bl_label = "Add Brick Damage"
     bl_options = {'REGISTER', 'UNDO'}
@@ -604,67 +662,75 @@ per-brick warp. OCD's breakage is a separate modifier (OCD button)"""
 
     def execute(self, context):
         ng = _ensure_groups()
-        added = 0
+        sc = context.scene
+        added = updated = 0
         for obj in context.selected_objects:
-            if obj.type != 'MESH' or find_modifier(obj) is not None:
+            if obj.type != 'MESH':
                 continue
-            mod = obj.modifiers.new(name=MOD_NAME, type='NODES')
-            mod.node_group = ng
-            ocd = find_ocd_modifier(obj)
-            if ocd is not None:                 # keep OCD after the bricks
-                _place_after(obj, ocd, mod)
-            added += 1
-        if not added:
-            self.report({'INFO'}, "Brick Damage is already on every selected mesh.")
-            return {'CANCELLED'}
-        self.report({'INFO'}, f"Added Brick Damage to {added} object(s).")
+            mod = find_modifier(obj)
+            if mod is None:
+                mod = obj.modifiers.new(name=MOD_NAME, type='NODES')
+                mod.node_group = ng
+                ocd = find_ocd_modifier(obj)
+                if ocd is not None:             # keep OCD after the bricks
+                    _place_after(obj, ocd, mod)
+                added += 1
+            else:
+                updated += 1
+            for prop, _, toggle in _PARTS:
+                set_input(mod, toggle, bool(getattr(sc, prop, True)))
+        msg = [f"added to {added}" if added else "", f"updated {updated}" if updated else ""]
+        self.report({'INFO'}, "Brick Damage " + ", ".join(m for m in msg if m) + " object(s).")
         return {'FINISHED'}
 
 
 class ARANTOOLS_OT_BrickDamageReseed(Operator):
-    """New random seeds for every selected Brick Damage object: the per-brick
-transform / bevel / warp seed, and OCD's noise seed if it has OCD"""
+    """New random seeds for every selected object with Brick Damage and/or OCD
+Breakage: the per-brick transform / bevel / warp seed and OCD's noise seed"""
     bl_idname = "arantools.brick_damage_reseed"
     bl_label = "Reseed"
     bl_options = {'REGISTER', 'UNDO'}
 
     @classmethod
     def poll(cls, context):
-        return bool(_selected_modifiers(context))
+        return any(find_modifier(o) or find_ocd_modifier(o) for o in context.selected_objects)
 
     def execute(self, context):
         import random
-        mods = _selected_modifiers(context)
-        for mod in mods:
-            set_input(mod, "Seed", random.randint(0, 9999))
-            ocd = find_ocd_modifier(mod.id_data)
+        count = 0
+        for obj in context.selected_objects:
+            mod, ocd = find_modifier(obj), find_ocd_modifier(obj)
+            if mod is not None:
+                set_input(mod, "Seed", random.randint(0, 9999))
             if ocd is not None:
                 set_input(ocd, _OCD_SEED, random.randint(0, 9999))
-        self.report({'INFO'}, f"Reseeded {len(mods)} object(s).")
+            count += bool(mod or ocd)
+        self.report({'INFO'}, f"Reseeded {count} object(s).")
         return {'FINISHED'}
 
 
 class ARANTOOLS_OT_BrickDamageToggleOCD(Operator):
-    """Switch OCD's breakage on or off for every selected Brick Damage object.
-It is its own modifier after Brick Damage (added the first time); off
-disables it in viewport and render, so it costs nothing"""
+    """Switch OCD's breakage on or off for every selected mesh, with or without
+Brick Damage. It is its own modifier (added the first time, after Brick
+Damage if there is one); off disables it in viewport and render, so it
+costs nothing"""
     bl_idname = "arantools.brick_damage_toggle_ocd"
     bl_label = "OCD Breakage"
     bl_options = {'REGISTER', 'UNDO'}
 
     @classmethod
     def poll(cls, context):
-        return bool(_selected_modifiers(context))
+        return bool(_selected_meshes(context))
 
     def execute(self, context):
-        _ensure_groups()
-        mods = _selected_modifiers(context)
+        if group_is_outdated():
+            rebuild_all()
+        objs = _selected_meshes(context)
         # Follow the active object's state so a mixed selection lines up.
         active = context.active_object
-        lead = active if find_modifier(active) else mods[0].id_data
+        lead = active if active in objs else objs[0]
         state = not _ocd_enabled(lead)
-        for mod in mods:
-            obj = mod.id_data
+        for obj in objs:
             if state:
                 _set_ocd_enabled(_ensure_ocd_modifier(obj), True)
             else:
@@ -672,7 +738,7 @@ disables it in viewport and render, so it costs nothing"""
                 if ocd is not None:
                     _set_ocd_enabled(ocd, False)
         self.report({'INFO'}, f"OCD breakage {'on' if state else 'off'} for "
-                              f"{len(mods)} object(s).")
+                              f"{len(objs)} object(s).")
         return {'FINISHED'}
 
 
@@ -697,9 +763,16 @@ groups are lost"""
 
 def draw_ui(layout, context):
     """Add / Reseed / OCD on-off only; every setting lives in the modifiers."""
+    sc = context.scene
+    grid = layout.grid_flow(row_major=True, columns=2, even_columns=True, align=True)
+    for prop, label, _ in _PARTS:
+        grid.prop(sc, prop, text=label)
+
     col = layout.column(align=True)
     col.scale_y = 1.3
-    col.operator("arantools.brick_damage_add", icon='MOD_EXPLODE')
+    has = any(find_modifier(o) for o in context.selected_objects)
+    col.operator("arantools.brick_damage_add", icon='MOD_EXPLODE',
+                 text="Update Brick Damage" if has else "Add Brick Damage")
     row = col.row(align=True)
     row.operator("arantools.brick_damage_reseed", icon='FILE_REFRESH')
     row.operator("arantools.brick_damage_toggle_ocd", icon='MOD_EXPLODE',
@@ -726,8 +799,15 @@ classes = [
 def register():
     for cls in classes:
         bpy.utils.register_class(cls)
+    for prop, label, toggle in _PARTS:
+        setattr(bpy.types.Scene, prop, bpy.props.BoolProperty(
+            name=label, default=True,
+            description=f"Add Brick Damage with its '{toggle}' part switched on"))
 
 
 def unregister():
+    for prop, _, _ in _PARTS:
+        if hasattr(bpy.types.Scene, prop):
+            delattr(bpy.types.Scene, prop)
     for cls in reversed(classes):
         bpy.utils.unregister_class(cls)

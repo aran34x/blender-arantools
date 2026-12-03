@@ -151,6 +151,9 @@ _ATTR_SPEC = [
     # Any vertex whose Z sits below the root vertex's Z is an underground
     # root and the wind UV geonode masks it out (zero amplitude).
     ("is_underground", 'BOOLEAN', 'POINT'),
+    # True on every vertex of a non-trunk branch. The Tubes geonode uses
+    # it to start each child tube at its parent junction.
+    ("has_parent",     'BOOLEAN', 'POINT'),
     # tree_root_z used to be stamped for the wind-mask geonode; the
     # current UV geonode doesn't write wind to vertex color anymore, so
     # this attribute is unused. Kept commented out so re-baking doesn't
@@ -303,13 +306,173 @@ class ARANTOOLS_TreeBranch_Props(bpy.types.PropertyGroup):
                     "taper curves",
         default=1.0, min=0.001, soft_max=10.0,
     )
+    branch_start: bpy.props.FloatProperty(
+        name="Branch Start",
+        description="How thick a branch is where it leaves its parent, as "
+                    "a fraction of the parent's radius at that point. "
+                    "1 = as thick as the parent there",
+        default=0.7, min=0.05, max=1.0, subtype='FACTOR',
+    )
+    # ── Wood generator (tree_wood_gen) ───────────────────────────────
+    wood_sides: bpy.props.IntProperty(
+        name="Sides", description="Number of sides around each branch",
+        default=8, min=3, max=32,
+    )
+    wood_subdiv: bpy.props.IntProperty(
+        name="Smoothness",
+        description="Extra rings between skeleton vertices (curved with "
+                    "Catmull-Rom so bends are round)",
+        default=1, min=0, max=6,
+    )
+    wood_thickness: bpy.props.FloatProperty(
+        name="Thickness", description="Multiplies every branch radius",
+        default=1.0, min=0.01, soft_max=5.0,
+    )
+    wood_weld: bpy.props.BoolProperty(
+        name="Weld Junctions",
+        description="Sit each branch base exactly on its parent's bark "
+                    "(no poke-through, no gap)",
+        default=True,
+    )
+    wood_flare: bpy.props.FloatProperty(
+        name="Flare",
+        description="How much a branch widens where it meets its parent",
+        default=0.35, min=0.0, soft_max=1.5,
+    )
+    wood_flare_length: bpy.props.FloatProperty(
+        name="Weld Distance",
+        description="Length of the weld region (where the branch melts "
+                    "into its parent), in branch radii",
+        default=2.0, min=0.1, soft_max=8.0,
+    )
+    wood_connect: bpy.props.BoolProperty(
+        name="Connect Meshes", description="Merge every branch into its "
+        "parent (boolean union) so the wood is one connected mesh; the "
+        "UV / color encoding is kept per face corner", default=True)
+    wood_weld_smooth: bpy.props.IntProperty(
+        name="Weld Smoothing", description="Smoothing passes on the seam "
+        "where a branch meets its parent (needs Connect Meshes): rounds "
+        "the crease into a fillet", default=3, min=0, max=20)
+    wood_weld_segments: bpy.props.IntProperty(
+        name="Weld Segments", description="Rings in the weld region; more "
+        "= smoother fillet, more polygons", default=4, min=1, max=12)
+    wood_spread_top: bpy.props.FloatProperty(
+        name="Spread Top", description="Stretch the weld footprint along "
+        "the parent towards its tip", default=0.5, min=0.0, soft_max=3.0)
+    wood_spread_bottom: bpy.props.FloatProperty(
+        name="Spread Bottom", description="Stretch the weld footprint "
+        "along the parent towards its base", default=0.25, min=0.0,
+        soft_max=3.0)
+    wood_normal_blend: bpy.props.FloatProperty(
+        name="Normal Blend", description="Bend the normals at the branch "
+        "base to the parent's surface normals so the light has no seam "
+        "(SpeedTree: Light Seam Reduction)", default=0.85, min=0.0,
+        max=1.0, subtype='FACTOR')
+    wood_uv_scale: bpy.props.FloatProperty(
+        name="Bark UV Scale",
+        description="Bark texture repeat along the branch: 1 = one tile "
+                    "per circumference of the branch base",
+        default=1.0, min=0.01, soft_max=10.0,
+    )
+    show_lods: bpy.props.BoolProperty(name="Show LODs", default=False)
+    tree_tab: bpy.props.EnumProperty(
+        name="Tree Tab",
+        items=(('SKELETON', "Skeleton", "", 'BONE_DATA', 0),
+               ('WOOD', "Wood", "", 'MESH_CYLINDER', 1),
+               ('LEAVES', "Leaves", "", 'OUTLINER_OB_POINTCLOUD', 2),
+               ('LODS', "LODs", "", 'MOD_DECIM', 3)),
+        default='SKELETON',
+    )
+    # ── Leaves (tree_leaves_gen; defaults = the old BS_LeafGenerator) ──
+    leaf_debug: bpy.props.EnumProperty(
+        name="Show", description="Show one step of the leaf generator "
+        "instead of the final cards",
+        items=(('FINAL', "Final Cards", "The finished leaf cards"),
+               ('CLUMP_POINTS', "1 Clump Points", "Where clumps sit on the "
+                "volume: normal tick + line to the offset clump centre"),
+               ('CLUMPS', "2 Clumps", "The hemisphere clumps"),
+               ('CARD_POINTS', "3 Card Points", "Clumps + where each card "
+                "is placed (tick along the normal)"),
+               ('CARDS_FLAT', "4 Cards (flat normals)", "Cards without the "
+                "smoothed hemisphere normals"),
+               ('NORMALS', "5 Normals", "Cards + a tick along every "
+                "smoothed normal")),
+        default='FINAL')
+    leaf_clump_seed: bpy.props.IntProperty(name="Seed", default=89)
+    leaf_clump_density: bpy.props.FloatProperty(
+        name="Density", description="Clumps per square metre of the leaf "
+        "volume surface", default=0.031, min=0.0, soft_max=2.0,
+        precision=3)
+    leaf_clump_scale: bpy.props.FloatProperty(
+        name="Scale", description="Clump (hemisphere) radius",
+        default=2.414, min=0.01, soft_max=10.0)
+    leaf_hemisphere_cut: bpy.props.FloatProperty(
+        name="Hemisphere", description="Keep the sphere above this height: "
+        "0 = half dome, 0.6 = small cap, -1 = full sphere",
+        default=0.636, min=-1.0, max=0.99)
+    leaf_clump_size_min: bpy.props.FloatProperty(name="Size Min", default=0.871,
+                                         min=0.0, soft_max=3.0)
+    leaf_clump_size_max: bpy.props.FloatProperty(name="Size Max", default=1.0,
+                                         min=0.0, soft_max=3.0)
+    leaf_clump_depth_min: bpy.props.FloatProperty(
+        name="Depth Min", description="Move along the surface normal "
+        "(negative = into the volume)", default=-3.511, soft_min=-10,
+        soft_max=10)
+    leaf_clump_depth_max: bpy.props.FloatProperty(name="Depth Max", default=0.19,
+                                          soft_min=-10, soft_max=10)
+    leaf_clump_rot_random: bpy.props.FloatProperty(
+        name="Rotation Random", description="Random rotation per clump "
+        "(radians, each axis)", default=0.486, min=0.0, soft_max=3.15)
+    leaf_card_seed: bpy.props.IntProperty(name="Seed", default=89)
+    leaf_card_density: bpy.props.FloatProperty(
+        name="Density", description="Cards per 10 square metres of clump "
+        "surface", default=5.812, min=0.0, soft_max=100.0)
+    leaf_card_scale: bpy.props.FloatProperty(name="Scale", default=2.556, min=0.01,
+                                     soft_max=10.0)
+    leaf_card_scale_min: bpy.props.FloatProperty(name="Scale Min", default=1.012,
+                                         min=0.0, soft_max=3.0)
+    leaf_card_scale_max: bpy.props.FloatProperty(name="Scale Max", default=1.0,
+                                         min=0.0, soft_max=3.0)
+    leaf_card_depth_min: bpy.props.FloatProperty(name="Depth Min", default=-1.134,
+                                         soft_min=-5, soft_max=5)
+    leaf_card_depth_max: bpy.props.FloatProperty(name="Depth Max", default=0.154,
+                                         soft_min=-5, soft_max=5)
+    leaf_card_rot_random: bpy.props.FloatProperty(name="Rotation Random", default=0.673,
+                                          min=0.0, soft_max=3.15)
+    leaf_quads_per_card: bpy.props.IntProperty(
+        name="Quads per Card", description="1 = flat card, 2-3 = crossed "
+        "quads", default=3, min=1, max=3)
+    leaf_card_spread: bpy.props.FloatProperty(
+        name="Spread", description="How far the extra quads turn away "
+        "from the first (1 = 90°)", default=1.0, min=0.0, max=1.0,
+        subtype='FACTOR')
+    leaf_smooth_normals: bpy.props.FloatProperty(
+        name="Smooth Normals", description="Blend card normals toward "
+        "their clump's hemisphere normal", default=0.973, min=0.0,
+        max=1.0, subtype='FACTOR')
+    leaf_connect: bpy.props.BoolProperty(
+        name="Twigs to Clumps", description="Grow a twig from the nearest "
+        "branch to the centre of every clump", default=True)
+    leaf_twig_radius: bpy.props.FloatProperty(name="Twig Radius", default=0.05,
+                                      min=0.001, soft_max=0.5, unit='LENGTH')
+    leaf_twig_wiggle: bpy.props.FloatProperty(name="Wiggle", default=0.5, min=0.0,
+                                      soft_max=3.0, unit='LENGTH')
+    leaf_attach_min: bpy.props.FloatProperty(
+        name="Attach Min", description="Twigs only start on branch parts "
+        "at least this thick (fraction of the trunk radius)",
+        default=0.15, min=0.0, max=1.0, subtype='FACTOR')
+    leaf_attach_max: bpy.props.FloatProperty(
+        name="Attach Max", description="…and at most this thick",
+        default=0.8, min=0.0, max=1.0, subtype='FACTOR')
     preserve_radius: bpy.props.BoolProperty(
         name="Preserve Manual Radius",
         description="Keep existing per-vertex radius values from a previous "
                     "run (anything > 0). Newly added vertices still get the "
                     "computed default. Turn off to let the radius sliders "
                     "fully re-stamp the skeleton",
-        default=True,
+        # Off by default: with it on, changing Trunk Radius or a taper
+        # curve and clicking Recalculate would keep the old radii.
+        default=False,
     )
     preserve_tilt: bpy.props.BoolProperty(
         name="Preserve Manual Tilt",
@@ -322,6 +485,12 @@ class ARANTOOLS_TreeBranch_Props(bpy.types.PropertyGroup):
         description="Show/hide the Base Radius + Taper Curves + Preserve "
                     "options. Collapse this section once you're happy "
                     "with the curves so the panel stays tidy",
+        default=False,
+    )
+    show_advanced: bpy.props.BoolProperty(
+        name="Show Advanced",
+        description="Show node-group rebuild, UV order fix, attribute "
+                    "clean-up and the encoding reference",
         default=False,
     )
 
@@ -471,6 +640,221 @@ until a new root is designated."""
         return {'FINISHED'}
 
 
+def bake_skeleton(obj, props, root_index):
+    """Analyze the skeleton on `obj` (must be in OBJECT mode) from
+    vertex `root_index` and write every attribute in _ATTR_SPEC.
+    Returns a one-line summary. Shared by Setup and Make Tree."""
+    bm = bmesh.new()
+    bm.from_mesh(obj.data)
+    bm.verts.ensure_lookup_table()
+    root = bm.verts[root_index]
+
+    branches = _build_branches(bm, root)
+
+    # Build a (min,max)→edge-index lookup for stamping edge-domain attrs.
+    bm.edges.ensure_lookup_table()
+    edge_lookup = {}
+    for e in bm.edges:
+        a, b = e.verts[0].index, e.verts[1].index
+        edge_lookup[(min(a, b), max(a, b))] = e.index
+
+    def _edge_idx(va, vb):
+        return edge_lookup.get((min(va, vb), max(va, vb)))
+
+    # Per-vertex (POINT) value arrays. Unreachable verts stay at defaults.
+    n_v = len(bm.verts)
+    branch_t       = [0.0]   * n_v
+    radius         = [0.0]   * n_v
+    tilt           = [0.0]   * n_v
+    is_root        = [False] * n_v
+    is_root[root.index] = True
+    branch_base_x  = [0.0]   * n_v
+    branch_base_y  = [0.0]   * n_v
+    branch_base_z  = [0.0]   * n_v
+    branch_top_z   = [0.0]   * n_v
+    parent_junction_x = [0.0] * n_v
+    parent_junction_y = [0.0] * n_v
+    parent_junction_z = [0.0] * n_v
+    # Use the root vertex's Z as the ground threshold — anything strictly
+    # below that is a root/underground vertex and gets wind-masked.
+    root_z = root.co.z
+    is_underground = [bm.verts[i].co.z < root_z for i in range(n_v)]
+    has_parent = [False] * n_v
+
+    # Per-edge (EDGE) value arrays. Edges not part of any branch (loose
+    # or in unreachable components) keep branch_id = -1.
+    n_e = len(bm.edges)
+    edge_branch_id    = [-1]    * n_e
+    edge_branch_depth = [-1]    * n_e
+    edge_is_entry     = [False] * n_e
+
+    # Classify each branch as TRUNK (the root branch itself), ROOT (a
+    # branch that descends below the trunk-base Z, plus all its
+    # descendants), or BRANCH (everything else). Branches are appended
+    # in DFS order so parent's category is always resolved first.
+    for b in branches:
+        if b["parent_id"] == -1:
+            b["category"] = 'TRUNK'
+            continue
+        parent_cat = branches[b["parent_id"]]["category"]
+        if parent_cat == 'ROOT':
+            b["category"] = 'ROOT'
+            continue
+        first_z = bm.verts[b["vert_indices"][0]].co.z
+        b["category"] = 'ROOT' if first_z < root_z else 'BRANCH'
+
+    # Pre-initialize the three taper curves for fast per-vertex lookup.
+    taper_curves = _initialize_taper_curves()
+    category_curve = {
+        'TRUNK':  CURVE_TRUNK,
+        'BRANCH': CURVE_BRANCH,
+        'ROOT':   CURVE_ROOT,
+    }
+
+    # Process branches parent-first (which is the natural DFS order
+    # of the list: parent_id is always < self.id). Each branch reads
+    # its starting radius from the parent's already-filled radius at
+    # the junction vertex, so radii are continuous across branchings.
+    max_depth = 0
+    for b in branches:
+        verts_in_branch = b["vert_indices"]
+        count = len(verts_in_branch)
+        cat   = b["category"]
+        max_depth = max(max_depth, b["depth"])
+
+        if b["parent_id"] == -1:
+            # Root of the walk = trunk. Starts at the configured base.
+            start_r = props.base_radius
+        else:
+            # Inherit from the parent's radius at the junction vertex
+            # — already computed since we iterate parent-first.
+            start_r = radius[b["entry_vert_idx"]] * props.branch_start
+
+        # Per-branch pivot: the X/Y/Z of the branch's FIRST vertex
+        # (vert_indices[0]). On the skeleton this is the root vertex
+        # for the trunk and the first non-junction vertex for child
+        # branches. After Mesh→Curve→Mesh this point becomes the
+        # CENTER of each tube's bottom cross-section ring — which is
+        # what the SpeedTree-style shader expects as the per-branch
+        # pivot (verified by inspecting the reference asset's UVs).
+        first_v = bm.verts[verts_in_branch[0]]
+        base_x = first_v.co.x
+        base_y = first_v.co.y
+        base_z = first_v.co.z
+        b_min_z = base_z   # legacy alias — pivot Z is branch start Z
+        b_max_z = max(bm.verts[vi].co.z for vi in verts_in_branch)
+
+        # Parent junction position — the parent-side endpoint of the
+        # bridge edge that was deleted to disconnect this branch from
+        # its parent. For the trunk (entry_vert_idx == -1) we leave
+        # this at (0, 0, 0) since there's no parent.
+        if b["entry_vert_idx"] >= 0:
+            pj_v = bm.verts[b["entry_vert_idx"]]
+            pj_x, pj_y, pj_z = pj_v.co.x, pj_v.co.y, pj_v.co.z
+        else:
+            pj_x = pj_y = pj_z = 0.0
+
+        for i, vi in enumerate(verts_in_branch):
+            t = i / max(1, count - 1)
+            # Per-VERTEX curve selection: any vertex below root_z
+            # uses the Root curve, regardless of which branch it sits
+            # in. This handles a trunk whose base dips underground.
+            v_z = bm.verts[vi].co.z
+            if v_z < root_z or cat == 'ROOT':
+                curve_label = CURVE_ROOT
+            elif cat == 'TRUNK':
+                curve_label = CURVE_TRUNK
+            else:
+                curve_label = CURVE_BRANCH
+            multiplier = _eval_taper(taper_curves, curve_label, t)
+            branch_t[vi]      = t
+            radius[vi]        = start_r * max(0.0, multiplier)
+            tilt[vi]          = 0.0
+            branch_base_x[vi] = base_x
+            branch_base_y[vi] = base_y
+            branch_base_z[vi] = b_min_z
+            branch_top_z[vi]  = b_max_z
+            parent_junction_x[vi] = pj_x
+            parent_junction_y[vi] = pj_y
+            parent_junction_z[vi] = pj_z
+            has_parent[vi] = b["parent_id"] != -1
+
+        # Internal edges: consecutive verts inside this branch.
+        for i in range(count - 1):
+            ei = _edge_idx(verts_in_branch[i], verts_in_branch[i + 1])
+            if ei is not None:
+                edge_branch_id[ei]    = b["id"]
+                edge_branch_depth[ei] = b["depth"]
+
+        # Bridge edge: parent's junction vert → this branch's first vert.
+        # Belongs to the child branch and is flagged so geonodes can cut.
+        if b["entry_vert_idx"] >= 0:
+            ei = _edge_idx(b["entry_vert_idx"], verts_in_branch[0])
+            if ei is not None:
+                edge_branch_id[ei]    = b["id"]
+                edge_branch_depth[ei] = b["depth"]
+                edge_is_entry[ei]     = True
+
+    bm.free()
+
+    mesh = obj.data
+
+    # Overlay manually-edited values from the previous bake before we
+    # stamp the computed arrays back. Radius uses a > 0 sentinel since
+    # 0 is meaningless (and what Blender fills for newly added verts);
+    # tilt has no sentinel so we preserve every existing entry.
+    if props.preserve_radius:
+        old = mesh.attributes.get("radius")
+        if (old is not None and old.domain == 'POINT'
+                and old.data_type == 'FLOAT'):
+            for i in range(min(len(old.data), n_v)):
+                v = old.data[i].value
+                if v > 0.0:
+                    radius[i] = v
+    if props.preserve_tilt:
+        old = mesh.attributes.get("tilt")
+        if (old is not None and old.domain == 'POINT'
+                and old.data_type == 'FLOAT'):
+            for i in range(min(len(old.data), n_v)):
+                tilt[i] = old.data[i].value
+
+    values_map = {
+        "branch_id":       edge_branch_id,
+        "branch_depth":    edge_branch_depth,
+        "is_branch_entry": edge_is_entry,
+        "branch_t":        branch_t,
+        "radius":          radius,
+        "tilt":            tilt,
+        "is_root":         is_root,
+        "branch_base_x":   branch_base_x,
+        "branch_base_y":   branch_base_y,
+        "branch_base_z":   branch_base_z,
+        "branch_top_z":    branch_top_z,
+        "parent_junction_x": parent_junction_x,
+        "parent_junction_y": parent_junction_y,
+        "parent_junction_z": parent_junction_z,
+        "is_underground":  is_underground,
+        "has_parent":      has_parent,
+    }
+    for name, dtype, domain in _ATTR_SPEC:
+        attr = _ensure_attribute(mesh, name, dtype, domain)
+        vals = values_map[name]
+        for i, v in enumerate(vals):
+            attr.data[i].value = v
+
+
+    unreachable_edges = sum(1 for bid in edge_branch_id if bid < 0)
+    n_trunk  = sum(1 for b in branches if b["category"] == 'TRUNK')
+    n_branch = sum(1 for b in branches if b["category"] == 'BRANCH')
+    n_root   = sum(1 for b in branches if b["category"] == 'ROOT')
+    msg = (f"Analyzed: {n_trunk} trunk + {n_branch} branch(es) + "
+           f"{n_root} root(s), max depth {max_depth}.")
+    if unreachable_edges:
+        msg += f" {unreachable_edges} edge(s) unreachable from root."
+    mesh.update()
+    return msg
+
+
 class ARANTOOLS_OT_TreeSetupBranchSkeleton(Operator):
     """Walk the skeleton from the stored root vertex, partition it into
 branches (continuation chosen by smallest direction change at junctions;
@@ -492,229 +876,25 @@ reads the current selection. Run again after edits to re-analyze."""
     def execute(self, context):
         obj = context.active_object
         props = context.scene.arantools_tree_branch
-        bm = bmesh.from_edit_mesh(obj.data)
-        bm.verts.ensure_lookup_table()
-
         # The root is stored on the mesh as a single integer (custom prop
-        # ROOT_VERT_KEY). We NEVER infer it from the current selection —
-        # the artist designates it once via "Set Root From Selection", and
-        # Setup just looks it up. If unset or out of range, refuse to run.
+        # ROOT_VERT_KEY). We NEVER infer it from the current selection.
         stored = get_root_vert_index(obj.data)
         if stored is None:
             self.report({'ERROR'},
                         "No root vertex set. Select one and click "
                         "'Set Root From Selection'.")
             return {'CANCELLED'}
-        if not (0 <= stored < len(bm.verts)):
-            self.report({'ERROR'},
-                        f"Stored root index {stored} is out of range "
-                        f"(mesh has {len(bm.verts)} verts). Re-set the root.")
-            return {'CANCELLED'}
-        root = bm.verts[stored]
-
-        branches = _build_branches(bm, root)
-
-        # Build a (min,max)→edge-index lookup for stamping edge-domain attrs.
-        bm.edges.ensure_lookup_table()
-        edge_lookup = {}
-        for e in bm.edges:
-            a, b = e.verts[0].index, e.verts[1].index
-            edge_lookup[(min(a, b), max(a, b))] = e.index
-
-        def _edge_idx(va, vb):
-            return edge_lookup.get((min(va, vb), max(va, vb)))
-
-        # Per-vertex (POINT) value arrays. Unreachable verts stay at defaults.
-        n_v = len(bm.verts)
-        branch_t       = [0.0]   * n_v
-        radius         = [0.0]   * n_v
-        tilt           = [0.0]   * n_v
-        is_root        = [False] * n_v
-        is_root[root.index] = True
-        branch_base_x  = [0.0]   * n_v
-        branch_base_y  = [0.0]   * n_v
-        branch_base_z  = [0.0]   * n_v
-        branch_top_z   = [0.0]   * n_v
-        parent_junction_x = [0.0] * n_v
-        parent_junction_y = [0.0] * n_v
-        parent_junction_z = [0.0] * n_v
-        # Use the root vertex's Z as the ground threshold — anything strictly
-        # below that is a root/underground vertex and gets wind-masked.
-        root_z = root.co.z
-        is_underground = [bm.verts[i].co.z < root_z for i in range(n_v)]
-
-        # Per-edge (EDGE) value arrays. Edges not part of any branch (loose
-        # or in unreachable components) keep branch_id = -1.
-        n_e = len(bm.edges)
-        edge_branch_id    = [-1]    * n_e
-        edge_branch_depth = [-1]    * n_e
-        edge_is_entry     = [False] * n_e
-
-        # Classify each branch as TRUNK (the root branch itself), ROOT (a
-        # branch that descends below the trunk-base Z, plus all its
-        # descendants), or BRANCH (everything else). Branches are appended
-        # in DFS order so parent's category is always resolved first.
-        for b in branches:
-            if b["parent_id"] == -1:
-                b["category"] = 'TRUNK'
-                continue
-            parent_cat = branches[b["parent_id"]]["category"]
-            if parent_cat == 'ROOT':
-                b["category"] = 'ROOT'
-                continue
-            first_z = bm.verts[b["vert_indices"][0]].co.z
-            b["category"] = 'ROOT' if first_z < root_z else 'BRANCH'
-
-        # Pre-initialize the three taper curves for fast per-vertex lookup.
-        taper_curves = _initialize_taper_curves()
-        category_curve = {
-            'TRUNK':  CURVE_TRUNK,
-            'BRANCH': CURVE_BRANCH,
-            'ROOT':   CURVE_ROOT,
-        }
-
-        # Process branches parent-first (which is the natural DFS order
-        # of the list: parent_id is always < self.id). Each branch reads
-        # its starting radius from the parent's already-filled radius at
-        # the junction vertex, so radii are continuous across branchings.
-        max_depth = 0
-        for b in branches:
-            verts_in_branch = b["vert_indices"]
-            count = len(verts_in_branch)
-            cat   = b["category"]
-            max_depth = max(max_depth, b["depth"])
-
-            if b["parent_id"] == -1:
-                # Root of the walk = trunk. Starts at the configured base.
-                start_r = props.base_radius
-            else:
-                # Inherit from the parent's radius at the junction vertex
-                # — already computed since we iterate parent-first.
-                start_r = radius[b["entry_vert_idx"]]
-
-            # Per-branch pivot: the X/Y/Z of the branch's FIRST vertex
-            # (vert_indices[0]). On the skeleton this is the root vertex
-            # for the trunk and the first non-junction vertex for child
-            # branches. After Mesh→Curve→Mesh this point becomes the
-            # CENTER of each tube's bottom cross-section ring — which is
-            # what the SpeedTree-style shader expects as the per-branch
-            # pivot (verified by inspecting the reference asset's UVs).
-            first_v = bm.verts[verts_in_branch[0]]
-            base_x = first_v.co.x
-            base_y = first_v.co.y
-            base_z = first_v.co.z
-            b_min_z = base_z   # legacy alias — pivot Z is branch start Z
-            b_max_z = max(bm.verts[vi].co.z for vi in verts_in_branch)
-
-            # Parent junction position — the parent-side endpoint of the
-            # bridge edge that was deleted to disconnect this branch from
-            # its parent. For the trunk (entry_vert_idx == -1) we leave
-            # this at (0, 0, 0) since there's no parent.
-            if b["entry_vert_idx"] >= 0:
-                pj_v = bm.verts[b["entry_vert_idx"]]
-                pj_x, pj_y, pj_z = pj_v.co.x, pj_v.co.y, pj_v.co.z
-            else:
-                pj_x = pj_y = pj_z = 0.0
-
-            for i, vi in enumerate(verts_in_branch):
-                t = i / max(1, count - 1)
-                # Per-VERTEX curve selection: any vertex below root_z
-                # uses the Root curve, regardless of which branch it sits
-                # in. This handles a trunk whose base dips underground.
-                v_z = bm.verts[vi].co.z
-                if v_z < root_z or cat == 'ROOT':
-                    curve_label = CURVE_ROOT
-                elif cat == 'TRUNK':
-                    curve_label = CURVE_TRUNK
-                else:
-                    curve_label = CURVE_BRANCH
-                multiplier = _eval_taper(taper_curves, curve_label, t)
-                branch_t[vi]      = t
-                radius[vi]        = start_r * max(0.0, multiplier)
-                tilt[vi]          = 0.0
-                branch_base_x[vi] = base_x
-                branch_base_y[vi] = base_y
-                branch_base_z[vi] = b_min_z
-                branch_top_z[vi]  = b_max_z
-                parent_junction_x[vi] = pj_x
-                parent_junction_y[vi] = pj_y
-                parent_junction_z[vi] = pj_z
-
-            # Internal edges: consecutive verts inside this branch.
-            for i in range(count - 1):
-                ei = _edge_idx(verts_in_branch[i], verts_in_branch[i + 1])
-                if ei is not None:
-                    edge_branch_id[ei]    = b["id"]
-                    edge_branch_depth[ei] = b["depth"]
-
-            # Bridge edge: parent's junction vert → this branch's first vert.
-            # Belongs to the child branch and is flagged so geonodes can cut.
-            if b["entry_vert_idx"] >= 0:
-                ei = _edge_idx(b["entry_vert_idx"], verts_in_branch[0])
-                if ei is not None:
-                    edge_branch_id[ei]    = b["id"]
-                    edge_branch_depth[ei] = b["depth"]
-                    edge_is_entry[ei]     = True
-
-        # mesh.attributes is on the object data; safest to write from
-        # Object Mode so bmesh and mesh-data stay in sync.
-        bmesh.update_edit_mesh(obj.data)
         bpy.ops.object.mode_set(mode='OBJECT')
-
-        mesh = obj.data
-
-        # Overlay manually-edited values from the previous bake before we
-        # stamp the computed arrays back. Radius uses a > 0 sentinel since
-        # 0 is meaningless (and what Blender fills for newly added verts);
-        # tilt has no sentinel so we preserve every existing entry.
-        if props.preserve_radius:
-            old = mesh.attributes.get("radius")
-            if (old is not None and old.domain == 'POINT'
-                    and old.data_type == 'FLOAT'):
-                for i in range(min(len(old.data), n_v)):
-                    v = old.data[i].value
-                    if v > 0.0:
-                        radius[i] = v
-        if props.preserve_tilt:
-            old = mesh.attributes.get("tilt")
-            if (old is not None and old.domain == 'POINT'
-                    and old.data_type == 'FLOAT'):
-                for i in range(min(len(old.data), n_v)):
-                    tilt[i] = old.data[i].value
-
-        values_map = {
-            "branch_id":       edge_branch_id,
-            "branch_depth":    edge_branch_depth,
-            "is_branch_entry": edge_is_entry,
-            "branch_t":        branch_t,
-            "radius":          radius,
-            "tilt":            tilt,
-            "is_root":         is_root,
-            "branch_base_x":   branch_base_x,
-            "branch_base_y":   branch_base_y,
-            "branch_base_z":   branch_base_z,
-            "branch_top_z":    branch_top_z,
-            "parent_junction_x": parent_junction_x,
-            "parent_junction_y": parent_junction_y,
-            "parent_junction_z": parent_junction_z,
-            "is_underground":  is_underground,
-        }
-        for name, dtype, domain in _ATTR_SPEC:
-            attr = _ensure_attribute(mesh, name, dtype, domain)
-            vals = values_map[name]
-            for i, v in enumerate(vals):
-                attr.data[i].value = v
-
-        bpy.ops.object.mode_set(mode='EDIT')
-
-        unreachable_edges = sum(1 for bid in edge_branch_id if bid < 0)
-        n_trunk  = sum(1 for b in branches if b["category"] == 'TRUNK')
-        n_branch = sum(1 for b in branches if b["category"] == 'BRANCH')
-        n_root   = sum(1 for b in branches if b["category"] == 'ROOT')
-        msg = (f"Analyzed: {n_trunk} trunk + {n_branch} branch(es) + "
-               f"{n_root} root(s), max depth {max_depth}.")
-        if unreachable_edges:
-            msg += f" {unreachable_edges} edge(s) unreachable from root."
+        try:
+            if not (0 <= stored < len(obj.data.vertices)):
+                self.report({'ERROR'},
+                            f"Stored root index {stored} is out of range "
+                            f"(mesh has {len(obj.data.vertices)} verts). "
+                            "Re-set the root.")
+                return {'CANCELLED'}
+            msg = bake_skeleton(obj, props, stored)
+        finally:
+            bpy.ops.object.mode_set(mode='EDIT')
         self.report({'INFO'}, msg)
         return {'FINISHED'}
 

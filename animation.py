@@ -1670,6 +1670,10 @@ and move the last keyframe to (Last Frame + 1)."""
         scene = context.scene
         
         duration = scene.arantools_fix_loop_duration
+        if duration <= 0:
+            # the scene range, every frame its own pose: 0-24 = 25 frames,
+            # the last key lands one frame after frame_end (= frame_start)
+            duration = scene.frame_end - scene.frame_start + 1
         
         fixed_count = 0
         
@@ -1847,8 +1851,10 @@ def register():
 
     bpy.types.Scene.arantools_fix_loop_duration = bpy.props.FloatProperty(
         name='Loop Duration',
-        description='Duration of the loop (distance between first and last keyframe)',
-        default=24.0)
+        description='Distance between the first and the last keyframe. 0 = the '
+                    'scene range with every frame its own pose (0-24 = 25), so '
+                    'the loop does not hold on the last frame',
+        default=0.0, min=0.0)
 
 
 def unregister():

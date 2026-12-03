@@ -1,0 +1,3196 @@
+"""Cycle Tool: build and check looping animation cycles (runs, walks, idles).
+
+The loop is the scene range: every frame from frame_start to frame_end is
+its own pose and the loop wraps right after frame_end (0-24 = 25 frames,
+frame 25 = frame 0), so nothing holds at the loop point.
+
+Everything written here follows the hand-keyed style of the bird's Run_24:
+few keys per channel, a Cycles modifier on every curve, auto-clamped
+handles, and overlap made by sliding a bone's keys in time.
+
+- Swing: capture pose A, pose B, and key A-B-A (once or twice per loop)
+  with a frame offset.
+- Offset / Cascade: slide the selected bones' keys in time (cascade adds the
+  offset once per hierarchy level: spine, neck, head ...).
+- Mirror Half Cycle: copy the selected bones onto the other side, mirrored
+  and half a loop later.
+- Feet: plan both IK feet from a few numbers. The planted part is a straight
+  line at constant speed (no sliding), the foot peels off its toe tip, the
+  hips bounce with the steps and are lowered until no knee locks straight.
+- Check: loop length mismatches, seam pops, planted-foot sliding, locked
+  knees and knee snaps. Fix Loop Problems rescales curves to the loop and
+  closes seams. Clean Flat Keys removes curves that never move.
+
+Feet are planned in armature space and converted to each controller's local
+channels by measuring the controller (nudge each channel, see where the bone
+goes), so any controller orientation works. The rest pose is the planted
+pose: feet flat on the ground under the hips.
+"""
+
+import math
+
+import bpy
+from bpy.types import Operator, PropertyGroup
+from bpy.props import (BoolProperty, EnumProperty, FloatProperty, IntProperty,
+                       PointerProperty, StringProperty)
+from mathutils import Euler, Matrix, Quaternion, Vector
+
+from .animation import _iter_action_fcurves, _find_action_fcurve
+from . import mirror_anim
+
+_TRANSFORM_PROPS = ('location', 'rotation_euler', 'rotation_quaternion',
+                    'rotation_axis_angle', 'scale')
+_DEFAULTS = {'location': (0, 0, 0), 'rotation_euler': (0, 0, 0),
+             'rotation_quaternion': (1, 0, 0, 0), 'rotation_axis_angle': (0, 0, 1, 0),
+             'scale': (1, 1, 1)}
+_POSE_A_KEY = "arantools_cycle_pose_a"
+
+# Auto-Rig Pro bone names, per side suffix.
+_ARP_TOE_PIVOT = "toes_end"
+_ARP_THIGH = "thigh_ik"
+_ARP_SHIN = "leg_ik"
+
+# Fit to Leg Reach keeps hip-to-ankle under this share of the leg length.
+# Near full extension IK knees swing fast for tiny target moves (snaps), so
+# leave some bend.
+_REACH_MARGIN = 0.94
+
+_FORWARD = {
+    'NEG_Y': Vector((0, -1, 0)), 'POS_Y': Vector((0, 1, 0)),
+    'NEG_X': Vector((-1, 0, 0)), 'POS_X': Vector((1, 0, 0)),
+}
+
+# Last Check report per scene: list of (icon, text). Read by the panel only.
+_REPORT = {}
+# Last Apply to Character result per scene: (level, text).
+APPLY_MSG = {}
+
+
+def _tag_redraw(context):
+    for win in context.window_manager.windows:
+        for area in win.screen.areas:
+            if area.type in {'VIEW_3D', 'PROPERTIES'}:
+                area.tag_redraw()
+
+
+# ============================================================================
+# Small helpers
+# ============================================================================
+
+AIR_RUN = 0.01          # Time on Ground below this = Air Run
+
+
+def is_air_run(p):
+    return p.contact < AIR_RUN
+
+
+def speed_text(p, fps):
+    if is_air_run(p):
+        return "air run (no plant)"
+    return f"{p.contact_length / max(p.contact_frames, 1e-6) * fps:.2f} m/s"
+
+
+def loop_range(scene):
+    """(start frame, loop length in frames).
+
+    Every frame of the scene range is its own pose and the loop wraps to
+    frame_start right AFTER frame_end: 0-24 is a 25-frame loop and frame 25
+    equals frame 0. (Counting frame_end as a copy of frame_start would play
+    that pose twice in a row: a hold at the loop point.)"""
+    return scene.frame_start, max(1, scene.frame_end - scene.frame_start + 1)
+
+
+def _rig(context):
+    ob = context.active_object
+    if ob is None or ob.type != 'ARMATURE':
+        return None
+    return ob
+
+
+def _action(ob, create=False, write=None):
+    """The armature's action. create=True makes one if missing; writing
+    (create=True or write=True) first saves a backup copy of the action the
+    first time the Cycle Tool changes it."""
+    ad = ob.animation_data
+    if ad is None:
+        if not create:
+            return None
+        ad = ob.animation_data_create()
+    if ad.action is None and create:
+        from .animation import _assign_action
+        _assign_action(ob, bpy.data.actions.new(ob.name + "_Cycle"))
+    if ad.action is not None and (write or (write is None and create)):
+        _backup(ad.action)
+    return ad.action
+
+
+_BACKUP_KEY = "arantools_cycle_backup"
+_IS_BACKUP_KEY = "arantools_cycle_is_backup"
+
+
+def _backup(action):
+    """Keep an untouched copy (<name>_before_cycle, fake user) of an action
+    the first time the Cycle Tool writes to it."""
+    if action.get(_IS_BACKUP_KEY) or action.get(_BACKUP_KEY) is not None:
+        return
+    if not any(True for _ in _iter_action_fcurves(action)):
+        return                                    # nothing to keep
+    b = action.copy()
+    b.name = action.name + "_before_cycle"
+    b.use_fake_user = True
+    b[_IS_BACKUP_KEY] = True
+    action[_BACKUP_KEY] = b
+
+
+def backup_of(action):
+    b = action.get(_BACKUP_KEY) if action is not None else None
+    return b if isinstance(b, bpy.types.Action) else None
+
+
+class ARANTOOLS_OT_CycleRestore(Operator):
+    """Put back the action as it was before the Cycle Tool first changed it.
+The changed version is kept as <name>_cycle (fake user) so you can compare"""
+    bl_idname = "arantools.cycle_restore"
+    bl_label = "Restore Original"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        ob = context.active_object
+        return (ob is not None and ob.type == 'ARMATURE'
+                and backup_of(_action(ob)) is not None)
+
+    def execute(self, context):
+        from .animation import _assign_action
+        ob = context.active_object
+        p = context.scene.arantools_cycle
+        if p.update_character:
+            with suspended():
+                p.update_character = False   # don't re-key the restored action
+        cur = _action(ob)
+        b = backup_of(cur)
+        name = cur.name
+        cur.name = name + "_cycle"
+        cur.use_fake_user = True
+        new = b.copy()
+        new.name = name
+        new.use_fake_user = True
+        if _IS_BACKUP_KEY in new.keys():
+            del new[_IS_BACKUP_KEY]
+        new[_BACKUP_KEY] = b
+        _assign_action(ob, new)
+        CHAR_CACHE.pop(ob.name, None)
+        context.view_layer.update()
+        self.report({'INFO'}, f"Restored '{name}'. The Cycle Tool version is '{cur.name}'.")
+        refresh(context)
+        return {'FINISHED'}
+
+
+def _bone_path(bone_name, prop):
+    return f'pose.bones["{bone_name}"].{prop}'
+
+
+def _ensure_fcurve(ob, action, bone_name, prop, index):
+    path = _bone_path(bone_name, prop)
+    fc = _find_action_fcurve(action, path, index)
+    if fc is not None:
+        return fc
+    ensure = getattr(action, 'fcurve_ensure_for_datablock', None)
+    if ensure is not None:
+        try:
+            return ensure(ob, path, index=index, group_name=bone_name)
+        except Exception:
+            pass
+    return mirror_anim._target_fcurve(ob, action, bone_name, prop, index)
+
+
+def _ensure_cycles(fc):
+    if not any(m.type == 'CYCLES' for m in fc.modifiers):
+        fc.modifiers.new('CYCLES')
+
+
+def _has_cycles(fc):
+    return any(m.type == 'CYCLES' and not m.mute for m in fc.modifiers)
+
+
+def _write_keys(fc, keys):
+    """Replace every key of `fc`. keys: [(frame, value, interpolation)].
+    Handles are auto-clamped; the Cycles modifier makes them loop-aware."""
+    kp = fc.keyframe_points
+    for k in reversed(list(kp)):
+        kp.remove(k, fast=True)
+    keys = sorted(keys, key=lambda k: k[0])
+    kp.add(len(keys))
+    for p, (f, v, interp) in zip(kp, keys):
+        p.co = (f, v)
+        p.interpolation = interp
+        p.handle_left_type = 'AUTO_CLAMPED'
+        p.handle_right_type = 'AUTO_CLAMPED'
+    _ensure_cycles(fc)
+    fc.update()
+
+
+def _shift_curve(fc, df):
+    for k in fc.keyframe_points:
+        k.co.x += df
+        k.handle_left.x += df
+        k.handle_right.x += df
+    fc.update()
+
+
+def _rot_prop(pb):
+    if pb.rotation_mode == 'QUATERNION':
+        return 'rotation_quaternion'
+    if pb.rotation_mode == 'AXIS_ANGLE':
+        return 'rotation_axis_angle'
+    return 'rotation_euler'
+
+
+def _bone_channels(pb):
+    """{prop: [values]} of the bone's local transform channels."""
+    rp = _rot_prop(pb)
+    return {'location': list(pb.location), rp: list(getattr(pb, rp)),
+            'scale': list(pb.scale)}
+
+
+def _bone_curves(action, bone_names):
+    """[(fcurve, bone name, prop)] for transform curves of the given bones."""
+    out = []
+    for fc in _iter_action_fcurves(action):
+        m = mirror_anim._PATH_RE.match(fc.data_path)
+        if m and m.group(1) in bone_names and m.group(2) in _TRANSFORM_PROPS:
+            out.append((fc, m.group(1), m.group(2)))
+    return out
+
+
+def _frame_ranges(frames):
+    """[3, 4, 5, 9] -> '3-5, 9'."""
+    frames = sorted(set(int(f) for f in frames))
+    if not frames:
+        return ""
+    parts, a, b = [], frames[0], frames[0]
+    for f in frames[1:]:
+        if f == b + 1:
+            b = f
+            continue
+        parts.append(f"{a}" if a == b else f"{a}-{b}")
+        a = b = f
+    parts.append(f"{a}" if a == b else f"{a}-{b}")
+    return ", ".join(parts)
+
+
+def _side_suffix(name):
+    flipped = bpy.utils.flip_name(name)
+    if flipped == name:
+        return None
+    # The suffix is the part that changed (".l", "_L", ".Left" ...).
+    i = 0
+    while i < len(name) and i < len(flipped) and name[i] == flipped[i]:
+        i += 1
+    return name[i - 1:] if i and name[i - 1] in "._-" else name[i:]
+
+
+def _arp_bone(ob, base, foot_name):
+    suf = _side_suffix(foot_name)
+    if suf is None:
+        return None
+    pb = ob.pose.bones.get(base + suf)
+    return pb
+
+
+# ============================================================================
+# Settings
+# ============================================================================
+
+def _upd(self, context):
+    _on_param(self, context)        # defined further down (Live)
+
+
+class ARANTOOLS_CycleProps(PropertyGroup):
+    # Timing is stored as fractions; the code works in frames through these
+    # read-only values (the loop length comes from the scene range).
+    @property
+    def _L(self):
+        return loop_range(self.id_data)[1]
+
+    @property
+    def swing_offset(self):
+        return self.swing_phase * self._L
+
+    @property
+    def offset_frames(self):
+        return self.offset_amount * self._L
+
+    @property
+    def contact_start(self):
+        return self.land_at * self._L
+
+    @property
+    def contact_frames(self):
+        return self.contact * self._L
+
+    @property
+    def toe_off_frames(self):
+        return self.toe_off * self.contact_frames
+
+    @property
+    def swing_frames(self):
+        return self._L - self.contact_frames
+
+    @property
+    def reach_frames(self):
+        return self.reach * self.swing_frames
+
+    @property
+    def bounce_delay(self):
+        return self.bounce_shift * self._L
+
+    @property
+    def fold_frames(self):
+        return self.fold * self.swing_frames
+
+    @property
+    def open_frames(self):
+        return self.open * self.swing_frames
+
+    @property
+    def bob_phase(self):
+        return self.bob_timing * self._L
+
+    @property
+    def bob_delay(self):
+        return self.bob_lag * self._L
+
+    @property
+    def tail_phase(self):
+        return self.tail_timing * self._L
+
+    @property
+    def tail_delay(self):
+        return self.tail_lag * self._L
+
+    # --- Swing -------------------------------------------------------------
+    swings: IntProperty(
+        name="Swings per Loop", default=1, min=1, max=8,
+        description="How many times the bone goes A -> B -> A in one loop. "
+                    "1 for arms, spine, head; 2 for the hip bounce (one per step)")
+    swing_phase: FloatProperty(
+        name="Pose A At", default=0.0, soft_min=-0.5, soft_max=0.5, subtype='FACTOR',
+        description="Where in the loop pose A is keyed (fraction of the loop). "
+                    "Positive = later (follows), negative = earlier (leads)")
+
+    # --- Offset ------------------------------------------------------------
+    offset_amount: FloatProperty(
+        name="Shift By", default=2 / 24, soft_min=-0.5, soft_max=0.5, subtype='FACTOR',
+        description="How far Earlier / Later slide the selected bones' keys "
+                    "in time (part of the loop: 0.08 = 2 frames of 24)")
+    cascade: BoolProperty(
+        name="Cascade Down Chain", default=True,
+        description="Each hierarchy level of the selection gets one more step "
+                    "of offset (spine 0, neck 1x, head 2x ...)")
+
+    # --- Feet --------------------------------------------------------------
+    foot_l: StringProperty(
+        update=_upd,name="Left Foot Control", default="c_foot_ik.l",
+                           description="Left IK foot controller")
+    foot_r: StringProperty(
+        update=_upd,name="Right Foot Control", default="c_foot_ik.r",
+                           description="Right IK foot controller")
+    forward: EnumProperty(
+        update=_upd,
+        name="Character Faces", default='NEG_Y',
+        items=[('NEG_Y', "-Y", "Character faces -Y (Auto-Rig Pro default)"),
+               ('POS_Y', "+Y", ""), ('NEG_X', "-X", ""), ('POS_X', "+X", "")],
+        description="Direction the character faces, in armature space")
+    land_at: FloatProperty(
+        update=_upd,
+        name="Left Foot Down At", default=0.0, min=0.0, max=1.0, subtype='FACTOR',
+        description="Where in the loop the left foot lands (fraction of the "
+                    "loop). The right foot lands half a loop later")
+    contact: FloatProperty(
+        update=_upd,
+        name="Time on Ground", default=0.25, min=0.0, max=0.8, subtype='FACTOR',
+        description="How much of the loop each foot touches the ground, "
+                    "toe-off included. 0 = Air Run: the feet circle smoothly "
+                    "without planting (cartoon run). Running: 0.15-0.25; "
+                    "walking: more than 0.5")
+    contact_length: FloatProperty(
+        update=_upd,
+        name="Step Length", default=0.2, min=0.0, soft_max=1.0,
+        subtype='DISTANCE', unit='LENGTH',
+        description="How far the foot travels backward while it touches the "
+                    "ground. With Contact Frames this sets the run speed")
+    center_pull: FloatProperty(
+        update=_upd,
+        name="Feet Toward Center", default=0.0, min=0.0, max=1.0, subtype='FACTOR',
+        description="Where the feet land sideways: 0 = their normal width, "
+                    "1 = both on the center line, one in front of the other")
+    contact_offset: FloatProperty(
+        update=_upd,
+        name="Feet Forward / Back", default=0.0, soft_min=-0.2, soft_max=0.2,
+        subtype='DISTANCE', unit='LENGTH',
+        description="Move where the feet touch the ground forward (+) or "
+                    "back (-). 0 = the contact is centred under the hips")
+    step_width: FloatProperty(
+        update=_upd,
+        name="Step Width", default=0.0, soft_min=-0.1, soft_max=0.1,
+        subtype='DISTANCE', unit='LENGTH',
+        description="Move both feet outward (+) or toward the middle (-) "
+                    "from their rest position")
+    toe_off: FloatProperty(
+        update=_upd,
+        name="Heel Rise Time", default=1 / 3, min=0.05, max=0.6, subtype='FACTOR',
+        description="Last part of the contact (fraction of the contact) where "
+                    "the heel lifts and the foot peels off its toe tip")
+    toe_off_angle: FloatProperty(
+        update=_upd,
+        name="Heel Rise Angle", default=math.radians(35), soft_min=0,
+        soft_max=math.radians(90), subtype='ANGLE',
+        description="Heel lift at the end of the peel (the toe tip stays on "
+                    "the ground)")
+    lift_height: FloatProperty(
+        update=_upd,
+        name="Foot Lift", default=0.08, min=0.0, soft_max=0.5,
+        subtype='DISTANCE', unit='LENGTH',
+        description="How high the foot comes up behind the body")
+    lift_at: FloatProperty(
+        update=_upd,
+        name="Highest At", default=0.35, min=0.05, max=0.9, subtype='FACTOR',
+        description="Where in the swing the foot is highest (0 = right after "
+                    "toe-off, 1 = landing)")
+    curl_angle: FloatProperty(
+        update=_upd,
+        name="Toe Curl in Air", default=math.radians(70), soft_min=0,
+        soft_max=math.radians(150), subtype='ANGLE',
+        description="Toes-down pitch at the lift peak (birds tuck the foot)")
+    reach_angle: FloatProperty(
+        update=_upd,
+        name="Toes Up Before Landing", default=math.radians(15), soft_min=0,
+        soft_max=math.radians(60), subtype='ANGLE',
+        description="Toes-up pitch just before landing")
+    reach: FloatProperty(
+        update=_upd,
+        name="Reach Time", default=2 / 18, min=0.02, max=0.4, subtype='FACTOR',
+        description="Last part of the swing (fraction of the time in the air) "
+                    "where the foot is fully reached forward before landing")
+    reach_overshoot: FloatProperty(
+        update=_upd,
+        name="Reach Past Landing", default=0.15, min=0.0, soft_max=0.5,
+        subtype='FACTOR',
+        description="How far past the landing spot the foot reaches (x "
+                    "Contact Length). Makes the foot already move backward "
+                    "when it lands instead of stopping dead")
+
+    # --- Hips --------------------------------------------------------------
+    bounce: BoolProperty(
+        update=_upd,
+        name="Hip Bounce", default=True,
+        description="Key the hips down on each landing and up in the air")
+    hip_bone: StringProperty(
+        update=_upd,name="Body Control", default="c_root_master.x",
+                             description="Bone that moves the whole body")
+    hip_height: FloatProperty(
+        update=_upd,
+        name="Base Height", default=0.0, soft_min=-2.0, soft_max=2.0,
+        subtype='DISTANCE', unit='LENGTH',
+        description="Moves the whole hip motion up (+) or down (-). 0 = the "
+                    "hips' average height from your animation. Fit Hips to "
+                    "Legs may lower them a bit more so no knee locks")
+    bounce_down: FloatProperty(
+        update=_upd,
+        name="Low Offset", default=0.02, min=0.0, soft_max=0.1,
+        subtype='DISTANCE', unit='LENGTH',
+        description="How far below the base height the hips sink after each "
+                    "landing (before Bounce Amount)")
+    bounce_up: FloatProperty(
+        update=_upd,
+        name="High Offset", default=0.015, min=0.0, soft_max=0.1,
+        subtype='DISTANCE', unit='LENGTH',
+        description="How far above the base height the hips rise in the air "
+                    "(before Bounce Amount)")
+    bounce_scale: FloatProperty(
+        update=_upd,
+        name="Bounce Amount", default=1.0, min=0.0, soft_max=3.0,
+        description="Scales the whole bounce: 0 = flat, 1 = the High and Low "
+                    "Offsets as set, 2 = twice as bouncy")
+    bounce_shift: FloatProperty(
+        update=_upd,
+        name="Lowest Point Delay", default=1 / 24, soft_min=-0.2, soft_max=0.25, subtype='FACTOR',
+        description="How late after the middle of the contact the hips are "
+                    "lowest (fraction of the loop)")
+    fit_reach: BoolProperty(
+        update=_upd,
+        name="Fit Hips to Legs", default=True,
+        description="Lower the hips until no knee locks straight (needs Hip "
+                    "Bounce and an Auto-Rig Pro leg)")
+
+    # --- Toes --------------------------------------------------------------
+    toe_curl: BoolProperty(
+        update=_upd,
+        name="Include Toes", default=True,
+        description="Apply to Character also keys the toe fold/open (once "
+                    "both toe poses are captured)")
+    fold: FloatProperty(
+        update=_upd,
+        name="Fold Time", default=3 / 18, min=0.02, max=0.6, subtype='FACTOR',
+        description="How quickly the toes fold after leaving the ground "
+                    "(fraction of the time in the air)")
+    open: FloatProperty(
+        update=_upd,
+        name="Open Before Landing", default=4 / 18, min=0.02, max=0.6, subtype='FACTOR',
+        description="How early before landing the toes start to open "
+                    "(fraction of the time in the air). Fully open on landing")
+    toe_intensity: FloatProperty(
+        update=_upd,
+        name="Toe Intensity", default=1.0, min=0.0, soft_max=1.5, subtype='FACTOR',
+        description="How far the toes go from the base pose toward your open and "
+                    "folded poses (author them extreme, then dial this down)")
+    toe_base: EnumProperty(
+        update=_upd,
+        name="Base Pose", default='BLEND',
+        items=[('BLEND', "Between", "A blend of the open and folded poses (Base Point)"),
+               ('POSE', "Captured", "A base pose you captured"),
+               ('REST', "Rest", "The skeleton's rest pose")],
+        description="The pose the toes rest at with Toe Intensity 0")
+    toe_base_point: FloatProperty(
+        update=_upd,
+        name="Base Point", default=0.5, min=0.0, max=1.0, subtype='FACTOR',
+        description="Where the base sits between the poses: 0 = open, 1 = folded")
+    fold_amount: FloatProperty(
+        update=_upd,
+        name="Fold Strength", default=1.0, min=0.0, soft_max=1.5,
+        subtype='FACTOR',
+        description="How much of the captured folded pose is used (above 1 "
+                    "exaggerates it)")
+
+    # --- Stride push --------------------------------------------------------
+    surge: FloatProperty(
+        update=_upd,
+        name="Forward Push", default=0.015, min=0.0, soft_max=0.1,
+        subtype='DISTANCE', unit='LENGTH',
+        description="How far the hips surge forward on each stride (and fall "
+                    "back between)")
+    push_timing: FloatProperty(
+        update=_upd,
+        name="Push At", default=0.25, soft_min=0.0, soft_max=0.5, subtype='FACTOR',
+        description="When the hips are furthest forward, after each landing "
+                    "(fraction of the loop). Around the end of the contact = "
+                    "the push-off")
+    lean: FloatProperty(
+        update=_upd,
+        name="Forward Lean", default=math.radians(3), soft_min=0, soft_max=math.radians(20),
+        subtype='ANGLE',
+        description="How far the hips pitch forward on the push (keys the hip "
+                    "bone's rotation)")
+
+    # --- Neck: pull in & out ---------------------------------------------------
+    neck_thrust: FloatProperty(
+        update=_upd,
+        name="Head Thrust", default=math.radians(8), soft_min=0, soft_max=math.radians(40),
+        subtype='ANGLE',
+        description="How far each neck bone pitches forward (head out) and "
+                    "back (head in), once per step")
+    neck_timing: FloatProperty(
+        update=_upd,
+        name="Head Out At", default=0.0, soft_min=0.0, soft_max=0.5, subtype='FACTOR',
+        description="When the head is furthest out, after each landing "
+                    "(fraction of the loop)")
+    neck_snap: FloatProperty(
+        update=_upd,
+        name="Time Moving Out", default=0.3, min=0.05, max=0.95, subtype='FACTOR',
+        description="Share of each step the head spends moving OUT. Low = a "
+                    "quick jab forward and a slow pull back (pigeon-like); 0.5 = even")
+    neck_level: FloatProperty(
+        update=_upd,
+        name="Keep Head Level", default=1.0, min=0.0, max=1.0, subtype='FACTOR',
+        description="The last bone of the neck chain (the head) counter-rotates "
+                    "so the head stays level while the neck moves")
+    neck_lag: FloatProperty(
+        update=_upd,
+        name="Delay per Bone", default=0.0, soft_min=0.0, soft_max=0.1, subtype='FACTOR',
+        description="Each neck bone follows this much later (fraction of the loop)")
+
+    # --- Body: spine bob & tail ---------------------------------------------
+    body_with_apply: BoolProperty(
+        update=_upd,
+        name="Include Spine, Neck & Tail", default=True,
+        description="Apply to Character also keys the spine bob and the tail "
+                    "(for the chains that are set)")
+    bob_amount: FloatProperty(
+        update=_upd,
+        name="Bob Angle", default=math.radians(5), soft_min=0, soft_max=math.radians(25),
+        subtype='ANGLE', description="Forward pitch of each spine bone on a landing")
+    bob_freq: IntProperty(
+        update=_upd,
+        name="Bobs per Loop", default=2, min=1, max=4,
+        description="2 = one bob per step")
+    bob_timing: FloatProperty(
+        update=_upd,
+        name="Bob At", default=1 / 24, soft_min=-0.5, soft_max=0.5, subtype='FACTOR',
+        description="When the first spine bone pitches furthest forward, after "
+                    "the left landing (fraction of the loop)")
+    bob_lag: FloatProperty(
+        update=_upd,
+        name="Delay per Bone", default=1 / 24, soft_min=0.0, soft_max=0.25, subtype='FACTOR',
+        description="Each bone up the chain follows this much later (fraction "
+                    "of the loop): the bob travels to the head")
+    head_stabilize: FloatProperty(
+        update=_upd,
+        name="Steady Head", default=0.5, min=0.0, max=1.0, subtype='FACTOR',
+        description="The last spine bone (head) counter-rotates to stay "
+                    "level: 0 = rides along, 1 = cancels the bob")
+    sway_amount: FloatProperty(
+        update=_upd,
+        name="Side Sway", default=math.radians(3), soft_min=0, soft_max=math.radians(20),
+        subtype='ANGLE', description="Side-to-side turn, once per loop "
+                                     "(toward the planted foot)")
+    tail_lift: FloatProperty(
+        update=_upd,
+        name="Up & Down", default=math.radians(8), soft_min=0, soft_max=math.radians(40),
+        subtype='ANGLE', description="Tail up/down per bone, twice per loop")
+    tail_swing: FloatProperty(
+        update=_upd,
+        name="Side Swing", default=math.radians(6), soft_min=0, soft_max=math.radians(40),
+        subtype='ANGLE', description="Tail side-to-side per bone, once per loop")
+    tail_timing: FloatProperty(
+        update=_upd,
+        name="Lowest At", default=3 / 24, soft_min=-0.5, soft_max=0.5, subtype='FACTOR',
+        description="When the tail's first bone is lowest, after the left "
+                    "landing (fraction of the loop)")
+    tail_lag: FloatProperty(
+        update=_upd,
+        name="Delay per Bone", default=2 / 24, soft_min=0.0, soft_max=0.3, subtype='FACTOR',
+        description="Each tail bone follows this much later (fraction of the loop)")
+    tail_boost: FloatProperty(
+        update=_upd,
+        name="Tip Moves More", default=1.0, min=0.0, soft_max=3.0,
+        description="Extra motion toward the tail tip (0 = same on every "
+                    "bone, 1 = the tip moves twice as much as the base)")
+
+    # --- Live ----------------------------------------------------------------
+    update_character: BoolProperty(
+        update=lambda self, ctx: _on_update_toggle(self, ctx),
+        name="Update Character", default=False,
+        description="On: the cycle's keys are written onto the character now "
+                    "and again whenever a setting changes (one undo step per "
+                    "change). Off: nothing is written")
+    live_rig: StringProperty(
+        name="Live Rig", default="",
+        description="Armature that Update Character writes to (the active one "
+                    "when Update was switched on)")
+
+    knee_poles: EnumProperty(
+        update=_upd,
+        name="Knee Poles", default='FIXED',
+        items=[('FIXED', "Fixed", "The poles stay where you put them (constant "
+                "keys; this action switches them to world space)"),
+               ('FOLLOW', "Follow Foot", "Key the knee poles to follow the foot's "
+                "position without turning with it"),
+               ('KEEP', "Leave", "Don't touch the knee poles")],
+        description="Knee pole controllers. A pole parented to the foot swings "
+                    "around when the foot curls, flipping the knee")
+    pole_forward: FloatProperty(
+        update=_upd,
+        name="Pole Forward / Back", default=0.0, soft_min=-0.5, soft_max=0.5,
+        subtype='DISTANCE', unit='LENGTH',
+        description="Move the knee poles forward (+) or back (-) from their "
+                    "rest spot")
+    pole_height: FloatProperty(
+        update=_upd,
+        name="Pole Height", default=0.0, soft_min=-0.5, soft_max=0.5,
+        subtype='DISTANCE', unit='LENGTH',
+        description="Move the knee poles up (+) or down (-) from their rest spot")
+    pole_side: FloatProperty(
+        update=_upd,
+        name="Pole Out / In", default=0.0, soft_min=-0.3, soft_max=0.3,
+        subtype='DISTANCE', unit='LENGTH',
+        description="Move the knee poles away from the body (+) or toward the "
+                    "middle (-), mirrored for each leg")
+    body_type: EnumProperty(
+        name="Body Type", default='BIRD',
+        update=lambda self, ctx: _tag_redraw(ctx),
+        items=[('BIRD', "Bird", "Knees bend back, body leans forward, tail"),
+               ('HUMAN', "Human", "Knees bend forward, upright spine, no tail")],
+        description="Shape of the figure in the Plan preview (with a rig "
+                    "selected, its real leg lengths are used)")
+
+    # --- Preview -----------------------------------------------------------
+    show_preview: BoolProperty(
+        name="Preview", default=False,
+        update=lambda self, ctx: _tag_redraw(ctx),
+        description="Show the gait preview in the corner of the 3D View: the "
+                    "intention on top (follows every slider), your character's "
+                    "legs below. Only drawn while the Cycle Tool is open in the "
+                    "Animation tab")
+    preview_scale: FloatProperty(
+        name="Preview Size", default=1.0, min=0.5, max=2.5,
+        update=lambda self, ctx: _tag_redraw(ctx),
+        description="Size of the gait preview")
+
+    # --- Panel -------------------------------------------------------------
+    show_swing: BoolProperty(name="Manual Keys", default=False)
+    show_intent: BoolProperty(name="Feet", default=True)
+    show_apply: BoolProperty(name="Rig Setup", default=False)
+    show_intent_more: BoolProperty(name="More", default=False)
+    show_check: BoolProperty(name="Check", default=False)
+    show_hips: BoolProperty(name="Hips", default=False)
+    show_tail: BoolProperty(name="Tail", default=False)
+    show_toes: BoolProperty(name="Toes", default=False)
+    show_body: BoolProperty(name="Spine & Head", default=False)
+    show_neck: BoolProperty(name="Neck", default=False)
+
+
+# ============================================================================
+# Swing / Offset / Mirror
+# ============================================================================
+
+class _PoseOp:
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        ob = context.active_object
+        return (context.mode == 'POSE' and ob is not None and ob.type == 'ARMATURE'
+                and bool(context.selected_pose_bones))
+
+
+class ARANTOOLS_OT_CycleCaptureA(_PoseOp, Operator):
+    """Remember the selected bones' current pose as pose A of a swing"""
+    bl_idname = "arantools.cycle_capture_a"
+    bl_label = "Capture Pose A"
+
+    def execute(self, context):
+        for pb in context.selected_pose_bones:
+            pb[_POSE_A_KEY] = {k: v for k, v in _bone_channels(pb).items()}
+        self.report({'INFO'}, f"Pose A captured on {len(context.selected_pose_bones)} bone(s). "
+                              "Now pose B and click Key Swing.")
+        return {'FINISHED'}
+
+
+class ARANTOOLS_OT_CycleKeySwing(_PoseOp, Operator):
+    """Key a looping swing between captured pose A and the current pose (B)
+on the selected bones: A, B, A ... spread evenly over the loop, with a Cycles
+modifier. Replaces the keys of the channels that differ between A and B"""
+    bl_idname = "arantools.cycle_key_swing"
+    bl_label = "Key Swing"
+
+    def execute(self, context):
+        ob = context.active_object
+        p = context.scene.arantools_cycle
+        start, L = loop_range(context.scene)
+        action = _action(ob, create=True)
+        step = L / (2 * p.swings)
+        t0 = start + p.swing_offset
+        done, missing = 0, []
+        for pb in context.selected_pose_bones:
+            a = pb.get(_POSE_A_KEY)
+            if a is None:
+                missing.append(pb.name)
+                continue
+            b = _bone_channels(pb)
+            for prop, vb in b.items():
+                va = list(a.get(prop, vb))
+                for i, (x, y) in enumerate(zip(va, vb)):
+                    if abs(x - y) < 1e-6:
+                        continue
+                    fc = _ensure_fcurve(ob, action, pb.name, prop, i)
+                    if fc is None:
+                        continue
+                    keys = [(t0 + k * step, x if k % 2 == 0 else y, 'BEZIER')
+                            for k in range(2 * p.swings + 1)]
+                    _write_keys(fc, keys)
+                    done += 1
+        if missing:
+            self.report({'WARNING'}, "No pose A on: " + ", ".join(missing))
+        if not done:
+            if not missing:
+                self.report({'WARNING'}, "Pose B is the same as pose A: nothing to key.")
+            return {'CANCELLED'}
+        context.view_layer.update()
+        self.report({'INFO'}, f"Keyed {done} swinging channel(s).")
+        return {'FINISHED'}
+
+
+class ARANTOOLS_OT_CycleOffset(_PoseOp, Operator):
+    """Slide the selected bones' keys in time (overlap). With Cascade, each
+hierarchy level of the selection gets one more step: select spine, neck and
+head to make the head follow the neck follow the spine"""
+    bl_idname = "arantools.cycle_offset"
+    bl_label = "Offset Selected"
+
+    direction: FloatProperty(default=1.0, options={'HIDDEN'})
+
+    def execute(self, context):
+        ob = context.active_object
+        action = _action(ob, write=True)
+        if action is None:
+            return {'CANCELLED'}
+        p = context.scene.arantools_cycle
+        sel = list(context.selected_pose_bones)
+        depth = {pb.name: len(pb.parent_recursive) for pb in sel}
+        levels = sorted(set(depth.values()))
+        rank = {n: levels.index(d) for n, d in depth.items()}
+        moved = 0
+        for fc, bname, _prop in _bone_curves(action, set(depth)):
+            steps = rank[bname] if p.cascade else 1
+            if steps == 0:
+                continue
+            _ensure_cycles(fc)
+            _shift_curve(fc, p.offset_frames * steps * self.direction)
+            moved += 1
+        context.view_layer.update()
+        self.report({'INFO'}, f"Moved keys on {moved} curve(s).")
+        return {'FINISHED'}
+
+
+class ARANTOOLS_OT_CycleMirrorHalf(_PoseOp, Operator):
+    """Copy the selected bones' cycle onto their mirror bones (.l/.r ...),
+mirrored and half a loop later. Key one leg or arm, get the other for free"""
+    bl_idname = "arantools.cycle_mirror_half"
+    bl_label = "Mirror Half Cycle"
+
+    def execute(self, context):
+        ob = context.active_object
+        action = _action(ob, write=True)
+        if action is None:
+            return {'CANCELLED'}
+        _start, L = loop_range(context.scene)
+        sel = {pb.name for pb in context.selected_pose_bones}
+        done, skipped = set(), set()
+        for fc, bname, prop in _bone_curves(action, sel):
+            mname = mirror_anim._mirror_name(bname)
+            if mname is None or mname not in ob.pose.bones or mname in sel:
+                skipped.add(bname)
+                continue
+            dst = _ensure_fcurve(ob, action, mname, prop, fc.array_index)
+            if dst is None:
+                skipped.add(bname)
+                continue
+            mirror_anim._copy_curve(fc, dst, fc.array_index in mirror_anim._FLIP.get(prop, ()))
+            _ensure_cycles(fc)
+            _ensure_cycles(dst)
+            _shift_curve(dst, L / 2)
+            done.add(mname)
+        if not done:
+            self.report({'WARNING'}, "No mirror bones found (or both sides selected).")
+            return {'CANCELLED'}
+        context.view_layer.update()
+        msg = f"Mirrored onto {len(done)} bone(s), {L / 2:g} frames later."
+        if skipped:
+            msg += " Skipped: " + ", ".join(sorted(skipped))
+        self.report({'INFO'}, msg)
+        return {'FINISHED'}
+
+
+# ============================================================================
+# Foot planner
+# ============================================================================
+
+class _FootRig:
+    """Geometry of one IK foot controller at its rest pose (basis = identity),
+    computed from the bone matrices. Nothing is nudged or re-evaluated: a
+    depsgraph update right after keys were written would re-play the
+    animation over any nudge."""
+
+    def __init__(self, ob, name, forward):
+        self.ob = ob
+        self.name = name
+        pb = ob.pose.bones[name]
+        self.pb = pb
+        if pb.rotation_mode in {'QUATERNION', 'AXIS_ANGLE'}:
+            raise ValueError(f"{name}: use an Euler rotation mode for the foot controller")
+        # Armature-space frame the controller's own loc/rot/scale act in.
+        M = pb.matrix @ pb.matrix_basis.inverted_safe()
+        B_inv = pb.bone.matrix_local.inverted_safe()
+
+        def rest_point(v):
+            """A rest-pose point fixed to the controller, placed where it is
+            with the controller at basis identity."""
+            return M @ (B_inv @ v)
+
+        self.h0 = M.translation.copy()
+        bones = ob.data.bones
+        toe = _arp_bone(ob, _ARP_TOE_PIVOT, name)
+        self.toe0 = rest_point(bones[toe.name].head_local) if toe else self.h0.copy()
+        # every point of the foot that can touch the floor: the toe pivot
+        # and each toe's tip (with a strong curl these hang lowest)
+        self.contacts = [self.toe0]
+        for base_name in ("c_toes_middle3", "c_toes_index3", "c_toes_ring3",
+                          "c_toes_thumb2", "c_toes_pinky3"):
+            b = _arp_bone(ob, base_name, name)
+            if b is not None:
+                self.contacts.append(rest_point(bones[b.name].tail_local))
+        thigh = _arp_bone(ob, _ARP_THIGH, name)
+        shin = _arp_bone(ob, _ARP_SHIN, name)
+        self.thigh_name = thigh.name if thigh else None
+        self.reach = (thigh.length + shin.length) if (thigh and shin) else None
+        ankle_rest = bones[shin.name].tail_local if shin else pb.bone.head_local
+        self.ankle0 = rest_point(ankle_rest)
+        # ankle as a point fixed to the controller (pose-matrix space)
+        self.ankle_local = B_inv @ ankle_rest
+        # How far the middle of the foot (ankle to toe tip) sits from the
+        # hip: the contact is centred under the hip, not around the rest foot.
+        # rest pose: the same whatever frame you're on or what is keyed
+        hip0 = bones[thigh.name].head_local.copy() if thigh else self.ankle0
+        mid = (self.ankle0 + self.toe0) / 2
+        self.center_shift = (hip0 - mid).dot(forward.normalized())
+
+        # Location: local channel -> armature-space motion.
+        self.J = M.to_3x3()
+        self.Jinv = self.J.inverted_safe()
+
+        # Pitch: the Euler channel whose axis lines up with the side axis,
+        # and the sign that puts the toes down.
+        fwd = forward.normalized()
+        side = fwd.cross(Vector((0, 0, 1))).normalized()
+        axes = [(self.J @ Vector(e)).normalized()
+                for e in ((1, 0, 0), (0, 1, 0), (0, 0, 1))]
+        self.pitch_index = max(range(3), key=lambda i: abs(axes[i].dot(side)))
+        axis = axes[self.pitch_index]
+        probe = Matrix.Rotation(0.1, 3, axis) @ fwd
+        self.pitch_sign = 1.0 if probe.z < 0 else -1.0
+        self.pitch_axis = axis * self.pitch_sign      # +theta = toes down
+
+    def to_local(self, head, theta):
+        loc = self.Jinv @ (head - self.h0)
+        rot = theta * self.pitch_sign
+        return loc, rot
+
+    def rot(self, theta):
+        return Matrix.Rotation(theta, 3, self.pitch_axis)
+
+
+class NominalFoot:
+    """A generic foot for drawing the gait intention without a rig. Forward
+    is +X, up is +Z; the controller sits at the ankle."""
+
+    def __init__(self, ankle_h=0.036, toe=(0.045, 0.011), ankle=(0.0, 0.0), leg=0.26):
+        self.h0 = Vector((0.0, 0.0, ankle_h))
+        self.toe0 = self.h0 + Vector((toe[0], 0.0, toe[1] - ankle_h))
+        self.ankle0 = self.h0 + Vector((ankle[0], 0.0, ankle[1]))
+        self.pitch_axis = Vector((0.0, 1.0, 0.0))     # +theta = toes down
+        mid = (self.ankle0 + self.toe0) / 2
+        self.center_shift = -mid.x
+        self.leg = leg
+
+    def rot(self, theta):
+        return Matrix.Rotation(theta, 3, self.pitch_axis)
+
+
+def _plan_foot(fr, p, L, fwd, width_dir):
+    """Keys of one foot as [(t, head, theta, interp)], t from its landing.
+
+    Contact Frames / Contact Length cover the whole time on the ground: the
+    flat part, then the toe-off peel (the toe tip keeps travelling with the
+    ground while the heel lifts)."""
+    if is_air_run(p):
+        return _plan_air(fr, p, L, fwd, width_dir)
+    Dc = min(p.contact_frames, L * 0.8)
+    Dp = min(p.toe_off_frames, Dc * 0.6)
+    Ds = Dc - Dp
+    Dr = min(p.reach_frames, (L - Dc) * 0.4)
+    half = p.contact_length / 2
+    v = p.contact_length / Dc
+    side0 = fr.h0 - fwd * fr.h0.dot(fwd)
+    side0.z = 0.0                     # how far this foot sits from the middle
+    base = (fr.h0 + width_dir * (p.step_width - side0.length * p.center_pull)
+            + fwd * (fr.center_shift + p.contact_offset))
+    o_toe = fr.toe0 - fr.h0
+
+    def planted(t):
+        return base + fwd * (half - v * t)
+
+    keys = [(0.0, planted(0.0), 0.0, 'LINEAR'),
+            (Ds, planted(Ds), 0.0, 'BEZIER')]
+    # Peel off the toe tip: the toe keeps travelling with the ground while
+    # the heel lifts.
+    for u in (0.5, 1.0):
+        t = Ds + Dp * u
+        theta = p.toe_off_angle * (u * u * (3 - 2 * u))
+        toe = base + o_toe + fwd * (half - v * t)
+        keys.append((t, toe - fr.rot(theta) @ o_toe, theta, 'BEZIER'))
+    peel_head = keys[-1][1]
+    swing = L - Dc - Dr
+    t_lift = Dc + p.lift_at * swing
+    back = (peel_head - base).dot(fwd)
+    f_lift = back + (half - back) * 0.2
+    keys.append((t_lift, base + fwd * f_lift + Vector((0, 0, p.lift_height)),
+                 p.curl_angle, 'BEZIER'))
+    keys.append((L - Dr, base + fwd * (half + p.reach_overshoot * p.contact_length)
+                 + Vector((0, 0, p.lift_height * 0.25)), -p.reach_angle, 'BEZIER'))
+    keys.append((float(L), planted(0.0), 0.0, 'LINEAR'))
+    return _ground_clear(fr, keys, L, Dc)
+
+
+def _plan_air(fr, p, L, fwd, width_dir):
+    """Air Run (Time on Ground = 0): the foot travels one smooth closed loop
+    per cycle, never planting. Back along the bottom, up and curled behind,
+    over the top, reaching forward. 8 keys, all smooth; t = 0 is the lowest
+    point (Left Foot Down At)."""
+    half = p.contact_length / 2
+    side0 = fr.h0 - fwd * fr.h0.dot(fwd)
+    side0.z = 0.0
+    base = (fr.h0 + width_dir * (p.step_width - side0.length * p.center_pull)
+            + fwd * (fr.center_shift + p.contact_offset))
+    up = Vector((0, 0, 1))
+    # (angle around the loop from the bottom, toes-down pitch there)
+    poses = [
+        (0.00, 0.0),                                   # bottom, under the body
+        (0.25, p.toe_off_angle),                       # back: pushing off
+        (0.375, p.curl_angle),                         # back and up: curled
+        (0.50, p.curl_angle * 0.6),                    # top
+        (0.625, 0.0),                                  # swinging forward
+        (0.75, -p.reach_angle),                        # front: reaching
+        (0.875, -p.reach_angle * 0.5),                 # coming down
+    ]
+    keys = []
+    for u, theta in poses:
+        a = 2 * math.pi * u
+        x = -half * math.sin(a)           # backward first, forward over the top
+        z = p.lift_height * (1 - math.cos(a)) / 2
+        keys.append((u * L, base + fwd * x + up * z, theta, 'BEZIER'))
+    keys.append((float(L), keys[0][1].copy(), keys[0][2], 'BEZIER'))
+    return _ground_clear(fr, keys, L, 0.0)
+
+
+def _ground_clear(fr, keys, L, Dc):
+    """In the swing, lift the foot wherever the toes would dip under the
+    ground (a strong curl or a low lift), adding a key only where needed."""
+    # each contact point: its offset from the controller, and its height
+    # when the foot is flat on the ground (= the floor for that point)
+    pts = [(c - fr.h0, c.z) for c in getattr(fr, "contacts", [fr.toe0])]
+    for _ in range(8):
+        sample = keys_sampler(keys, L)
+        worst = (0.0, None)
+        t = Dc + 0.25
+        while t < L - 0.25:
+            head, theta = sample(t)
+            R = fr.rot(theta)
+            depth = max(floor - (head + R @ o).z for o, floor in pts)
+            if depth > worst[0]:
+                worst = (depth, t)
+            t += 0.25
+        if worst[0] <= 1e-4:
+            break
+        tw = worst[1]
+        lift = Vector((0, 0, worst[0] + 0.003))
+        near = [i for i, k in enumerate(keys) if abs(k[0] - tw) < 0.3]
+        if near:                          # on a key: raise that key
+            for i in near:
+                t, head, theta, interp = keys[i]
+                keys[i] = (t, head + lift, theta, interp)
+            if keys[0][0] == 0.0 and keys[-1][0] == float(L):   # keep the loop closed
+                keys[-1] = (keys[-1][0], keys[0][1].copy(), keys[0][2], keys[-1][3])
+        else:
+            head, theta = sample(tw)
+            keys.append((tw, head + lift, theta, 'BEZIER'))
+            keys.sort(key=lambda k: k[0])
+    return keys
+
+
+# Sampling planned keys (Hermite, cyclic) for the preview and the reach fit.
+
+def _hermite(p0, p1, m0, m1, u, dt):
+    u2, u3 = u * u, u * u * u
+    return ((2 * u3 - 3 * u2 + 1) * p0 + (u3 - 2 * u2 + u) * dt * m0
+            + (-2 * u3 + 3 * u2) * p1 + (u3 - u2) * dt * m1)
+
+
+def keys_sampler(keys, L):
+    """keys: [(t, head Vector, theta, interp)] from 0 to L (last = first + L).
+    Returns f(t) -> (head, theta), looping."""
+    n = len(keys)
+    ts = [k[0] for k in keys]
+    vals = [Vector((k[1].x, k[1].y, k[1].z, k[2])) for k in keys]
+
+    def at(i):
+        # cyclic neighbour lookup with the duplicate end key skipped
+        if i < 0:
+            return ts[n - 1 + i] - L, vals[n - 1 + i]
+        if i >= n:
+            return ts[i - n + 1] + L, vals[i - n + 1]
+        return ts[i], vals[i]
+
+    def tangent(i):
+        ta, va = at(i - 1)
+        tb, vb = at(i + 1)
+        tv, vv = at(i)
+        m = (vb - va) / max(tb - ta, 1e-6)
+        # auto-clamped handles are flat at an extreme: copy that per channel
+        for c in range(4):
+            if (vv[c] - va[c]) * (vb[c] - vv[c]) <= 0:
+                m[c] = 0.0
+        return m
+
+    tans = [tangent(i) for i in range(n)]
+
+    def f(t):
+        t = t % L
+        for i in range(n - 1):
+            if ts[i] <= t <= ts[i + 1]:
+                dt = max(ts[i + 1] - ts[i], 1e-6)
+                u = (t - ts[i]) / dt
+                if keys[i][3] == 'LINEAR':
+                    v = vals[i].lerp(vals[i + 1], u)
+                else:
+                    v = _hermite(vals[i], vals[i + 1], tans[i], tans[i + 1], u, dt)
+                return Vector((v.x, v.y, v.z)), v.w
+        return Vector(vals[0][:3]), vals[0][3]
+    return f
+
+
+def _pole_offset(ob, p, pole, fwd):
+    """Pole Forward / Height / Out-In as an armature-space vector."""
+    up = Vector((0, 0, 1))
+    side = fwd.cross(up).normalized()
+    head = ob.data.bones[pole.name].head_local
+    out = side if head.dot(side) >= 0 else -side
+    return fwd * p.pole_forward + up * p.pole_height + out * p.pole_side
+
+
+def _key_pole_fixed(ob, action, p, fr, start, L):
+    """The knee pole stays in one spot: its rest spot moved by the Pole
+    sliders. Constant keys, and the pole's parent switch keyed to world
+    (Auto-Rig Pro pole_parent = 0) in this action only."""
+    pole = _arp_bone(ob, "c_leg_pole", fr.name)
+    if pole is None:
+        return False
+    fwd = _FORWARD[p.forward]
+    target = ob.data.bones[pole.name].head_local + _pole_offset(ob, p, pole, fwd)
+    # world-space frame of the pole: Child Of (world target) @ rest
+    F = pole.bone.matrix_local.copy()
+    for con in pole.constraints:
+        if con.type == 'CHILD_OF' and con.subtarget and con.subtarget != fr.name:
+            tgt = ob.pose.bones.get(con.subtarget)
+            if tgt is not None:
+                F = tgt.matrix @ con.inverse_matrix @ F
+            break
+    local = F.inverted_safe() @ target
+    for i in range(3):
+        _write_keys(_ensure_fcurve(ob, action, pole.name, 'location', i),
+                    [(start, local[i], 'CONSTANT'), (start + L, local[i], 'CONSTANT')])
+    if "pole_parent" in pole.keys():
+        path = f'pose.bones["{pole.name}"]["pole_parent"]'
+        fc = _find_action_fcurve(action, path, 0)
+        if fc is None:
+            ensure = getattr(action, 'fcurve_ensure_for_datablock', None)
+            fc = ensure(ob, path, index=0, group_name=pole.name) if ensure else None
+            if fc is None:
+                pole["pole_parent"] = 0
+                pole.keyframe_insert('["pole_parent"]', frame=start)
+                fc = _find_action_fcurve(action, path, 0)
+        if fc is not None:
+            _write_keys(fc, [(start, 0.0, 'CONSTANT'), (start + L, 0.0, 'CONSTANT')])
+    return True
+
+
+def _key_pole(ob, action, fr, keys, t0):
+    """Key the leg's knee pole so it follows the foot's planned position
+    (keeping its rest offset) but never turns with the foot. Works whether
+    the pole is parented to the foot (Auto-Rig Pro pole_parent = 1) or to
+    the world. Same key times as the foot."""
+    pole = _arp_bone(ob, "c_leg_pole", fr.name)
+    if pole is None:
+        return False
+    bones = ob.data.bones
+    p = bpy.context.scene.arantools_cycle
+    offset = (bones[pole.name].head_local - bones[fr.name].head_local
+              + _pole_offset(ob, p, pole, _FORWARD[p.forward]))
+    M_pole = pole.matrix @ pole.matrix_basis.inverted_safe()
+    follows_foot = bool(pole.get("pole_parent", 0))
+    if follows_foot:
+        C_now_inv = fr.pb.matrix.inverted_safe()
+        M_foot = fr.pb.matrix @ fr.pb.matrix_basis.inverted_safe()
+    chans = [[], [], []]
+    for t, head, theta, interp in keys:
+        frame = M_pole
+        if follows_foot:
+            loc, rot = fr.to_local(head, theta)
+            e = Euler((0.0, 0.0, 0.0), fr.pb.rotation_mode)
+            e[fr.pitch_index] = rot
+            C_t = M_foot @ Matrix.LocRotScale(loc, e.to_quaternion(), Vector((1, 1, 1)))
+            frame = C_t @ C_now_inv @ M_pole
+        target = head + offset
+        local = frame.to_3x3().inverted_safe() @ (target - frame.translation)
+        for i in range(3):
+            chans[i].append((t0 + t, local[i], interp))
+    for i in range(3):
+        _write_keys(_ensure_fcurve(ob, action, pole.name, 'location', i), chans[i])
+    return True
+
+
+def _key_foot(ob, action, fr, keys, t0):
+    loc_keys = [[], [], []]
+    rot_keys = []
+    for t, head, theta, interp in keys:
+        loc, rot = fr.to_local(head, theta)
+        for i in range(3):
+            loc_keys[i].append((t0 + t, loc[i], interp))
+        rot_keys.append((t0 + t, rot, interp))
+    for i in range(3):
+        _write_keys(_ensure_fcurve(ob, action, fr.name, 'location', i), loc_keys[i])
+    _write_keys(_ensure_fcurve(ob, action, fr.name, 'rotation_euler', fr.pitch_index), rot_keys)
+
+
+def _hip_dir(ob, hip_name, v):
+    """Local location change that moves the hip bone 1 unit along `v`."""
+    pb = ob.pose.bones[hip_name]
+    J = (pb.matrix @ pb.matrix_basis.inverted_safe()).to_3x3()
+    return J.inverted_safe() @ v
+
+
+def _hip_up(ob, hip_name):
+    """Local location change that moves the hip bone 1 unit straight up
+    (armature space), from its matrices (no nudging, see _FootRig)."""
+    pb = ob.pose.bones[hip_name]
+    J = (pb.matrix @ pb.matrix_basis.inverted_safe()).to_3x3()
+    return J.inverted_safe() @ Vector((0, 0, 1))
+
+
+_HIP_BASE_KEY = "arantools_cycle_hip_base_v2"        # v1 could be already sunk
+
+
+def _original(action):
+    """The action as it was before the Cycle Tool wrote to it (its backup),
+    or the action itself if nothing was written yet. Base poses are always
+    measured here, never from keys the tool wrote: those already contain
+    the bounce and the hip lowering, and measuring them again would make the
+    hips sink a little more every time."""
+    return backup_of(action) or action
+
+
+def _hip_base(ob, action, hip_name, start, L):
+    """The hips' average location in the original animation (kept on the
+    action, so re-keying doesn't drift)."""
+    stored = action.get(_HIP_BASE_KEY)
+    if stored is not None and stored.get("bone") == hip_name:
+        return Vector(stored["loc"])
+    src = _original(action)
+    base = Vector(_DEFAULTS['location'])
+    for i in range(3):
+        fc = _find_action_fcurve(src, _bone_path(hip_name, 'location'), i)
+        if fc is not None and len(fc.keyframe_points):
+            base[i] = sum(fc.evaluate(start + L * k / 24) for k in range(24)) / 24
+    action[_HIP_BASE_KEY] = {"bone": hip_name, "loc": list(base)}
+    return base
+
+
+def hip_offset(p, L, t, land):
+    """(up, forward) offset of the hips at time t: the bounce (lowest after
+    each landing) and the stride push (furthest forward at Push Timing),
+    both twice per loop."""
+    t_low = land + p.contact_frames / 2 + p.bounce_delay
+    k = p.bounce_scale
+    mid = (p.bounce_up - p.bounce_down) / 2 * k
+    amp = (p.bounce_up + p.bounce_down) / 2 * k
+    up = mid - amp * math.cos(4 * math.pi * (t - t_low) / L) if p.bounce else 0.0
+    fw = p.surge * math.cos(4 * math.pi * (t - land - p.push_timing * L) / L)
+    return up, fw
+
+
+def _key_hips(ob, action, p, start, L, height):
+    """Hips: bounce down after each landing and up in the air, pushed forward
+    on each stride, around their average position from before the first
+    Apply. Keys only at the bounce and push extremes."""
+    up_local = _hip_up(ob, p.hip_bone)
+    fwd_local = _hip_dir(ob, p.hip_bone, _FORWARD[p.forward])
+    base = _hip_base(ob, action, p.hip_bone, start, L)
+    land = start + p.contact_start
+    t_low = land + p.contact_frames / 2 + p.bounce_delay
+    times = [t_low + k * L / 4 for k in range(4)]
+    if p.surge > 1e-6:
+        times += [land + p.push_timing * L + k * L / 4 for k in range(4)]
+    times = _loop_times(times, L)
+    for i in range(3):
+        if abs(up_local[i]) < 1e-3 and (p.surge < 1e-6 or abs(fwd_local[i]) < 1e-3):
+            continue
+        keys = []
+        for t in times:
+            up, fw = hip_offset(p, L, t, land)
+            v = base[i] + (height + up) * up_local[i] + fw * fwd_local[i]
+            keys.append((t, v, 'BEZIER'))
+        _write_keys(_ensure_fcurve(ob, action, p.hip_bone, 'location', i), keys)
+
+
+def leg_points(ob, foot_name):
+    """(hip, knee, ankle, toe base, toe tip) of an Auto-Rig Pro leg in
+    armature space, as currently evaluated, or None. The tip is the middle
+    toe's tip, so toe folds show."""
+    th = _arp_bone(ob, _ARP_THIGH, foot_name)
+    sh = _arp_bone(ob, _ARP_SHIN, foot_name)
+    if th is None or sh is None:
+        return None
+    foot = _arp_bone(ob, "foot", foot_name)
+    tip = _arp_bone(ob, "c_toes_middle3", foot_name) or _arp_bone(ob, _ARP_TOE_PIVOT, foot_name)
+    pts = [th.head.copy(), sh.head.copy(), sh.tail.copy()]
+    if foot is not None:
+        pts.append(foot.tail.copy())
+    if tip is not None:
+        pts.append((tip.tail if tip.name.startswith("c_toes_middle") else tip.head).copy())
+    return tuple(pts)
+
+
+# Sampled legs per rig, for the preview overlay: {rig name: {...}}.
+CHAR_CACHE = {}
+
+
+def _cache_legs(ob, p, start, L, frames):
+    """frames: {frame: {foot name: leg_points}}"""
+    CHAR_CACHE[ob.name] = {"start": start, "L": L, "frames": frames,
+                           "feet": [p.foot_l, p.foot_r]}
+
+
+# ============================================================================
+# Toes: fold on exit, open on landing
+# ============================================================================
+
+_TOE_POSES_KEY = "arantools_toe_poses"
+_TOE_SKIP = ("_fk", "_ik", "_pole", "_track", "_end")
+
+
+def toe_phases(p, L):
+    """Toe key times (from landing) and weights: 0 = open, 1 = folded."""
+    Dc = min(p.contact_frames, L * 0.8)
+    Dp = min(p.toe_off_frames, Dc * 0.6)
+    t_fold0 = Dc - Dp * 0.5
+    t_fold1 = Dc + p.fold_frames
+    t_open0 = L - p.open_frames
+    if t_fold1 > t_open0:                    # not enough swing: meet halfway
+        mid = (t_fold1 + t_open0) / 2
+        t_fold1 = t_open0 = mid
+    return [(0.0, 0.0), (t_fold0, 0.0), (t_fold1, 1.0), (t_open0, 1.0), (float(L), 0.0)]
+
+
+def toe_weight(p, L, t):
+    """Fold weight at time t from landing (smoothstep between keys)."""
+    keys = toe_phases(p, L)
+    t = t % L
+    for (ta, wa), (tb, wb) in zip(keys, keys[1:]):
+        if ta <= t <= tb:
+            u = 0.0 if tb - ta < 1e-6 else (t - ta) / (tb - ta)
+            u = u * u * (3 - 2 * u)
+            return wa + (wb - wa) * u
+    return 0.0
+
+
+def _default_toe_bones(ob, foot_name):
+    suf = _side_suffix(foot_name)
+    if suf is None:
+        return []
+    return [pb.name for pb in ob.pose.bones
+            if pb.name.startswith("c_toes_") and pb.name.endswith(suf)
+            and not any(x in pb.name[:-len(suf)] for x in _TOE_SKIP)]
+
+
+def toe_poses(ob):
+    """{'OPEN': {bone: {prop: [values]}}, 'FOLD': {...}} as plain dicts."""
+    raw = ob.get(_TOE_POSES_KEY)
+    if raw is None:
+        return {}
+    out = {}
+    for kind in ("OPEN", "FOLD", "BASE"):
+        if kind in raw:
+            out[kind] = {b: {pr: list(v) for pr, v in ch.items()}
+                         for b, ch in raw[kind].items()}
+    return out
+
+
+def _foot_phase(p, L, bone_name):
+    """0 for bones on the left foot's side, L/2 for the right."""
+    suf_l = _side_suffix(p.foot_l) or ""
+    return 0.0 if suf_l and bone_name.endswith(suf_l) else L / 2
+
+
+def toe_channel(p, poses, bname, prop, i, current, kind):
+    """Value of one toe channel for 'OPEN', 'FOLD' or 'BASE', with the base
+    pose and Toe Intensity applied."""
+    rest = _DEFAULTS.get(prop)
+    r = rest[i] if rest and i < len(rest) else current
+
+    def raw(k):
+        pose = poses.get(k, {}).get(bname, {})
+        return pose[prop][i] if prop in pose and i < len(pose[prop]) else r
+
+    o, f = raw("OPEN"), raw("FOLD")
+    if p.toe_base == 'REST':
+        b = r
+    elif p.toe_base == 'POSE' and "BASE" in poses:
+        b = raw("BASE")
+    else:
+        b = o + (f - o) * p.toe_base_point
+    if kind == 'BASE':
+        return b
+    return b + ((o if kind == 'OPEN' else f) - b) * p.toe_intensity
+
+
+def _toe_bones(ob, poses):
+    names = set()
+    for pose in poses.values():
+        names |= set(pose)
+    return [n for n in names if n in ob.pose.bones]
+
+
+def _key_toes(ob, action, p, start, L):
+    """Key every captured toe bone (and its mirror): open on landing, folded
+    in the air, around the base pose. Returns the number of bones keyed."""
+    poses = toe_poses(ob)
+    if "OPEN" not in poses or "FOLD" not in poses:
+        return 0
+    times = toe_phases(p, L)
+    done = set()
+    authored = set(poses.get("OPEN", {})) | set(poses.get("FOLD", {}))
+    for bname in _toe_bones(ob, poses):
+        pb = ob.pose.bones[bname]
+        chans = _bone_channels(pb)
+        targets = [(bname, False)]
+        mname = mirror_anim._mirror_name(bname)
+        if mname and mname in ob.pose.bones and mname not in authored:
+            targets.append((mname, True))
+        for prop, cur in chans.items():
+            for i in range(len(cur)):
+                a = toe_channel(p, poses, bname, prop, i, cur[i], 'OPEN')
+                f = toe_channel(p, poses, bname, prop, i, cur[i], 'FOLD')
+                if abs(a - f) < 1e-6:
+                    continue
+                for tname, flip in targets:
+                    sgn = -1.0 if flip and i in mirror_anim._FLIP.get(prop, ()) else 1.0
+                    t0 = start + p.contact_start + _foot_phase(p, L, tname)
+                    keys = [(t0 + t, sgn * (a if w < 0.5 else f), 'BEZIER')
+                            for t, w in times]
+                    fc = _ensure_fcurve(ob, action, tname, prop, i)
+                    if fc is not None:
+                        _write_keys(fc, keys)
+                        done.add(tname)
+    return len(done)
+
+
+class ARANTOOLS_OT_CycleCaptureToes(Operator):
+    """Remember the current toe pose of ONE foot as the open (landing) or
+the folded (exit) pose. Uses the selected toe controls, or every Auto-Rig
+Pro toe of the left foot when none is selected. The other foot gets it
+mirrored"""
+    bl_idname = "arantools.cycle_capture_toes"
+    bl_label = "Capture Toe Pose"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    kind: EnumProperty(items=[('OPEN', "Open", ""), ('FOLD', "Folded", ""), ('BASE', "Base", "")])
+
+    @classmethod
+    def poll(cls, context):
+        ob = context.active_object
+        return ob is not None and ob.type == 'ARMATURE'
+
+    def execute(self, context):
+        ob = context.active_object
+        p = context.scene.arantools_cycle
+        names = [pb.name for pb in (context.selected_pose_bones or [])]
+        if not names:
+            names = _default_toe_bones(ob, p.foot_l)
+        if not names:
+            self.report({'WARNING'}, "Select the toe controls of one foot.")
+            return {'CANCELLED'}
+        # one foot only: drop bones whose mirror is also in the list
+        names = [n for n in names
+                 if not (mirror_anim._mirror_name(n) in names
+                         and _foot_phase(p, 2, n) != 0.0)]
+        raw = toe_poses(ob)
+        raw[self.kind] = {n: _bone_channels(ob.pose.bones[n]) for n in names}
+        ob[_TOE_POSES_KEY] = raw
+        if self.kind == 'BASE':
+            with suspended():
+                p.toe_base = 'POSE'
+        label = {"OPEN": "open", "FOLD": "folded", "BASE": "base"}[self.kind]
+        self.report({'INFO'}, f"Captured the {label} toe pose on {len(names)} bone(s).")
+        refresh(context)
+        _tag_redraw(context)
+        return {'FINISHED'}
+
+
+class ARANTOOLS_OT_CycleShowToes(Operator):
+    """Put a captured toe pose back on the toes (both feet) so you can
+tweak it and capture again"""
+    bl_idname = "arantools.cycle_show_toes"
+    bl_label = "Show Toe Pose"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    kind: EnumProperty(items=[('OPEN', "Open", ""), ('FOLD', "Folded", ""), ('BASE', "Base", "")])
+
+    @classmethod
+    def poll(cls, context):
+        ob = context.active_object
+        return ob is not None and ob.type == 'ARMATURE'
+
+    def execute(self, context):
+        ob = context.active_object
+        p = context.scene.arantools_cycle
+        poses = toe_poses(ob)
+        if self.kind != 'BASE' and self.kind not in poses:
+            self.report({'WARNING'}, "That pose isn't captured yet.")
+            return {'CANCELLED'}
+        bones = _toe_bones(ob, poses) or _default_toe_bones(ob, p.foot_l)
+        for bname in bones:
+            src = ob.pose.bones[bname]
+            for tname, flip in ((bname, False), (mirror_anim._mirror_name(bname), True)):
+                if not tname or tname not in ob.pose.bones:
+                    continue
+                pb = ob.pose.bones[tname]
+                for prop, cur in _bone_channels(src).items():
+                    vals = []
+                    for i in range(len(cur)):
+                        if self.kind == 'BASE':
+                            val = toe_channel(p, poses, bname, prop, i, cur[i], 'BASE')
+                        else:
+                            val = poses[self.kind].get(bname, {}).get(prop, cur)[i]
+                        if flip and i in mirror_anim._FLIP.get(prop, ()):
+                            val = -val
+                        vals.append(val)
+                    setattr(pb, prop, vals)
+        context.view_layer.update()
+        return {'FINISHED'}
+
+
+class ARANTOOLS_OT_CycleKeyToes(Operator):
+    """Key only the toe fold/open on both feet (same timing as Apply to
+Character)"""
+    bl_idname = "arantools.cycle_key_toes"
+    bl_label = "Key Toes Only"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        ob = _rig(context)
+        return ob is not None and len(toe_poses(ob)) == 2
+
+    def execute(self, context):
+        ob = _rig(context)
+        start, L = loop_range(context.scene)
+        n = _key_toes(ob, _action(ob, create=True), context.scene.arantools_cycle, start, L)
+        context.view_layer.update()
+        self.report({'INFO'}, f"Keyed toes on {n} bone(s).")
+        return {'FINISHED'}
+
+
+def _reach_report(context, ob, feet, start, L, legs=None):
+    """Per foot: (locked frames, vertical lowering that would fix them).
+    Fills `legs` ({frame: {foot: leg_points}}) when given."""
+    scene = context.scene
+    P = ob.pose.bones
+    out = {}
+    for fr in feet:
+        out[fr.name] = ([], 0.0, False)
+    keep = scene.frame_current
+    for f in range(start, start + L):
+        scene.frame_set(f)
+        if legs is not None:
+            legs[f] = {fr.name: leg_points(ob, fr.name) for fr in feet}
+        for fr in feet:
+            if not fr.reach or not fr.thigh_name:
+                continue
+            hip = P[fr.thigh_name].head
+            ankle = fr.pb.matrix @ fr.ankle_local
+            w = ankle - hip
+            r = fr.reach * _REACH_MARGIN
+            locked, need, impossible = out[fr.name]
+            if w.length > r:
+                locked.append(f)
+                wxy = Vector((w.x, w.y)).length
+                if wxy >= r:
+                    impossible = True
+                else:
+                    need = max(need, -math.sqrt(r * r - wxy * wxy) - w.z)
+            out[fr.name] = (locked, need, impossible)
+    scene.frame_set(keep)
+    return out
+
+
+def _hip_matrix_at(ob, p, action, hip_pb, M, base, up_l, fw_l, t, land, height):
+    """Armature matrix of the hip bone at time t: location from the planned
+    bounce/push, rotation from its rotation curves (the keyed lean or your
+    own keys), all without evaluating the scene."""
+    up, fw = hip_offset(p, L_of(p), t, land)
+    loc = base + up_l * (height + up) + fw_l * fw
+    prop = _rot_prop(hip_pb)
+    n = 4 if prop in ('rotation_quaternion', 'rotation_axis_angle') else 3
+    vals = list(getattr(hip_pb, prop))
+    for i in range(n):
+        fc = _find_action_fcurve(action, _bone_path(hip_pb.name, prop), i)
+        if fc is not None and len(fc.keyframe_points):
+            vals[i] = fc.evaluate(t)
+    q = _to_quat(hip_pb, vals)
+    return M @ Matrix.LocRotScale(loc, q, hip_pb.scale)
+
+
+def L_of(p):
+    return loop_range(p.id_data)[1]
+
+
+def _reach_fit(ob, p, feet, plans, start, L):
+    """How far the hips must come down so no knee locks straight, worked out
+    from the planned keys and the hip's own curves (no frame stepping, so it
+    is instant). Returns (lowering, {foot: frames that stay out of reach})."""
+    hip_pb = ob.pose.bones.get(p.hip_bone)
+    hips = (p.bounce or p.surge > 1e-6) and hip_pb is not None and p.fit_reach
+    if not hips:
+        return 0.0, {}
+    action = ob.animation_data.action
+    M = hip_pb.matrix @ hip_pb.matrix_basis.inverted_safe()
+    base = _hip_base(ob, action, p.hip_bone, start, L)
+    up_l = _hip_up(ob, p.hip_bone)
+    fw_l = _hip_dir(ob, p.hip_bone, _FORWARD[p.forward])
+    up = Vector((0, 0, 1))
+    land = start + p.contact_start
+    hip_inv = hip_pb.matrix.inverted_safe()
+    need = 0.0
+    hard = {}
+    for fr, (keys, t0) in zip(feet, plans):
+        if not fr.reach or not fr.thigh_name:
+            continue
+        # the thigh joint rides on the hip bone
+        thigh_local = hip_inv @ ob.pose.bones[fr.thigh_name].head
+        sample = keys_sampler(keys, L)
+        o_ank = fr.ankle0 - fr.h0
+        r = fr.reach * _REACH_MARGIN
+        for f in range(start, start + L):
+            head, theta = sample((f - t0) % L)
+            ankle = head + fr.rot(theta) @ o_ank
+            H = _hip_matrix_at(ob, p, action, hip_pb, M, base, up_l, fw_l, f, land,
+                               p.hip_height)
+            w = ankle - H @ thigh_local
+            wxy = (w - up * w.z).length
+            if wxy >= r:
+                hard.setdefault(fr.name, []).append(f)
+            elif w.length > r:
+                need = max(need, -math.sqrt(r * r - wxy * wxy) - w.z)
+    return (need + 0.001 if need > 0 else 0.0), hard
+
+
+def apply_centers(ob, p, feet, start, L):
+    """Centre each foot's step under where the hips really are: their average
+    place and tilt in the ORIGINAL animation (the backup), not the rest pose
+    and not the current, already keyed pose. Measured once and stored, so it
+    never drifts. Sets fr.center_shift on each foot."""
+    geo = dict(ob.get(_GEO_KEY, {}))
+    centers = dict(geo.get("center", {}))
+    action = ob.animation_data.action if ob.animation_data else None
+    hip_pb = ob.pose.bones.get(p.hip_bone)
+    fwd = _FORWARD[p.forward].normalized()
+    changed = False
+    for fr in feet:
+        if fr.name in centers:
+            fr.center_shift = centers[fr.name]
+            continue
+        thigh = _arp_bone(ob, _ARP_THIGH, fr.name)
+        if hip_pb is not None and thigh is not None and action is not None:
+            M = hip_pb.matrix @ hip_pb.matrix_basis.inverted_safe()
+            base = _hip_base(ob, action, hip_pb.name, start, L)
+            q = _chain_base(ob, action, hip_pb, start, L)
+            local = hip_pb.bone.matrix_local.inverted_safe() @ ob.data.bones[thigh.name].head_local
+            hip0 = M @ Matrix.LocRotScale(base, q, Vector((1, 1, 1))) @ local
+            mid = (fr.ankle0 + fr.toe0) / 2
+            fr.center_shift = (hip0 - mid).dot(fwd)
+        centers[fr.name] = fr.center_shift
+        changed = True
+    if changed:
+        geo["center"] = centers
+        ob[_GEO_KEY] = geo
+
+
+def analyze(context, ob):
+    """The jerkiness warnings for the current settings, worked out from the
+    plan alone: nothing is keyed. Used to search for safe values."""
+    p = context.scene.arantools_cycle
+    start, L = loop_range(context.scene)
+    names = [n for n in (p.foot_l, p.foot_r) if n and n in ob.pose.bones]
+    if not names or ob.animation_data is None or ob.animation_data.action is None:
+        return []
+    fwd = _FORWARD[p.forward]
+    feet = [_FootRig(ob, n, fwd) for n in names]
+    apply_centers(ob, p, feet, start, L)
+    plans = []
+    for k, fr in enumerate(feet):
+        out = Vector((fr.h0.x, fr.h0.y, 0))
+        out = out - fwd * out.dot(fwd)
+        width_dir = out.normalized() if out.length > 1e-6 else Vector((0, 0, 0))
+        plans.append((_plan_foot(fr, p, L, fwd, width_dir), start + p.contact_start + k * L / 2))
+    hips = (p.bounce or p.surge > 1e-6) and p.hip_bone in ob.pose.bones
+    lowered, hard = _reach_fit(ob, p, feet, plans, start, L) if hips else (0.0, {})
+    return jerk_report(ob, p, feet, plans, start, L, lowered, hard)
+
+
+def safe_value(context, ob, prop):
+    """Nearest value of setting `prop` at which no warning points at it.
+    Returns (value or None, [other settings the remaining warnings name])."""
+    p = context.scene.arantools_cycle
+    rna = p.bl_rna.properties[prop]
+    is_int = rna.type == 'INT'
+    cur = getattr(p, prop)
+    lo = max(rna.hard_min, rna.soft_min)
+    hi = min(rna.hard_max, rna.soft_max)
+    if hi <= lo:
+        return None, []
+
+    def real(ws):
+        return [w for w in ws if "#fix_loop" not in w["props"]]
+
+    def problems(v):
+        setattr(p, prop, int(round(v)) if is_int else v)
+        return real(analyze(context, ob))
+
+    others = set()
+    with suspended():
+        try:
+            now = problems(cur)
+            mine = [w for w in now if prop in w["props"]]
+            if not mine:
+                return cur, []
+            for w in mine:
+                others |= set(w["props"]) - {prop}
+            # Safe = this setting's warnings are gone AND no new KIND of
+            # problem appeared elsewhere (a weaker version of one that was
+            # already there is fine; a straight leg that turns into a knee
+            # whip somewhere else is not a fix).
+            def kind(w):
+                return " ".join(w["problem"].split(" ")[:3])
+            kinds_before = {kind(w) for w in now}
+
+            def bad(v):
+                ws = problems(v)
+                return (any(prop in w["props"] for w in ws)
+                        or any(kind(w) not in kinds_before for w in ws))
+            # search outward from the current value in growing steps: small
+            # first (settings with huge ranges, like Base Height, need mm)
+            found = None
+            if is_int:
+                steps = [float(k) for k in range(1, int(hi - lo) + 1)]
+            else:
+                d = max(abs(cur) * 0.02, (hi - lo) * 0.0005, 1e-4)
+                steps = []
+                while d <= (hi - lo) and len(steps) < 60:
+                    steps.append(d)
+                    d *= 1.3
+            prev_d = 0.0
+            for d in steps:
+                for sign in (1, -1):
+                    v = cur + sign * d
+                    if lo <= v <= hi and not bad(v):
+                        found = (v, cur + sign * prev_d)
+                        break
+                if found:
+                    break
+                prev_d = d
+            if found is None:
+                return None, sorted(o for o in others if not o.startswith("#"))
+            good, prev = found
+            if not is_int:                    # tighten to the edge
+                for _ in range(8):
+                    mid = (good + prev) / 2
+                    if bad(mid):
+                        prev = mid
+                    else:
+                        good = mid
+                # a hair past the edge so it stays safe
+                good = good + (good - prev) * 0.5
+                good = min(hi, max(lo, good))
+            return (int(round(good)) if is_int else good), []
+        finally:
+            setattr(p, prop, cur)
+
+
+def key_character(context, ob):
+    """Write every key of the cycle from the settings, with minimal keys:
+    feet, hips (bounce + push, lowered so no knee locks), toes and body.
+    Instant enough to run on every settings change. Returns (level, msg)."""
+    p = context.scene.arantools_cycle
+    start, L = loop_range(context.scene)
+    names = [n for n in (p.foot_l, p.foot_r) if n]
+    for n in names:
+        if n not in ob.pose.bones:
+            return ('ERROR', f"No bone named '{n}' on {ob.name}.")
+    hips = (p.bounce or p.surge > 1e-6) and p.hip_bone in ob.pose.bones
+    action = _action(ob, create=True)
+    fwd = _FORWARD[p.forward]
+    try:
+        feet = [_FootRig(ob, n, fwd) for n in names]
+    except ValueError as e:
+        return ('ERROR', str(e))
+    # Centre the stride under the hips (measured once from the original
+    # animation, then kept: it never drifts)
+    apply_centers(ob, p, feet, start, L)
+
+    plans = []
+    for k, fr in enumerate(feet):
+        out = Vector((fr.h0.x, fr.h0.y, 0))
+        out = out - fwd * out.dot(fwd)
+        width_dir = out.normalized() if out.length > 1e-6 else Vector((0, 0, 0))
+        t0 = start + p.contact_start + k * L / 2
+        keys = _plan_foot(fr, p, L, fwd, width_dir)
+        _key_foot(ob, action, fr, keys, t0)
+        if p.knee_poles == 'FOLLOW':
+            _key_pole(ob, action, fr, keys, t0)
+        elif p.knee_poles == 'FIXED':
+            _key_pole_fixed(ob, action, p, fr, start, L)
+        plans.append((keys, t0))
+
+    toes = _key_toes(ob, action, p, start, L) if p.toe_curl else 0
+    body = _key_body(ob, action, p, start, L) if p.body_with_apply else (0, 0, 0)
+
+    lowered, hard = (0.0, {})
+    if hips:
+        lowered, hard = _reach_fit(ob, p, feet, plans, start, L)
+        _key_hips(ob, action, p, start, L, p.hip_height - lowered)
+    CHAR_CACHE.pop(ob.name, None)           # old strobes no longer match
+    try:
+        JERK[context.scene.name] = jerk_report(ob, p, feet, plans, start, L, lowered, hard)
+    except Exception as e:
+        JERK[context.scene.name] = [{"props": [], "problem": f"Smoothness check failed: {e!r}",
+                                     "fix": ""}]
+
+    fps = context.scene.render.fps / context.scene.render.fps_base
+    msg = f"Updated {ob.name} · {speed_text(p, fps)}"
+    level = 'WARNING' if hard else 'INFO'
+    return (level, msg)
+
+
+# ---------------------------------------------------------------------------
+# Jerkiness: what in the settings makes the motion jerky, and what to change
+# ---------------------------------------------------------------------------
+
+# Last analysis per scene: [(problem, fix)]
+JERK = {}
+
+
+def _phase_name(p, L, t):
+    """Which part of the step time t (from landing) is in, and the settings
+    that shape that part: (name, [setting ids])."""
+    t = t % L
+    if is_air_run(p):
+        u = t / L
+        if u < 0.25:
+            return "pushing back", ["toe_off_angle"]
+        if u < 0.5:
+            return "curling up behind", ["curl_angle", "lift_height"]
+        if u < 0.75:
+            return "swinging forward", ["curl_angle", "reach_angle"]
+        return "reaching down", ["reach_angle", "contact_length"]
+    Dc = min(p.contact_frames, L * 0.8)
+    Dp = min(p.toe_off_frames, Dc * 0.6)
+    Dr = min(p.reach_frames, (L - Dc) * 0.4)
+    t_lift = Dc + p.lift_at * (L - Dc - Dr)
+    if t < Dc - Dp:
+        return "planted", ["contact_length", "contact"]
+    if t < Dc:
+        return "at toe-off", ["toe_off_angle", "toe_off"]
+    if t < t_lift:
+        return "lifting after toe-off", ["curl_angle", "lift_at", "lift_height"]
+    if t < L - Dr:
+        return "swinging forward", ["curl_angle", "reach_angle"]
+    return "reaching to land", ["reach_angle", "reach"]
+
+
+def _warn(out, props, problem, fix):
+    out.append({"props": list(props), "problem": problem, "fix": fix})
+
+
+def jerk_report(ob, p, feet, plans, start, L, lowered, hard=None):
+    """Find what makes the planned motion jerky (pure math on the planned
+    keys, no frame stepping). Returns [{props, problem, fix}]: each warning
+    names the settings that cause it, so the panel can mark them."""
+    out = []
+    for name, frames in (hard or {}).items():
+        _warn(out, ["contact_length", "lift_height"],
+              f"The foot goes further than the leg reaches ({name}, frames "
+              f"{_frame_ranges(frames)})", "Shorter Step Length or less Foot Lift")
+    if not feet:
+        return out
+    dt = 0.25
+    fr, (keys, t0) = feet[0], plans[0]
+    sample = keys_sampler(keys, L)
+    n = int(L / dt)
+    ts = [i * dt for i in range(n)]
+    smp = [sample(t) for t in ts]
+    th = [q[1] for q in smp]
+    o_ank = fr.ankle0 - fr.h0
+    ank = [h + fr.rot(a) @ o_ank for h, a in smp]
+
+    rates = [abs(th[(i + 1) % n] - th[i]) / dt for i in range(n)]
+    i_max = max(range(n), key=lambda i: rates[i])
+    if math.degrees(rates[i_max]) > 20:
+        ph, props = _phase_name(p, L, ts[i_max])
+        _warn(out, props, f"The foot tilts {math.degrees(rates[i_max]):.0f}° in one "
+              f"frame while {ph}", "Soften this angle, or give it more time")
+
+    hip_pb = ob.pose.bones.get(p.hip_bone)
+    sh_pb = _arp_bone(ob, _ARP_SHIN, fr.name)
+    if fr.reach and fr.thigh_name and hip_pb is not None and sh_pb is not None:
+        th_pb = ob.pose.bones[fr.thigh_name]
+        a, b = th_pb.length, sh_pb.length
+        action = ob.animation_data.action
+        M = hip_pb.matrix @ hip_pb.matrix_basis.inverted_safe()
+        base = _hip_base(ob, action, p.hip_bone, start, L)
+        up_l = _hip_up(ob, p.hip_bone)
+        fw_l = _hip_dir(ob, p.hip_bone, _FORWARD[p.forward])
+        thigh_local = hip_pb.matrix.inverted_safe() @ th_pb.head
+        land = start + p.contact_start
+        hips_keyed = (p.bounce or p.surge > 1e-6)
+        bends, ext = [], []
+        for i, t in enumerate(ts):
+            if hips_keyed:
+                H = _hip_matrix_at(ob, p, action, hip_pb, M, base, up_l, fw_l, t0 + t,
+                                   land, p.hip_height - lowered)
+                thigh = H @ thigh_local
+            else:
+                thigh = th_pb.head
+            d = (ank[i] - thigh).length
+            ext.append(d / (a + b))
+            c = max(-1.0, min(1.0, (a * a + b * b - d * d) / (2 * a * b)))
+            bends.append(180.0 - math.degrees(math.acos(c)))
+        # a leg stretched straight can't bend: stiff, and IK pops in and out
+        straight = sorted({int(round(t0 + ts[i])) % L + start
+                           for i in range(n) if ext[i] > 0.985})
+        if straight:
+            _warn(out, ["hip_height", "contact_length", "lift_height"],
+                  f"The leg is stretched straight on frames {_frame_ranges(straight)}",
+                  "Lower Base Height, shorter Step Length or less Foot Lift "
+                  "(or turn Fit Hips to Legs on)")
+        kr = [abs(bends[(i + 1) % n] - bends[i]) / dt for i in range(n)]
+        i_k = max(range(n), key=lambda i: kr[i])
+        if kr[i_k] > 20:
+            ph, props = _phase_name(p, L, ts[i_k])
+            if ext[i_k] > 0.93:
+                _warn(out, ["hip_height", "contact_length", "lift_height"],
+                      f"The knee whips {kr[i_k]:.0f}° in one frame: the leg is almost "
+                      f"straight ({ext[i_k] * 100:.0f}% of its length) while {ph}",
+                      "Lower Base Height, shorter Step Length or less Foot Lift")
+            else:
+                _warn(out, props, f"The knee whips {kr[i_k]:.0f}° in one frame while {ph}",
+                      "Soften this setting")
+
+    if not is_air_run(p):
+        Dc = min(p.contact_frames, L * 0.8)
+        ground = p.contact_length / max(Dc, 1e-6)
+        fwd = _FORWARD[p.forward]
+
+        def vel(t):
+            return (sample((t + 0.25) % L)[0] - sample(t % L)[0]).dot(fwd) / 0.25
+        arrive = -vel(L - 0.5)
+        if abs(arrive - ground) > 0.5 * ground:
+            what = ("still swinging forward" if arrive < 0 else
+                    "faster than the ground" if arrive > ground else "slower than the ground")
+            _warn(out, ["reach_overshoot", "reach"],
+                  f"The foot lands {what} ({arrive * 100:+.1f} vs "
+                  f"{ground * 100:.1f} cm per frame)",
+                  "More Reach Past Landing makes it already pull back as it lands")
+        v_in = (sample(Dc - 0.5)[0] - sample(Dc - 0.75)[0]).length / 0.25
+        v_out = (sample(Dc + 0.5)[0] - sample(Dc + 0.25)[0]).length / 0.25
+        if v_in > 1e-5 and (v_out / v_in > 2.5 or v_in / max(v_out, 1e-5) > 2.5):
+            _warn(out, ["toe_off", "lift_at"],
+                  f"The foot's speed jumps at toe-off ({v_in * 100:.1f} > "
+                  f"{v_out * 100:.1f} cm per frame)",
+                  "Balance Heel Rise Time with Highest At")
+
+    extra = len(keys) - (8 if is_air_run(p) else 7)
+    if extra > 0:
+        _warn(out, ["lift_height", "curl_angle"],
+              f"The toes would scrape the floor, so the foot is lifted with "
+              f"{extra} extra key(s)", "More Foot Lift or less Toe Curl in Air")
+
+    if lowered > 0.002:
+        _warn(out, ["hip_height"],
+              f"Fit Hips to Legs pulled the hips down {lowered * 100:.1f} cm",
+              "Higher would straighten a knee. The leg icon turns the fit off")
+
+    ch = chains(ob)
+    if ch['SPINE'] and p.bob_amount > 1e-5 and len(ch['SPINE']) > 1:
+        over = p.head_stabilize * len(ch['SPINE']) - 1
+        if over > 0.6:
+            _warn(out, ["head_stabilize"],
+                  f"Steady Head over-corrects: the head turns {over:.1f}x the bob "
+                  "the other way", "Lower Steady Head")
+    if ch.get('NECK') and p.neck_thrust > 1e-5 and p.neck_snap < 0.15:
+        _warn(out, ["neck_snap"], "The head thrust snaps out very fast",
+              "Raise Time Moving Out")
+
+    bad = 0
+    for fc in _iter_action_fcurves(ob.animation_data.action):
+        kp = fc.keyframe_points
+        if len(kp) < 2:
+            continue
+        vals = [k.co.y for k in kp]
+        span = max(vals) - min(vals)
+        if span < 1e-4 or not _has_cycles(fc):      # tiny leftovers never show
+            continue
+        per = kp[-1].co.x - kp[0].co.x
+        ratio = L / per if per > 1e-6 else 0
+        if abs(ratio - round(ratio)) > 0.01 or round(ratio) < 1 \
+                or abs(kp[-1].co.y - kp[0].co.y) > span * 0.02:
+            bad += 1
+    if bad:
+        _warn(out, ["#fix_loop"], f"{bad} curve(s) in this action don't loop on {L} "
+              "frames, so they pop every loop", "Click Fix Loop Problems")
+    return out
+
+
+def warnings_for(scene_name, prop):
+    return [w for w in JERK.get(scene_name, []) if prop in w["props"]]
+
+
+_GEO_KEY = "arantools_cycle_geo_v3"   # v1: depended on the pose, v2: rest hips (wrong)
+_STATE = {"suspend": 0}
+
+
+def _update_rig(context):
+    p = context.scene.arantools_cycle
+    ob = bpy.data.objects.get(p.live_rig)
+    if ob is None or ob.type != 'ARMATURE':
+        ob = _rig(context)
+    return ob
+
+
+def refresh(context):
+    """Re-write the keys now if Update Character is on (and not suspended)."""
+    p = getattr(context.scene, "arantools_cycle", None)
+    if p is None or _STATE["suspend"]:
+        return
+    if not p.update_character:
+        recheck(context)              # keep the yellow dots current
+        _tag_redraw(context)
+        return
+    ob = _update_rig(context)
+    if ob is None:
+        return
+    _STATE["suspend"] += 1
+    try:
+        APPLY_MSG[context.scene.name] = key_character(context, ob)
+    except Exception as e:
+        APPLY_MSG[context.scene.name] = ('WARNING', f"Update failed: {e!r}")
+        print("Arantools Cycle Update:", repr(e))
+    finally:
+        _STATE["suspend"] -= 1
+    _tag_redraw(context)
+
+
+class suspended:
+    """with suspended(): ... change many settings, no re-keying in between."""
+
+    def __enter__(self):
+        _STATE["suspend"] += 1
+
+    def __exit__(self, *exc):
+        _STATE["suspend"] -= 1
+
+
+def recheck(context):
+    """Update the yellow dots for the current settings without keying."""
+    if _STATE["suspend"]:
+        return
+    p = context.scene.arantools_cycle
+    ob = bpy.data.objects.get(p.live_rig)
+    if ob is None or ob.type != 'ARMATURE':
+        ob = _rig(context)
+    if ob is None:
+        return
+    try:
+        JERK[context.scene.name] = analyze(context, ob)
+    except Exception as e:
+        print("Arantools Cycle check:", repr(e))
+
+
+def _on_param(self, context):
+    """A setting changed: re-key (Update on) or just re-check (Update off),
+    so the yellow dots always match the current values."""
+    if self.update_character:
+        refresh(context)
+    else:
+        recheck(context)
+    _tag_redraw(context)
+
+
+_READ_MARK = "arantools_cycle_read"
+
+
+def _on_update_toggle(self, context):
+    if self.update_character:
+        ob = _rig(context)
+        if ob is not None:
+            self.live_rig = ob.name
+            act = _action(ob)
+            # First Update on an action the tool never touched: take the
+            # settings from the animation, so the first write reproduces it
+            # instead of applying whatever the panel happens to hold.
+            if act is not None and backup_of(act) is None and not act.get(_READ_MARK):
+                with suspended():
+                    done = read_from_animation(context, ob)
+                print("Arantools Cycle: read before the first Update:", "; ".join(done))
+        refresh(context)
+    else:
+        APPLY_MSG.pop(context.scene.name, None)
+    _tag_redraw(context)
+
+
+class ARANTOOLS_OT_CycleFeet(Operator):
+    """Write the cycle's keys onto the active armature once (the same keys
+Update Character writes)"""
+    bl_idname = "arantools.cycle_feet"
+    bl_label = "Write Keys Once"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        return _rig(context) is not None
+
+    def execute(self, context):
+        ob = _rig(context)
+        level, msg = key_character(context, ob)
+        if level == 'ERROR':
+            self.report({'ERROR'}, msg)
+            return {'CANCELLED'}
+        APPLY_MSG[context.scene.name] = (level, msg)
+        _tag_redraw(context)
+        self.report({level}, msg)
+        return {'FINISHED'}
+
+
+# ============================================================================
+# Body: spine bob & tail
+# ============================================================================
+
+_CHAINS_KEY = "arantools_cycle_chains"
+_CHAIN_BASE_KEY = "arantools_cycle_chain_base_v2"
+_ARP_GUESS = {
+    'SPINE': ["c_spine_01.x", "c_spine_02.x", "c_spine_03.x", "c_neck.x", "c_head.x"],
+    'TAIL': ["c_tail_00.x", "c_tail_01.x", "c_tail_02.x", "c_tail_03.x",
+             "c_tail_04.x", "c_tail_05.x", "c_tail_06.x", "c_tail_07.x"],
+    'NECK': ["c_neck.x", "c_neck_01.x", "c_neck_02.x", "c_head.x"],
+}
+
+
+def chains(ob):
+    raw = ob.get(_CHAINS_KEY) if ob is not None else None
+    out = {'SPINE': [], 'TAIL': [], 'NECK': []}
+    if raw:
+        for k in out:
+            out[k] = [n for n in raw.get(k, []) if n in ob.pose.bones]
+    return out
+
+
+def chain_off(ob, kind):
+    """Bones of a chain that are switched off (stay still)."""
+    raw = ob.get(_CHAINS_KEY) if ob is not None else None
+    return set(raw.get(kind + "_OFF", [])) if raw else set()
+
+
+def _guess_chain(ob, kind):
+    return [n for n in _ARP_GUESS[kind] if n in ob.pose.bones]
+
+
+def _order_chain(ob, names, hip_name):
+    """Root to tip: by rest distance from the hips (rig controls are often
+    not parented to each other, so hierarchy depth can't be trusted)."""
+    hip = ob.data.bones.get(hip_name)
+    if hip is None:
+        return sorted(names, key=lambda n: (len(ob.pose.bones[n].parent_recursive), n))
+    h = hip.head_local
+    return sorted(names, key=lambda n: (ob.data.bones[n].head_local - h).length)
+
+
+def _chain_base(ob, action, pb, start, L):
+    """Base rotation (quaternion) of a chain bone: its average pose over the
+    loop before the first Key Body, kept on the action."""
+    store = dict(action.get(_CHAIN_BASE_KEY, {}))
+    if pb.name in store:
+        return Quaternion(store[pb.name])
+    prop = _rot_prop(pb)
+    n = 4 if prop in ('rotation_quaternion', 'rotation_axis_angle') else 3
+    vals = list(_DEFAULTS[prop])[:n]
+    src = _original(action)
+    for i in range(n):
+        fc = _find_action_fcurve(src, _bone_path(pb.name, prop), i)
+        if fc is not None and len(fc.keyframe_points):
+            vals[i] = sum(fc.evaluate(start + L * k / 24) for k in range(24)) / 24
+    q = _to_quat(pb, vals)
+    store[pb.name] = list(q)
+    action[_CHAIN_BASE_KEY] = store
+    return q
+
+
+def _to_quat(pb, vals):
+    if pb.rotation_mode == 'QUATERNION':
+        return Quaternion(vals).normalized()
+    if pb.rotation_mode == 'AXIS_ANGLE':
+        return Quaternion(Vector(vals[1:4]), vals[0])
+    return Euler(vals[:3], pb.rotation_mode).to_quaternion()
+
+
+def _local_axes(pb, fwd):
+    """Pitch (+ = nose down) and yaw axes of the armature, expressed in the
+    space the bone's own rotation works in (current pose)."""
+    up = Vector((0, 0, 1))
+    side = fwd.cross(up).normalized()
+    if (Matrix.Rotation(0.1, 3, side) @ fwd).z > 0:
+        side = -side
+    frame = (pb.matrix @ pb.matrix_basis.inverted()).to_3x3().normalized()
+    inv = frame.inverted_safe()
+    return (inv @ side).normalized(), (inv @ up).normalized()
+
+
+def _smooth(u):
+    return u * u * (3 - 2 * u)
+
+
+def wave(c, t, L):
+    """Value of one rotation wave component at time t (frames).
+
+    {'kind': 'cos', 'amp', 'freq', 't0'}: amp at t0, freq times per loop.
+    {'kind': 'thrust', 'amp', 't_out', 'snap'}: twice per loop; +amp at
+    t_out (furthest out), -amp half-way back; the move out takes `snap` of
+    each step, the pull in the rest."""
+    if c['kind'] == 'cos':
+        return c['amp'] * math.cos(2 * math.pi * c['freq'] * (t - c['t0']) / L)
+    P = L / 2
+    d_out = max(0.02, min(0.98, c['snap'])) * P          # in -> out
+    d_in = P - d_out                                     # out -> in
+    u = (t - c['t_out']) % P
+    if u < d_in:
+        return c['amp'] * (1 - 2 * _smooth(u / d_in))
+    return c['amp'] * (-1 + 2 * _smooth((u - d_in) / d_out))
+
+
+def _wave_times(c, L):
+    if c['kind'] == 'cos':
+        step = L / (4 * c['freq'])
+        return [c['t0'] + k * step for k in range(4 * c['freq'])]
+    P = L / 2
+    d_out = max(0.02, min(0.98, c['snap'])) * P
+    t_in = c['t_out'] + (P - d_out)
+    return [c['t_out'], t_in, c['t_out'] + P, t_in + P]
+
+
+def _loop_times(times, L):
+    """One loop of key times: everything folded into [T, T+L) after the
+    earliest, near-duplicates merged, and T+L closing the loop."""
+    T = min(times)
+    folded = sorted(T + ((t - T) % L) for t in times)
+    out = []
+    for t in folded:
+        if not out or t - out[-1] > 0.05:
+            out.append(t)
+    return out + [T + L]
+
+
+def _key_waves(ob, action, name, comps, fwd, start, L):
+    """Key one bone's rotation as base pose + the sum of its pitch and yaw
+    waves, at the waves' extremes only (minimal keys)."""
+    comps = [c for c in comps if abs(c['amp']) > 1e-6]
+    if not comps:
+        return False
+    pb = ob.pose.bones[name]
+    base = _chain_base(ob, action, pb, start, L)
+    ax_p, ax_y = _local_axes(pb, fwd)
+    prop = _rot_prop(pb)
+    times = _loop_times([t for c in comps for t in _wave_times(c, L)], L)
+    chans, prev = {}, None
+    for t in times:
+        pitch = sum(wave(c, t, L) for c in comps if c['axis'] == 'pitch')
+        yaw = sum(wave(c, t, L) for c in comps if c['axis'] == 'yaw')
+        q = Quaternion(ax_p, pitch) @ Quaternion(ax_y, yaw) @ base
+        if prop == 'rotation_euler':
+            e = q.to_euler(pb.rotation_mode, prev) if prev else q.to_euler(pb.rotation_mode)
+            prev = e
+            vals = list(e)
+        elif prop == 'rotation_quaternion':
+            if prev is not None and prev.dot(q) < 0:
+                q = -q
+            prev = q
+            vals = list(q)
+        else:
+            ax, ang = q.to_axis_angle()
+            vals = [ang, *ax]
+        for ci, v in enumerate(vals):
+            chans.setdefault(ci, []).append((t, v, 'BEZIER'))
+    for ci, keys in chans.items():
+        fc = _ensure_fcurve(ob, action, name, prop, ci)
+        if fc is not None:
+            _write_keys(fc, keys)
+    return True
+
+
+def body_waves(p, L, ch, land, hip_name=None):
+    """{bone: [wave components]} for spine bob/sway, tail, neck thrust and
+    hip lean. Bones in several chains get all their waves added together."""
+    W = {}
+
+    def add(bone, **c):
+        W.setdefault(bone, []).append(c)
+
+    sp, tl, nk = ch.get('SPINE', []), ch.get('TAIL', []), ch.get('NECK', [])
+    offs = {k: set(ch.get(k + "_OFF", ())) for k in ('SPINE', 'TAIL', 'NECK')}
+    _add = add
+
+    def add(bone, _kind=None, **c):          # noqa: F811 (wraps the add above)
+        if _kind and bone in offs[_kind]:
+            return
+        _add(bone, **c)
+    if sp and (p.bob_amount > 1e-5 or p.sway_amount > 1e-5):
+        n = len(sp)
+        for i, b in enumerate(sp):
+            a = p.bob_amount
+            if n > 1 and i == n - 1:
+                a = p.bob_amount * (1 - p.head_stabilize * n)
+            t0 = land + p.bob_phase + i * p.bob_delay
+            add(b, 'SPINE', kind='cos', axis='pitch', amp=a, freq=p.bob_freq, t0=t0)
+            add(b, 'SPINE', kind='cos', axis='yaw', amp=p.sway_amount, freq=1, t0=t0)
+    if tl and (p.tail_lift > 1e-5 or p.tail_swing > 1e-5):
+        n = len(tl)
+        for i, b in enumerate(tl):
+            k = 1 + p.tail_boost * (i / (n - 1) if n > 1 else 0)
+            t0 = land + p.tail_phase + i * p.tail_delay
+            # + pitch tips a backward bone up, so -lift = lowest at t0
+            add(b, 'TAIL', kind='cos', axis='pitch', amp=-p.tail_lift * k, freq=2, t0=t0)
+            add(b, 'TAIL', kind='cos', axis='yaw', amp=p.tail_swing * k, freq=1, t0=t0)
+    if nk and p.neck_thrust > 1e-5:
+        n = len(nk)
+        for i, b in enumerate(nk):
+            t_out = land + p.neck_timing * L + i * p.neck_lag * L
+            amp = p.neck_thrust
+            if n > 1 and i == n - 1:            # the head: stay level
+                amp = -p.neck_thrust * (n - 1) * p.neck_level
+            add(b, 'NECK', kind='thrust', axis='pitch', amp=amp, t_out=t_out, snap=p.neck_snap)
+    if hip_name and p.lean > 1e-5:
+        add(hip_name, kind='cos', axis='pitch', amp=p.lean, freq=2,
+            t0=land + p.push_timing * L)
+    return W
+
+
+def _restore_rotation(ob, action, bone):
+    """Put a bone's rotation curves back to the original animation (the
+    backup). Used when a motion is turned down to 0, so the tool's old keys
+    don't stay behind."""
+    src = backup_of(action)
+    if src is None or bone not in ob.pose.bones:
+        return
+    pb = ob.pose.bones[bone]
+    prop = _rot_prop(pb)
+    n = 4 if prop in ('rotation_quaternion', 'rotation_axis_angle') else 3
+    for i in range(n):
+        path = _bone_path(bone, prop)
+        s_fc = _find_action_fcurve(src, path, i)
+        d_fc = _find_action_fcurve(action, path, i)
+        if s_fc is None:
+            if d_fc is not None:        # wasn't animated: hold the rest value
+                rest = _DEFAULTS[prop][i]
+                _write_keys(d_fc, [(start_of(action), rest, 'CONSTANT')])
+            continue
+        if d_fc is None:
+            d_fc = _ensure_fcurve(ob, action, bone, prop, i)
+        if d_fc is None:
+            continue
+        mirror_anim._copy_curve(s_fc, d_fc, False)
+        has_cyc = any(m.type == 'CYCLES' for m in s_fc.modifiers)
+        for m in list(d_fc.modifiers):
+            if m.type == 'CYCLES' and not has_cyc:
+                d_fc.modifiers.remove(m)
+        if has_cyc:
+            _ensure_cycles(d_fc)
+        d_fc.update()
+
+
+def start_of(action):
+    kps = [k.co.x for fc in _iter_action_fcurves(action) for k in fc.keyframe_points[:1]]
+    return min(kps) if kps else 0.0
+
+
+def _key_body(ob, action, p, start, L):
+    """Returns (spine, tail, neck) bone counts keyed (hip lean included in
+    the spine count's caller message separately)."""
+    ch = chains(ob)
+    fwd = _FORWARD[p.forward]
+    land = start + p.contact_start
+    hip = p.hip_bone if p.hip_bone in ob.pose.bones else None
+    for k in ('SPINE', 'TAIL', 'NECK'):
+        ch[k + "_OFF"] = chain_off(ob, k)
+    W = body_waves(p, L, ch, land, hip)
+    keyed = {b for b, comps in W.items() if _key_waves(ob, action, b, comps, fwd, start, L)}
+    # bones whose motion is now 0 go back to the original animation
+    offs = set().union(*(ch[k + "_OFF"] for k in ('SPINE', 'TAIL', 'NECK')))
+    candidates = set(ch['SPINE']) | set(ch['TAIL']) | set(ch.get('NECK', []))
+    if hip:
+        candidates.add(hip)
+    for b in candidates - keyed - offs:
+        _restore_rotation(ob, action, b)
+    # switched-off bones stay still at their base pose (constant keys)
+    for k in ('SPINE', 'TAIL', 'NECK'):
+        for b in ch[k + "_OFF"]:
+            if b in keyed or b not in ob.pose.bones:
+                continue
+            pb = ob.pose.bones[b]
+            q = _chain_base(ob, action, pb, start, L)
+            prop = _rot_prop(pb)
+            if prop == 'rotation_euler':
+                vals = list(q.to_euler(pb.rotation_mode))
+            elif prop == 'rotation_quaternion':
+                vals = list(q)
+            else:
+                ax, ang = q.to_axis_angle()
+                vals = [ang, *ax]
+            for ci, val in enumerate(vals):
+                fc = _ensure_fcurve(ob, action, b, prop, ci)
+                if fc is not None:
+                    _write_keys(fc, [(start, val, 'CONSTANT'), (start + L, val, 'CONSTANT')])
+    return (sum(1 for b in ch['SPINE'] if b in keyed),
+            sum(1 for b in ch['TAIL'] if b in keyed),
+            sum(1 for b in ch.get('NECK', []) if b in keyed))
+
+
+def _select_bones(ob, names):
+    for pb in ob.pose.bones:
+        sel = pb.name in names
+        try:
+            pb.select = sel
+        except AttributeError:
+            pb.bone.select = sel
+
+
+class ARANTOOLS_OT_CycleSetChain(Operator):
+    """Use the selected bones as this chain (root to tip, ordered by the
+hierarchy). With nothing selected, guess the Auto-Rig Pro bones"""
+    bl_idname = "arantools.cycle_set_chain"
+    bl_label = "Set Chain"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    kind: EnumProperty(items=[('SPINE', "Spine", ""), ('TAIL', "Tail", ""), ('NECK', "Neck", "")])
+    guess: BoolProperty(default=False, options={'HIDDEN'})
+
+    @classmethod
+    def poll(cls, context):
+        return _rig(context) is not None
+
+    def execute(self, context):
+        ob = _rig(context)
+        names = [] if self.guess else [pb.name for pb in (context.selected_pose_bones or [])]
+        if names:
+            names = _order_chain(ob, names, context.scene.arantools_cycle.hip_bone)  # noqa
+        else:
+            names = _guess_chain(ob, self.kind)       # already root to tip
+        if not names:
+            self.report({'WARNING'}, "Select the bones of the chain (Pose Mode).")
+            return {'CANCELLED'}
+        raw = chains(ob)
+        for k in ('SPINE', 'TAIL', 'NECK'):
+            raw[k + "_OFF"] = [n for n in chain_off(ob, k) if n in raw[k]]
+        raw[self.kind] = names
+        raw[self.kind + "_OFF"] = [n for n in raw[self.kind + "_OFF"] if n in names]
+        ob[_CHAINS_KEY] = raw
+        self.report({'INFO'}, f"{self.kind.title()}: " + " > ".join(names))
+        refresh(context)
+        _tag_redraw(context)
+        return {'FINISHED'}
+
+
+class ARANTOOLS_OT_CycleToggleChainBone(Operator):
+    """Switch this bone on or off in the chain. Off = it stays still at its
+base pose while the rest of the chain moves"""
+    bl_idname = "arantools.cycle_toggle_chain_bone"
+    bl_label = "Bone On / Off"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    kind: EnumProperty(items=[('SPINE', "Spine", ""), ('TAIL', "Tail", ""), ('NECK', "Neck", "")])
+    bone: StringProperty()
+
+    @classmethod
+    def poll(cls, context):
+        return _rig(context) is not None
+
+    def execute(self, context):
+        ob = _rig(context)
+        raw = chains(ob)
+        for k in ('SPINE', 'TAIL', 'NECK'):
+            raw[k + "_OFF"] = sorted(chain_off(ob, k))
+        offs = set(raw[self.kind + "_OFF"])
+        offs ^= {self.bone}
+        raw[self.kind + "_OFF"] = sorted(offs)
+        ob[_CHAINS_KEY] = raw
+        refresh(context)
+        _tag_redraw(context)
+        return {'FINISHED'}
+
+
+class ARANTOOLS_OT_CycleSelectChain(Operator):
+    """Select the bones of this chain"""
+    bl_idname = "arantools.cycle_select_chain"
+    bl_label = "Select Chain"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    kind: EnumProperty(items=[('SPINE', "Spine", ""), ('TAIL', "Tail", ""), ('NECK', "Neck", "")])
+
+    @classmethod
+    def poll(cls, context):
+        return _rig(context) is not None
+
+    def execute(self, context):
+        ob = _rig(context)
+        _select_bones(ob, set(chains(ob)[self.kind]))
+        return {'FINISHED'}
+
+
+class ARANTOOLS_OT_CycleKeyBody(Operator):
+    """Key only the spine bob and the tail (same timing as Apply to
+Character)"""
+    bl_idname = "arantools.cycle_key_body"
+    bl_label = "Key Body Only"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        ob = _rig(context)
+        return ob is not None and any(chains(ob).values())
+
+    def execute(self, context):
+        ob = _rig(context)
+        start, L = loop_range(context.scene)
+        sp, tl, nk = _key_body(ob, _action(ob, create=True), context.scene.arantools_cycle, start, L)
+        context.view_layer.update()
+        self.report({'INFO'}, f"Keyed spine ({sp}), tail ({tl}) and neck ({nk}) bones.")
+        return {'FINISHED'}
+
+
+class ARANTOOLS_OT_CycleResetBase(Operator):
+    """Use the current pose of the spine and tail bones as the base the bob
+and swing are added to (instead of the average pose from before the first
+Key Body)"""
+    bl_idname = "arantools.cycle_reset_base"
+    bl_label = "Base = Current Pose"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        ob = _rig(context)
+        return ob is not None and _action(ob) is not None
+
+    def execute(self, context):
+        ob = _rig(context)
+        action = _action(ob)
+        store = {}
+        bones = {n for names in chains(ob).values() for n in names}
+        if context.scene.arantools_cycle.hip_bone in ob.pose.bones:
+            bones.add(context.scene.arantools_cycle.hip_bone)
+        for n in sorted(bones):
+                pb = ob.pose.bones[n]
+                store[n] = list(_to_quat(pb, list(getattr(pb, _rot_prop(pb)))))
+        action[_CHAIN_BASE_KEY] = store
+        self.report({'INFO'}, f"Base pose stored for {len(store)} bone(s).")
+        return {'FINISHED'}
+
+
+# ============================================================================
+# Read from Animation: fill the settings from the current action
+# ============================================================================
+
+def _wrap(x, period):
+    """x into [-period/2, period/2)."""
+    return (x + period / 2) % period - period / 2
+
+
+def _harmonic(xs, k, L):
+    """Amplitude and peak time (frames from the first sample) of the k-th
+    harmonic of a looping signal sampled once per frame."""
+    n = len(xs)
+    re = sum(x * math.cos(2 * math.pi * k * t / L) for t, x in enumerate(xs)) * 2 / n
+    im = sum(x * math.sin(2 * math.pi * k * t / L) for t, x in enumerate(xs)) * 2 / n
+    amp = math.hypot(re, im)
+    peak = (math.atan2(im, re) / (2 * math.pi * k) * L) % (L / k)
+    return amp, peak
+
+
+def _unwrap(vals):
+    out = [vals[0]]
+    for v in vals[1:]:
+        d = _wrap(v - out[-1], 2 * math.pi)
+        out.append(out[-1] + d)
+    return out
+
+
+def _planted_run(zs, tol, along=None):
+    """Longest cyclic run of planted frames: (first index, length) or None.
+
+    Planted = near the lowest height (tol) and, when `along` (the toe's
+    position along the forward axis per frame) is given, sliding backward
+    with the ground: hand-keyed feet wobble a few mm in height while planted,
+    and a foot that has just lifted off is still low but has stopped
+    sliding back."""
+    n = len(zs)
+    low = min(zs)
+    on = [z - low < tol for z in zs]
+    if along is not None:
+        back = [along[i - 1] - along[i] for i in range(n)]     # into frame i
+        moving = sorted(b for b, o in zip(back, on) if o and b > 0)
+        if moving:
+            ground = moving[len(moving) // 2]
+            on = [o and (back[i] > 0.5 * ground or back[(i + 1) % n] > 0.5 * ground)
+                  for i, o in enumerate(on)]
+    if all(on) or not any(on):
+        return None
+    best = None
+    for i in range(n):
+        if on[i] and not on[i - 1]:          # a run starts here
+            j = 0
+            while on[(i + j) % n] and j < n:
+                j += 1
+            if best is None or j > best[1]:
+                best = (i, j)
+    return best
+
+
+def read_from_animation(context, ob):
+    """Measure the active action and write the Cycle settings. Returns a
+    list of what was read."""
+    scene = context.scene
+    p = scene.arantools_cycle
+    start, L = loop_range(scene)
+    fwd = _FORWARD[p.forward]
+    up = Vector((0, 0, 1))
+    side = fwd.cross(up).normalized()
+    P = ob.pose.bones
+    action = _action(ob)
+    done = []
+
+    feet = []
+    for n in (p.foot_l, p.foot_r):
+        if n in P:
+            try:
+                feet.append(_FootRig(ob, n, fwd))
+            except ValueError:
+                pass
+    ch = chains(ob)
+    hip_pb = P.get(p.hip_bone)
+
+    # ---- sample every frame of the loop once -----------------------------
+    keep = scene.frame_current
+    S = {"toe": {fr.name: [] for fr in feet}, "head": {fr.name: [] for fr in feet},
+         "hip": [], "hip_pos": [], "dirs": {}}
+    names = ([p.hip_bone] if hip_pb else []) + ch['SPINE'] + ch['TAIL']
+    for nme in names:
+        S["dirs"][nme] = []
+    for f in range(start, start + L):
+        scene.frame_set(f)
+        for fr in feet:
+            toe = _arp_bone(ob, _ARP_TOE_PIVOT, fr.name)
+            S["toe"][fr.name].append((toe.head if toe else fr.pb.head).copy())
+            S["head"][fr.name].append(fr.pb.head.copy())
+        if hip_pb:
+            S["hip"].append(hip_pb.head.z)
+            S["hip_pos"].append(hip_pb.head.copy())
+        for nme in names:
+            pb = P[nme]
+            S["dirs"][nme].append((pb.tail - pb.head).normalized())
+    scene.frame_set(keep)
+
+    # ---- feet ---------------------------------------------------------------
+    if feet:
+        fl = feet[0]
+        tol = (fl.reach or 0.15) * 0.03        # ~9 mm on this bird
+        zs = [t.z for t in S["toe"][fl.name]]
+        run = _planted_run(zs, tol, [t.dot(fwd) for t in S["toe"][fl.name]])
+        if run:
+            i0, n_on = run
+            p.land_at = i0 / L
+            p.contact = max(1, n_on - 1) / L
+            toes = S["toe"][fl.name]
+            a, b = toes[i0], toes[(i0 + n_on - 1) % L]
+            p.contact_length = max(0.0, (a - b).dot(fwd))
+            # toe-off: planted frames at the end where the heel is up
+            pf = _find_action_fcurve(action, _bone_path(fl.name, 'rotation_euler'), fl.pitch_index) \
+                if action else None
+            if pf is not None:
+                theta = [pf.evaluate(start + i) * fl.pitch_sign for i in range(L)]
+                peel = 0
+                for j in range(n_on - 1, 0, -1):
+                    if theta[(i0 + j) % L] > math.radians(8):
+                        peel += 1
+                    else:
+                        break
+                peel_frames = max(1, min(peel, int(p.contact_frames * 0.6) or 1))
+                p.toe_off = min(0.6, peel_frames / max(p.contact_frames, 1e-6))
+                p.toe_off_angle = max(0.0, theta[(i0 + n_on - 1) % L])
+                swing = [theta[(i0 + n_on - 1 + j) % L] for j in range(L - n_on + 1)]
+                p.curl_angle = max(0.0, max(swing))
+                p.reach_angle = max(0.0, -min(swing[len(swing) // 2:]))
+            heads = S["head"][fl.name]
+            hz = [h.z - fl.h0.z for h in heads]
+            k_top = max(range(L), key=lambda i: hz[i])
+            p.lift_height = max(0.0, hz[k_top])
+            # same timing formula as the planner (_plan_foot)
+            Dc = min(p.contact_frames, L * 0.8)
+            Dr = min(p.reach_frames, (L - Dc) * 0.4)
+            t_top = (k_top - i0) % L
+            p.lift_at = min(0.9, max(0.05, (t_top - Dc) / max(L - Dc - Dr, 1e-6)))
+            # where the contact sits and how wide, against the same centring
+            # the planner keeps (stored the first time it keyed this rig)
+            apply_centers(ob, p, feet, start, L)
+            offs, widths = [], []
+            for k, fr in enumerate(feet):
+                tz = [t.z for t in S["toe"][fr.name]]
+                r = _planted_run(tz, tol, [t.dot(fwd) for t in S["toe"][fr.name]])
+                if not r:
+                    continue
+                land = S["toe"][fr.name][r[0]]
+                mid_planned = fr.toe0 + fwd * (fr.center_shift + p.contact_length / 2)
+                offs.append((land - mid_planned).dot(fwd))
+                out = Vector((fr.h0.x, fr.h0.y, 0))
+                out = out - fwd * out.dot(fwd)
+                if out.length > 1e-6:
+                    # the planner moves the foot by Step Width minus the
+                    # Feet Toward Center pull: undo the pull here
+                    widths.append((land - fr.toe0).dot(out.normalized())
+                                  + out.length * p.center_pull)
+            if offs:
+                p.contact_offset = sum(offs) / len(offs)
+            if widths:
+                p.step_width = sum(widths) / len(widths)
+            done.append(f"feet: lands at {p.land_at:.2f}, contact {p.contact:.2f} of the "
+                        f"loop, {p.contact_length * 100:.0f} cm")
+        else:
+            done.append("feet: never planted (left foot), timing not read")
+
+    # ---- hips ---------------------------------------------------------------
+    if S["hip"]:
+        zs = S["hip"]
+        mean = sum(zs) / L
+        p.bounce_down = max(0.0, mean - min(zs))
+        p.bounce_up = max(0.0, max(zs) - mean)
+        t_min = min(range(L), key=lambda i: zs[i])
+        p.bounce_shift = _wrap(t_min - p.contact_start - p.contact_frames / 2, L / 2) / L
+        p.hip_height = 0.0
+        p.bounce_scale = 1.0
+        p.bounce = (p.bounce_down + p.bounce_up) > 1e-4
+        if action is not None and _HIP_BASE_KEY in action.keys():
+            del action[_HIP_BASE_KEY]          # re-measure the average on Apply
+        # stride push: forward surge and forward lean, twice per loop
+        # Only motion that repeats every STEP counts as push/lean; a
+        # once-per-loop sway or pitch stays as you keyed it (not replaced).
+        fw = [h.dot(fwd) for h in S["hip_pos"]]
+        amp, pk = _harmonic(fw, 2, L)
+        amp1, _ = _harmonic(fw, 1, L)
+        p.surge = amp if amp > amp1 else 0.0
+        p.push_timing = ((pk - p.contact_start) % (L / 2)) / L
+        hp = _unwrap([math.atan2(d.z, d.dot(fwd)) for d in S["dirs"][p.hip_bone]])
+        lamp, lpk = _harmonic([-x for x in hp], 2, L)
+        lamp1, _ = _harmonic([-x for x in hp], 1, L)
+        p.lean = lamp if lamp > lamp1 else 0.0
+        done.append(f"hips: bounce {p.bounce_down * 100:.1f} cm down, "
+                    f"{p.bounce_up * 100:.1f} cm up, push {p.surge * 100:.1f} cm, "
+                    f"lean {math.degrees(p.lean):.1f} deg")
+
+    # ---- spine and tail: local pitch / yaw waves -----------------------------
+    def angles(nme, back):
+        ds = S["dirs"][nme]
+        sgn = -1.0 if back else 1.0
+        pitch = _unwrap([math.atan2(d.z, sgn * d.dot(fwd)) * sgn for d in ds])
+        yaw = _unwrap([math.atan2(d.dot(side), sgn * d.dot(fwd)) for d in ds])
+        return pitch, yaw
+
+    def local_waves(chain, back):
+        ref = p.hip_bone if hip_pb else None
+        prev = angles(ref, False) if ref else ([0.0] * L, [0.0] * L)
+        out = []
+        for nme in chain:
+            cur = angles(nme, back)
+            # same convention for parent and child: compare as world pitch
+            out.append(([c - q for c, q in zip(cur[0], prev[0])],
+                        [c - q for c, q in zip(cur[1], prev[1])]))
+            prev = cur
+        return out
+
+    if ch['SPINE']:
+        waves = local_waves(ch['SPINE'], False)
+        k = 2
+        best = max((1, 2, 3), key=lambda kk: _harmonic([-x for x in waves[0][0]], kk, L)[0])
+        k = best
+        amp0, pk0 = _harmonic([-x for x in waves[0][0]], k, L)
+        if len(waves) > 1:
+            amps = [_harmonic([-x for x in w[0]], k, L) for w in waves[:-1]]
+            p.bob_amount = sum(a for a, _ in amps) / len(amps)
+            dl = [_wrap(amps[i + 1][1] - amps[i][1], L / k) for i in range(len(amps) - 1)]
+            if dl:
+                p.bob_lag = max(0.0, sum(dl) / len(dl)) / L
+            # head: signed amplitude along the chain's own phase
+            n = len(waves)
+            xs = [-x for x in waves[-1][0]]
+            t_head = pk0 + (n - 1) * p.bob_delay      # when the head's own wave peaks
+            re = sum(x * math.cos(2 * math.pi * k * (t - t_head) / L)
+                     for t, x in enumerate(xs)) * 2 / L
+            if p.bob_amount > 1e-5:
+                p.head_stabilize = min(1.0, max(0.0, (1 - re / p.bob_amount) / n))
+        else:
+            p.bob_amount = amp0
+        p.bob_freq = k
+        p.bob_timing = _wrap(pk0 - p.contact_start, L / k) / L
+        p.sway_amount = _harmonic(waves[0][1], 1, L)[0]
+        done.append(f"spine: bob {math.degrees(p.bob_amount):.1f} deg x{k}, "
+                    f"delay {p.bob_lag:.3f} per bone")
+    if ch['TAIL']:
+        waves = local_waves(ch['TAIL'], True)
+        lifts = [_harmonic([-x for x in w[0]], 2, L) for w in waves]
+        swings = [_harmonic(w[1], 1, L) for w in waves]
+        p.tail_lift = lifts[0][0]
+        p.tail_swing = swings[0][0]
+        p.tail_timing = _wrap(lifts[0][1] + L / 4 - p.contact_start, L / 2) / L
+        if len(lifts) > 1:
+            dl = [_wrap(lifts[i + 1][1] - lifts[i][1], L / 2) for i in range(len(lifts) - 1)]
+            p.tail_lag = max(0.0, sum(dl) / len(dl)) / L
+            if lifts[0][0] > 1e-5:
+                p.tail_boost = max(0.0, lifts[-1][0] / lifts[0][0] - 1)
+        done.append(f"tail: lift {math.degrees(p.tail_lift):.1f} deg, "
+                    f"swing {math.degrees(p.tail_swing):.1f} deg")
+    if action is not None and (ch['SPINE'] or ch['TAIL']) and _CHAIN_BASE_KEY in action.keys():
+        del action[_CHAIN_BASE_KEY]
+    if action is not None:
+        action[_READ_MARK] = True
+    return done
+
+
+class ARANTOOLS_OT_CycleRead(Operator):
+    """Fill the Gait Intention, Placement and Body settings by measuring the
+current action (landing frame, contact, lift, foot angles, hip bounce,
+spine bob, tail). Apply to Character then rebuilds it cleanly"""
+    bl_idname = "arantools.cycle_read"
+    bl_label = "Read from Animation"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        ob = _rig(context)
+        return ob is not None and _action(ob) is not None
+
+    def execute(self, context):
+        ob = _rig(context)
+        with suspended():
+            done = read_from_animation(context, ob)
+        refresh(context)
+        APPLY_MSG[context.scene.name] = ('INFO', "Read: " + ". ".join(done))
+        _tag_redraw(context)
+        self.report({'INFO'}, "Read from animation: " + "; ".join(done))
+        return {'FINISHED'}
+
+
+# ============================================================================
+# Check / Fix / Clean
+# ============================================================================
+
+def _knee_angle(P, thigh, shin):
+    a = P[thigh].tail - P[thigh].head
+    b = P[shin].tail - P[shin].head
+    if a.length < 1e-9 or b.length < 1e-9:
+        return 0.0
+    return math.degrees(a.angle(b))
+
+
+def check_cycle(context, ob):
+    scene = context.scene
+    p = scene.arantools_cycle
+    start, L = loop_range(scene)
+    action = _action(ob)
+    lines = []
+    if action is None:
+        return [('ERROR', "No action on the armature.")]
+    lines.append(('TIME', f"{action.name}: frames {start}-{start + L - 1}, loops every {L}"))
+
+    period_bad, seam_bad, no_cycles, moving = [], [], [], 0
+    for fc in _iter_action_fcurves(action):
+        kp = fc.keyframe_points
+        if len(kp) < 2:
+            continue
+        vals = [k.co.y for k in kp]
+        span = max(vals) - min(vals)
+        if span < 1e-4:
+            continue
+        moving += 1
+        m = mirror_anim._PATH_RE.match(fc.data_path)
+        label = f"{m.group(1)} {m.group(2)}[{fc.array_index}]" if m else \
+            f"{fc.data_path}[{fc.array_index}]"
+        if _has_cycles(fc):
+            per = kp[-1].co.x - kp[0].co.x
+            ratio = L / per if per > 1e-6 else 0
+            if abs(ratio - round(ratio)) > 0.01 or round(ratio) < 1:
+                period_bad.append(f"{label}: loops every {per:g}")
+            jump = abs(kp[-1].co.y - kp[0].co.y)
+            if jump > span * 0.02:
+                seam_bad.append(f"{label}: jumps {jump:.3g} at the seam")
+        else:
+            if abs(fc.evaluate(start) - fc.evaluate(start + L)) > span * 0.02:
+                no_cycles.append(label)
+    lines.append(('INFO', f"{moving} moving curve(s)."))
+    for title, items, icon in (("Loop length is not the loop", period_bad, 'ERROR'),
+                               ("Last key differs from first (pop)", seam_bad, 'ERROR'),
+                               ("No Cycles and start != end", no_cycles, 'ERROR')):
+        if items:
+            lines.append((icon, f"{title}: {len(items)}"))
+            for it in items[:12]:
+                lines.append(('BLANK1', "   " + it))
+            if len(items) > 12:
+                lines.append(('BLANK1', f"   ... {len(items) - 12} more"))
+    if not (period_bad or seam_bad or no_cycles):
+        lines.append(('CHECKMARK', "Every moving curve loops cleanly."))
+
+    # --- Feet ---------------------------------------------------------------
+    P = ob.pose.bones
+    feet = []
+    for n in (p.foot_l, p.foot_r):
+        if n in P:
+            toe = _arp_bone(ob, _ARP_TOE_PIVOT, n)
+            th = _arp_bone(ob, _ARP_THIGH, n)
+            sh = _arp_bone(ob, _ARP_SHIN, n)
+            feet.append((n, toe.name if toe else n, th.name if th else None,
+                         sh.name if sh else None))
+    if not feet:
+        return lines
+    fps = scene.render.fps / scene.render.fps_base
+    keep = scene.frame_current
+    samples = {n: [] for n, *_ in feet}
+    legs = {}
+    for f in range(start, start + L + 1):
+        scene.frame_set(f)
+        if f < start + L:
+            legs[f] = {n: leg_points(ob, n) for n, *_ in feet}
+        for n, toe, th, sh in feet:
+            pt = P[toe].head.copy()
+            knee = _knee_angle(P, th, sh) if th and sh else None
+            samples[n].append((f, pt, knee))
+    scene.frame_set(keep)
+    _cache_legs(ob, p, start, L, legs)
+
+    fwd = _FORWARD[p.forward]
+    speeds = {}
+    for n, toe, th, sh in feet:
+        s = samples[n]
+        ground = min(x[1].z for x in s)
+        tol = 0.004 if not th else P[th].length * 0.03
+        planted = [i for i, x in enumerate(s) if x[1].z - ground < tol]
+        v = []
+        for i in planted:
+            if i + 1 < len(s) and (i + 1) in planted:
+                d = s[i + 1][1] - s[i][1]
+                v.append(-d.dot(fwd) * fps)
+        side = n
+        if planted:
+            lines.append(('SNAP_FACE', f"{side}: planted {len(planted)} frame(s) "
+                                        f"({_frame_ranges(s[i][0] for i in planted)})"))
+        else:
+            lines.append(('ERROR', f"{side}: never on the ground"))
+        if v:
+            mean = sum(v) / len(v)
+            speeds[n] = mean
+            spread = max(v) - min(v)
+            icon = 'CHECKMARK' if spread < max(0.05, abs(mean) * 0.15) else 'ERROR'
+            lines.append((icon, f"   ground speed {mean:.2f} m/s, varies {spread:.2f}"))
+        knees = [x[2] for x in s if x[2] is not None]
+        if knees:
+            locked = [s[i][0] for i, x in enumerate(s) if x[2] is not None and x[2] < 3.0]
+            snaps = [s[i + 1][0] for i in range(len(s) - 1)
+                     if s[i][2] is not None and abs(s[i + 1][2] - s[i][2]) > 25.0]
+            if locked:
+                lines.append(('ERROR', f"   knee straight on {_frame_ranges(locked)}"))
+            if snaps:
+                lines.append(('ERROR', f"   knee snaps (>25 deg/frame) on {_frame_ranges(snaps)}"))
+            if not locked and not snaps:
+                lines.append(('CHECKMARK', f"   knee bends {min(knees):.0f}-{max(knees):.0f} deg, smooth"))
+    if len(speeds) == 2:
+        a, b = speeds.values()
+        if abs(a - b) > max(0.05, abs(a) * 0.1):
+            lines.append(('ERROR', f"Feet move at different speeds ({a:.2f} vs {b:.2f} m/s): "
+                                   "one will slide in game"))
+    return lines
+
+
+class ARANTOOLS_OT_CycleCheck(Operator):
+    """Check the active armature's action as a loop: curves whose loop length
+does not match the scene range, seam pops, planted-foot sliding, knees that
+lock straight or snap"""
+    bl_idname = "arantools.cycle_check"
+    bl_label = "Check Cycle"
+
+    @classmethod
+    def poll(cls, context):
+        return _rig(context) is not None
+
+    def execute(self, context):
+        ob = _rig(context)
+        lines = check_cycle(context, ob)
+        _REPORT[context.scene.name] = lines
+        bad = sum(1 for icon, _t in lines if icon == 'ERROR')
+        text = "\n".join(t for _i, t in lines)
+        context.window_manager.clipboard = text
+        self.report({'WARNING' if bad else 'INFO'},
+                    f"Check: {bad} problem(s). Full report copied to the clipboard.")
+        return {'FINISHED'}
+
+
+class ARANTOOLS_OT_CycleFix(Operator):
+    """Make every moving curve loop over the scene range: add missing Cycles
+modifiers, stretch or squash each curve's keys so it repeats exactly once (or
+a whole number of times) per loop, and set the last key equal to the first"""
+    bl_idname = "arantools.cycle_fix"
+    bl_label = "Fix Loop Problems"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    selected_only: BoolProperty(name="Selected Bones Only", default=False)
+
+    @classmethod
+    def poll(cls, context):
+        ob = _rig(context)
+        return ob is not None and _action(ob) is not None
+
+    def execute(self, context):
+        ob = _rig(context)
+        start, L = loop_range(context.scene)
+        sel = {pb.name for pb in (context.selected_pose_bones or [])} if self.selected_only else None
+        rescaled = closed = added = 0
+        for fc in _iter_action_fcurves(_action(ob, write=True)):
+            m = mirror_anim._PATH_RE.match(fc.data_path)
+            if sel is not None and (not m or m.group(1) not in sel):
+                continue
+            kp = fc.keyframe_points
+            if len(kp) < 2:
+                continue
+            vals = [k.co.y for k in kp]
+            if max(vals) - min(vals) < 1e-5:
+                continue
+            if not _has_cycles(fc):
+                fc.modifiers.new('CYCLES')
+                added += 1
+            first = kp[0].co.x
+            per = kp[-1].co.x - first
+            if per > 1e-6:
+                n = max(1, round(L / per))
+                target = L / n
+                if abs(per - target) > 0.01:
+                    s = target / per
+                    for k in kp:
+                        for pt in (k.co, k.handle_left, k.handle_right):
+                            pt.x = first + (pt.x - first) * s
+                    rescaled += 1
+            dv = kp[0].co.y - kp[-1].co.y
+            if abs(dv) > 1e-6:
+                last = kp[-1]
+                last.co.y += dv
+                last.handle_left.y += dv
+                last.handle_right.y += dv
+                closed += 1
+            fc.update()
+        context.view_layer.update()
+        self.report({'INFO'}, f"Rescaled {rescaled}, closed {closed} seam(s), "
+                              f"added Cycles to {added} curve(s).")
+        refresh(context)
+        return {'FINISHED'}
+
+
+class ARANTOOLS_OT_CycleClean(Operator):
+    """Delete curves of the active action that never move and sit at the
+bone's rest value (keys that do nothing). Curves holding a non-rest pose are
+kept"""
+    bl_idname = "arantools.cycle_clean"
+    bl_label = "Clean Flat Keys"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        ob = _rig(context)
+        return ob is not None and _action(ob) is not None
+
+    def execute(self, context):
+        ob = _rig(context)
+        action = _action(ob, write=True)
+        removed = kept = 0
+        doomed = []
+        for fc in _iter_action_fcurves(action):
+            m = mirror_anim._PATH_RE.match(fc.data_path)
+            if not m or m.group(2) not in _DEFAULTS:
+                continue
+            vals = [k.co.y for k in fc.keyframe_points]
+            if not vals or max(vals) - min(vals) > 1e-6:
+                continue
+            rest = _DEFAULTS[m.group(2)][fc.array_index] if fc.array_index < len(_DEFAULTS[m.group(2)]) else None
+            # A Cycles modifier changes nothing on a flat curve; noise would.
+            busy = any(m.type != 'CYCLES' for m in fc.modifiers)
+            if rest is not None and abs(vals[0] - rest) < 1e-5 and not busy:
+                doomed.append(fc)
+            else:
+                kept += 1
+        for fc in doomed:
+            removed += _remove_fcurve(action, fc)
+        context.view_layer.update()
+        self.report({'INFO'}, f"Removed {removed} flat curve(s); kept {kept} flat curve(s) "
+                              "that hold a non-rest pose.")
+        refresh(context)
+        return {'FINISHED'}
+
+
+def _remove_fcurve(action, fc):
+    legacy = getattr(action, 'fcurves', None)
+    if legacy is not None:
+        try:
+            legacy.remove(fc)
+            return 1
+        except Exception:
+            pass
+    for layer in getattr(action, 'layers', []):
+        for strip in getattr(layer, 'strips', []):
+            for bag in getattr(strip, 'channelbags', []):
+                try:
+                    bag.fcurves.remove(fc)
+                    return 1
+                except Exception:
+                    continue
+    return 0
+
+
+# ============================================================================
+# UI
+# ============================================================================
+
+# ============================================================================
+# Registration
+# ============================================================================
+
+classes = [
+    ARANTOOLS_CycleProps,
+    ARANTOOLS_OT_CycleCaptureA,
+    ARANTOOLS_OT_CycleKeySwing,
+    ARANTOOLS_OT_CycleOffset,
+    ARANTOOLS_OT_CycleMirrorHalf,
+    ARANTOOLS_OT_CycleFeet,
+    ARANTOOLS_OT_CycleCaptureToes,
+    ARANTOOLS_OT_CycleShowToes,
+    ARANTOOLS_OT_CycleKeyToes,
+    ARANTOOLS_OT_CycleSetChain,
+    ARANTOOLS_OT_CycleToggleChainBone,
+    ARANTOOLS_OT_CycleSelectChain,
+    ARANTOOLS_OT_CycleKeyBody,
+    ARANTOOLS_OT_CycleResetBase,
+    ARANTOOLS_OT_CycleRestore,
+    ARANTOOLS_OT_CycleRead,
+    ARANTOOLS_OT_CycleCheck,
+    ARANTOOLS_OT_CycleFix,
+    ARANTOOLS_OT_CycleClean,
+]
+
+
+def register():
+    for c in classes:
+        bpy.utils.register_class(c)
+    bpy.types.Scene.arantools_cycle = PointerProperty(type=ARANTOOLS_CycleProps)
+    from . import cycle_preview, cycle_panels
+    cycle_preview.register()
+    cycle_panels.register()
+
+
+def unregister():
+    from . import cycle_preview, cycle_panels
+    cycle_panels.unregister()
+    cycle_preview.unregister()
+    if hasattr(bpy.types.Scene, 'arantools_cycle'):
+        del bpy.types.Scene.arantools_cycle
+    for c in reversed(classes):
+        try:
+            bpy.utils.unregister_class(c)
+        except Exception:
+            pass

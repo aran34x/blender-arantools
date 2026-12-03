@@ -6,7 +6,16 @@ Mesh-based relaxation of the generated feather cards so feathers stop going thro
 the generated shape. The guide (vertices, attributes, parameters) is never touched: the result is
 written to a shape key on the generated mesh, which `feather_cards` keeps across regeneration.
 
-Solver (position based, per iteration):
+Two methods:
+
+Layer (experimental, exact and repeatable): every generated point may only slide along its own card's
+normal (in / out of the coat), never sideways, so cards keep their outline and just bend over or
+under each other. Each pass collects the places where a feather is on the wrong side of a
+neighbour (or too close) and finds the smallest set of slides that fixes them all — roots resist,
+tips give way, the slide is spread along the card so it bends smoothly — then checks again, until
+nothing crosses. No momentum, no shape springs, no randomness.
+
+Simulate (default) — position based, per iteration:
   1. Optional momentum ("wiggle") from the previous step.
   2. Shape retention: every vertex is pulled back toward its rest position; strength fades from
      root (stiff) to tip (free) — and the base can be pinned outright.
@@ -19,9 +28,6 @@ Solver (position based, per iteration):
      over C over A", which can never be satisfied and makes the cards fight forever.
   6. Collision meshes (a collection): vertices are pushed out along the surface normal.
   7. Pins and max-offset clamp.
-  8. Mirror: a feather and its built-in mirror copy are kept exact mirror images (averaged every
-     step) and on their own sides of the mirror plane ("clipping"), so both sides of the bird get
-     the same result and a feather never fights its own copy across the centre line.
 Contacts are found with a vectorised uniform-grid broad phase and solved with vectorised
 point-triangle tests — no per-vertex Python loops — and the work is split into time-boxed chunks
 so Blender stays responsive while it runs.
@@ -31,7 +37,7 @@ import time
 
 import bpy
 import numpy as np
-from bpy.props import BoolProperty, FloatProperty, IntProperty, PointerProperty, StringProperty
+from bpy.props import BoolProperty, EnumProperty, FloatProperty, IntProperty, PointerProperty, StringProperty
 from bpy.types import Operator, PropertyGroup
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
@@ -56,6 +62,38 @@ def _tag_redraw_all():
 # ============================================================================
 
 class ARANTOOLS_PG_FixOverlaps(PropertyGroup):
+    method: EnumProperty(
+        name="Method",
+        items=(
+            ('WIGGLE', "Simulate", "Physics-like relaxation with shape springs; set Wiggle to 0 for no momentum"),
+            ('LAYER', "Layer", "Experimental. Exact and repeatable: points only slide in / out along their own "
+                               "card, by the least needed so the cards stack instead of crossing"),
+        ),
+        default='WIGGLE',
+    )
+    layer_seed: IntProperty(
+        name="Tie Seed", default=0, min=0,
+        description="Which feather goes on top is whichever already is over most of the area where the two "
+                    "overlap. Only an exact tie (e.g. a feather and its mirror copy on the centre line) is a "
+                    "coin flip — change the seed to flip those",
+    )
+    layer_value: IntProperty(
+        name="Layer", default=1, min=0, soft_max=50,
+        description="Layer to give the picked feathers: higher goes on top. 0 = Auto (whichever is already "
+                    "on top over most of the overlap). Two feathers on the same layer: a coin flip (Tie Seed)",
+    )
+    show_layers: BoolProperty(
+        name="Show Layers", default=True,
+        description="Show each feather's layer number in Feather Select",
+    )
+    order_top_first: BoolProperty(
+        name="First Click on Top", default=False,
+        description="Layer by Clicks: the first feather clicked goes on top (off: the first one goes at the bottom)",
+    )
+    layer_passes: IntProperty(
+        name="Passes", default=24, min=1, max=200,
+        description="Check / fix rounds (stops as soon as nothing crosses)",
+    )
     # ── Shape retention ──
     pin_base: BoolProperty(
         name="Pin Base", default=False,
@@ -114,12 +152,19 @@ class ARANTOOLS_PG_FixOverlaps(PropertyGroup):
 
     # ── Collision meshes ──
     use_collision: BoolProperty(
-        name="Collision Meshes", default=False,
-        description="Also keep feathers outside the meshes in the chosen collection",
+        name="Collision", default=True,
+        description="Push feather tips out of the collision meshes: the chosen collection, or the Rig tab's "
+                    "Body / the Surface mesh when no collection is set. Bases may stay inside",
     )
     collision_collection: PointerProperty(
         name="Collision Collection", type=bpy.types.Collection,
-        description="Meshes the feathers must stay outside of (normals should point outward)",
+        description="Meshes the feather tips must stay outside of (normals pointing outward). "
+                    "Empty = the Rig tab's Body, else the Surface / Projection mesh",
+    )
+    collision_start: FloatProperty(
+        name="Collide From", default=0.25, min=0.0, max=1.0, subtype='FACTOR',
+        description="How far along each feather (0 = base, 1 = tip) collision starts; it fades in over the "
+                    "next quarter. Bases are expected to sit in the body",
     )
     collision_gap_rel: FloatProperty(
         name="Collision Gap", default=0.005, min=0.0, soft_max=0.1, precision=3,
@@ -223,24 +268,32 @@ def _hidden_points(guide_obj, out_obj, vert_card, card_chain):
     return hidden
 
 
-def _collision_geometry(settings, out_obj, depsgraph):
-    """Triangles of every mesh in the collision collection, in the generated mesh's local space.
+def _collision_geometry(settings, out_obj, depsgraph, guide_obj=None):
+    """Triangles of every collision mesh, in the generated mesh's local space, at REST (the feathers
+    are solved at rest): the collision collection, or the body when no collection is set.
 
     Returns `(verts (V, 3), tris (T, 3))` or None.
     """
-    coll = settings.collision_collection
-    if not settings.use_collision or coll is None:
+    if not settings.use_collision:
         return None
+    coll = settings.collision_collection
+    if coll is not None:
+        objs = list(coll.all_objects)
+    else:
+        body = _body_object(guide_obj) if guide_obj is not None else None
+        objs = [body] if body is not None else []
     to_local = out_obj.matrix_world.inverted_safe()
     verts, tris = [], []
-    for obj in coll.all_objects:
+    for obj in objs:
         if obj.type != 'MESH' or obj == out_obj:
             continue
         fprops = getattr(obj, "arantools_feather", None)
         if fprops is not None and (fprops.is_feather_guide or fprops.is_feather_output):
             continue
-        obj_eval = obj.evaluated_get(depsgraph)
-        mesh = obj_eval.to_mesh()
+        # A rigged mesh is taken undeformed (its rest pose, like the feathers); others as evaluated
+        posed = any(m.type == 'ARMATURE' and m.show_viewport for m in obj.modifiers)
+        obj_eval = None if posed else obj.evaluated_get(depsgraph)
+        mesh = obj.data if posed else obj_eval.to_mesh()
         try:
             mesh.calc_loop_triangles()
             xf = to_local @ obj.matrix_world
@@ -248,7 +301,8 @@ def _collision_geometry(settings, out_obj, depsgraph):
             verts.extend((xf @ v.co)[:] for v in mesh.vertices)
             tris.extend((ofs + a, ofs + b, ofs + c) for a, b, c in (lt.vertices for lt in mesh.loop_triangles))
         finally:
-            obj_eval.to_mesh_clear()
+            if obj_eval is not None:
+                obj_eval.to_mesh_clear()
     if not tris:
         return None
     return np.asarray(verts, dtype=np.float64), np.asarray(tris, dtype=np.int64)
@@ -388,9 +442,52 @@ def _card_up_sign_from_attr(guide_obj, out_obj, cards, card_normal):
     return sign
 
 
-def _layer_order(card_a, card_b, votes, n_cards):
+def _stack_neighbours(x, tri_v, tri_card, vert_card, vert_dir, max_dist, state=None):
+    """For every point: the triangle of the nearest OTHER card straight above and straight below it
+    (rays along `vert_dir`, both ways, up to `max_dist`). Generator (yields now and then); returns
+    `(points, triangles)`. Only the cards right next to a point in the stack matter for the order,
+    and this finds exactly those, far faster than a wide neighbourhood search."""
+    tree = BVHTree.FromPolygons(x.tolist(), tri_v.tolist())
+    eps = max_dist * 1e-4
+    pv, pt = [], []
+    n = len(x)
+    for i in range(n):
+        own = vert_card[i]
+        p = Vector(x[i].tolist())
+        d0 = Vector(vert_dir[i].tolist())
+        if d0.length_squared < 1e-20:
+            continue
+        for sgn in (1.0, -1.0):
+            d = d0 * sgn
+            origin, left = p + d * eps, max_dist
+            for _hop in range(4):   # step past the point's own card where it curls into the ray
+                loc, _nrm, idx, dist = tree.ray_cast(origin, d, left)
+                if idx is None:
+                    break
+                if tri_card[idx] != own:
+                    pv.append(i)
+                    pt.append(idx)
+                    break
+                left -= dist + eps
+                origin = loc + d * eps
+                if left <= 0.0:
+                    break
+        if i % 2000 == 1999:
+            if state is not None:
+                state["progress"] = 0.05 * (i + 1) / n
+            yield
+    return np.array(pv, dtype=np.int64), np.array(pt, dtype=np.int64)
+
+
+def _layer_order(card_a, card_b, votes, n_cards, seed=0, layers=None):
     """One stacking order for all cards from pairwise votes (`votes[k]` > 0: card_a[k] lies over
     card_b[k]). Returns a rank per card, higher = on top.
+
+    `layers` (per card, 0 = Auto): when both feathers of a pair have a layer set, the higher layer
+    goes on top whatever the geometry says, and the same layer is a coin flip.
+
+    A pair whose votes cancel out exactly (same weight both ways — e.g. a feather and its own mirror
+    copy) is the only random decision: a coin flip from `seed` and the pair.
 
     Votes are summed per pair, then ordered with the greedy feedback-arc-set heuristic (Eades et al.):
     feathers nothing lies over go on top, feathers lying over nothing go to the bottom, and when only
@@ -404,10 +501,17 @@ def _layer_order(card_a, card_b, votes, n_cards):
         signed = np.where(card_a == lo, votes, -votes)   # + = lower index on top
         keys, inv = np.unique(lo * n_cards + hi, return_inverse=True)
         tot = np.bincount(inv, weights=signed)
-        for key, w in zip(keys.tolist(), tot.tolist()):
-            if w == 0.0:
-                continue
+        mag = np.bincount(inv, weights=np.abs(votes))
+        big = 1e6 * (float(mag.max()) + 1.0)   # set layers outweigh any geometry
+        for key, w, m in zip(keys.tolist(), tot.tolist(), mag.tolist()):
             a, b = divmod(key, n_cards)
+            if layers is not None and layers[a] > 0 and layers[b] > 0:
+                if layers[a] != layers[b]:
+                    w = big if layers[a] > layers[b] else -big
+                else:
+                    w = big if fc._hash01(a, b, seed, 0x1A7E) < 0.5 else -big   # same layer: coin flip
+            elif abs(w) <= 1e-6 * m:
+                w = m if fc._hash01(a, b, seed, 0x51ED) < 0.5 else -m   # a perfect tie: coin flip
             if w < 0.0:
                 a, b = b, a
             out_w[a][b] = abs(w)
@@ -639,10 +743,14 @@ def simulate(guide_obj, state):
         hidden = ~np.isin(card_chain[vert_card], np.array(sorted(only), dtype=np.int64))
     else:
         hidden = _hidden_points(guide_obj, out_obj, vert_card, card_chain)
+    if hidden.all():
+        hidden[:] = False   # everything hidden: do them all
     pinned |= hidden
+    # Feathers pinned in the Layering block never move (they still block the others)
+    chain_pin = read_chain_int(guide_obj, PIN_ATTR) > 0
+    if chain_pin.any():
+        pinned |= chain_pin[np.clip(card_chain, 0, len(chain_pin) - 1)][vert_card]
     state["simulated_points"] = int((~pinned).sum())
-    if not (~hidden).any():
-        raise RuntimeError("All feathers are hidden — nothing to simulate.")
     stiff = (s.tip_stiffness + (s.root_stiffness - s.tip_stiffness) * (1.0 - t) ** s.stiffness_falloff)[:, None]
     # Mobility: how much a point gives way in a contact (pinned = 0, root stiff, tip free).
     # A contact is split between the two feathers by mobility, so free tips move and the
@@ -652,7 +760,15 @@ def simulate(guide_obj, state):
     query_verts = np.nonzero(~pinned)[0]
 
     depsgraph = bpy.context.evaluated_depsgraph_get()
-    static = _collision_geometry(s, out_obj, depsgraph)
+    static = _collision_geometry(s, out_obj, depsgraph, guide_obj)
+    # Collision fades in along each feather: bases may sit in the body, tips are pushed out
+    col_w = np.clip((t - s.collision_start) / 0.25, 0.0, 1.0)
+    col_w = col_w * col_w * (3.0 - 2.0 * col_w)
+    col_w[pinned] = 0.0
+    col_verts = np.nonzero(col_w > 0.0)[0]
+    col_tree = BVHTree.FromPolygons(static[0].tolist(), static[1].tolist()) if static is not None else None
+    if col_tree is not None:
+        lo_b, hi_b = static[0].min(axis=0), static[0].max(axis=0)
     yield
 
     # All distances are relative to the typical feather length, so defaults work at any scale
@@ -674,73 +790,10 @@ def simulate(guide_obj, state):
     # neighbours) or properly through it — those are the crossing resolver's job, which only acts
     # on triangles that really intersect.
     contact_depth = 3.0 * gap
+    col_depth = 0.3 * feather_len   # how deep inside a collision mesh a tip is still pushed out
     # Largest push per point per step: big single pushes shove cards through their other neighbours
     step_max = 0.05 * feather_len
     tri_list = tri_v.tolist()
-
-    # ── Mirror symmetry: original cards and their mirror copies, vertex for vertex ──
-    # Cards whose copy is an exact reflection (same card mesh, no random flip) are solved as one
-    # feather: decisions are made per feather, and the two are averaged into mirror images each step.
-    card_group = np.arange(n_cards, dtype=np.int64)
-    sym_o = sym_m = np.zeros(0, dtype=np.int64)
-    clip_idx = np.zeros(0, dtype=np.int64)
-    clip_side = np.zeros(0)
-    refl3 = refl_t = plane_n = None
-    plane_c = 0.0
-    fprops = guide_obj.arantools_feather
-    mirror_list = obj_cache.get("mirror_ranges") or []
-    if fprops.use_mirror and mirror_list:
-        out_mw = out_obj.matrix_world
-        rm = np.array(out_mw.inverted_safe() @ fc._get_mirror_reflection_matrix(fprops) @ out_mw)
-        refl3, refl_t = rm[:3, :3], rm[:3, 3]
-        k = np.argmax(np.linalg.norm(np.eye(3) - refl3, axis=0))
-        plane_n = (np.eye(3) - refl3)[:, k]
-        plane_n = plane_n / max(np.linalg.norm(plane_n), 1e-12)
-        plane_c = float(plane_n @ refl_t) * 0.5
-        n_orig = len(obj_cache.get("chain_ranges") or [])
-        orig_of_chain = {rng[0]: i for i, (rng, _m) in enumerate(cards[:n_orig])}
-        o_list, m_list, c_list, c_side = [], [], [], []
-        for j, (rng, _m) in enumerate(cards[n_orig:]):
-            mi = n_orig + j
-            oi = orig_of_chain.get(rng[0])
-            if oi is None:
-                continue
-            (_, a0, a1, *_), (_, b0, b1, *_) = cards[oi][0], rng
-            if a1 - a0 != b1 - b0:
-                continue
-            if np.abs(rest[a0:a1] @ refl3.T + refl_t - rest[b0:b1]).max() > 1e-3 * feather_len:
-                continue
-            card_group[mi] = oi
-            o_list.append(np.arange(a0, a1))
-            m_list.append(np.arange(b0, b1))
-            # Its own side of the plane: where its base is (or most of it, for a base on the plane)
-            sd_o = rest[a0:a1] @ plane_n - plane_c
-            tt = t[a0:a1]
-            base_sd = float(sd_o[tt <= tt.min() + 0.05].mean())
-            side = np.sign(base_sd) if abs(base_sd) > 0.01 * feather_len else np.sign(sd_o.sum())
-            side = side if side != 0.0 else 1.0
-            c_list += [np.arange(a0, a1), np.arange(b0, b1)]
-            c_side += [np.full(a1 - a0, side), np.full(b1 - b0, -side)]
-        if o_list:
-            sym_o, sym_m = np.concatenate(o_list), np.concatenate(m_list)
-            clip_idx, clip_side = np.concatenate(c_list), np.concatenate(c_side)
-            keep = ~pinned[clip_idx]
-            clip_idx, clip_side = clip_idx[keep], clip_side[keep]
-    vert_group = card_group[vert_card]
-    tri_group = card_group[tri_card]
-    state["symmetric_feathers"] = int(len(np.unique(card_group[card_group != np.arange(n_cards)])))
-
-    def symmetrize(x_):
-        """Mirror pairs -> exact mirror images (their average), each on its own side of the plane."""
-        if not len(sym_o):
-            return
-        avg = (x_[sym_o] + x_[sym_m] @ refl3.T + refl_t) * 0.5
-        x_[sym_o] = avg
-        x_[sym_m] = avg @ refl3.T + refl_t
-        sd_ = x_[clip_idx] @ plane_n - plane_c
-        need = clip_side * gap * 0.15 - sd_   # a hair off the plane: copies meet without crossing
-        over = need * clip_side > 0.0
-        x_[clip_idx[over]] += plane_n * need[over, None]
 
     def apply_push(x_, idx, vec):
         """Average the pushes per point, cap each point's step, apply in place."""
@@ -756,28 +809,45 @@ def simulate(guide_obj, state):
     # Facing of each card (its average normal; flipped outward once the neighbours are known)
     tri_n = np.cross(rest[tri_v[:, 1]] - rest[tri_v[:, 0]], rest[tri_v[:, 2]] - rest[tri_v[:, 0]])
     card_normal = np.stack([np.bincount(tri_card, weights=tri_n[:, k], minlength=n_cards) for k in range(3)], axis=1)
+    # Card area each vertex stands for (a third of its triangles)
+    tri_area = 0.5 * np.linalg.norm(tri_n, axis=1)
+    vert_area = np.bincount(tri_v.ravel(), weights=np.repeat(tri_area / 3.0, 3), minlength=n)
 
-    # ── Stacking order of all feathers, read from where they overlap near their roots ──
+    # ── Stacking order of all feathers: which card is right above / below each point ──
     state["phase"] = "Reading feather layering"
-    # Read once, over a wide radius, so deep crossings get a side from where the feathers actually
-    # overlap (the per-step search can then stay small and fast)
-    gather = _grid_candidates(rest, tri_v, tri_group, np.arange(n), vert_group, max(r, 0.5 * feather_len))
+    vert_dir = _scatter_add(tri_v.ravel(), np.repeat(tri_n, 3, axis=0), n)
+    vert_dir /= np.maximum(np.linalg.norm(vert_dir, axis=1), 1e-14)[:, None]
+    gather = _stack_neighbours(rest, tri_v, tri_card, vert_card, vert_dir, 0.5 * feather_len, state)
     while True:
         try:
-            frac = next(gather)
+            next(gather)
         except StopIteration as done:
             pv, pt = done.value
             break
-        state["progress"] = 0.05 * frac
         yield
         if state.get("stop"):
             return
     near = np.unique(vert_card[pv].astype(np.int64) * n_cards + tri_card[pt]) if len(pv) else np.zeros(0, np.int64)
     card_up = _card_up_sign(guide_obj, out_obj, cards, card_normal, rest, t, near // n_cards, near % n_cards)
-    # A mirror copy faces out exactly like its original, reflected
-    for mi in np.nonzero(card_group != np.arange(n_cards))[0].tolist():
-        oi = card_group[mi]
-        card_up[mi] = 1.0 if float(card_normal[mi] @ (refl3 @ (card_normal[oi] * card_up[oi]))) >= 0.0 else -1.0
+    card_out = card_normal / np.maximum(np.linalg.norm(card_normal, axis=1), 1e-14)[:, None] * card_up[:, None]
+    tri_nu = tri_n / np.maximum(np.linalg.norm(tri_n, axis=1), 1e-14)[:, None]
+
+    def pair_up(ca, cb):
+        """The one "up" a feather pair shares (unit, per pair): the mean of their outward facings.
+        "A on top of B" and "B under A" then mean the same thing — even for two cards facing opposite
+        ways (e.g. back to back on the centre line), where each card's own "out" would ask for both
+        to be beyond the other. Opposed pairs take the lower-numbered card's outward side."""
+        u = card_out[ca] + card_out[cb]
+        ln = np.linalg.norm(u, axis=1)
+        opposed = ln < 0.5
+        u[opposed] = card_out[np.minimum(ca, cb)[opposed]]
+        ln[opposed] = 1.0
+        return u / np.maximum(ln, 1e-14)[:, None]
+
+    def tri_up_sign(ca, pt_):
+        """+1 where the triangle's own normal points along the pair's shared up, else -1."""
+        return np.where(np.einsum('ij,ij->i', tri_nu[pt_], pair_up(ca, tri_card[pt_])) >= 0.0, 1.0, -1.0)
+
     votes = np.zeros(0)
     vote_a = vote_b = np.zeros(0, dtype=np.int64)
     if len(pv):
@@ -790,35 +860,47 @@ def simulate(guide_obj, state):
         decisive = (np.abs(sd) > max(gap * 0.05, 1e-7)) & _projects_inside(rest[pv], a, b, c)
         pv, pt, sd = pv[decisive], pt[decisive], sd[decisive]
         vote_a, vote_b = vert_card[pv], tri_card[pt]
-        # +1 = this point's card lies over the other card (on its outward side). A feather grows into
-        # its neighbour from the root toward the tip, so points near the ROOT decide; tips that went
-        # through a neighbour barely count.
-        votes = np.where(sd >= 0.0, 1.0, -1.0) * card_up[vote_b] * np.exp(-6.0 * t[pv])
-        # Per feather: a mirror copy votes with its original, so both sides get the same order
-        vote_a, vote_b = card_group[vote_a], card_group[vote_b]
-    rank = _layer_order(vote_a, vote_b, votes, n_cards)[card_group]
+        # +1 = this point's card lies over the other card (on its outward side). Each point votes with
+        # the card area it stands for, so whichever card is already on top over MOST of the overlap
+        # stays on top; a tip that went through is outvoted by the rest of the card.
+        votes = np.where(sd >= 0.0, 1.0, -1.0) * tri_up_sign(vote_a, pt) * vert_area[pv]
+    chain_layer = read_layers(guide_obj)
+    card_layer = chain_layer[np.clip(card_chain, 0, max(0, len(chain_layer) - 1))] if len(chain_layer) else None
+    rank = _layer_order(vote_a, vote_b, votes, n_cards, s.layer_seed, card_layer)
 
     def side_of(pv_, pt_, x_=None):
-        """Side (+1 / -1) of its candidate triangle each point belongs on: outward when the point's
-        feather is higher in the stacking order, inward when lower."""
-        ca, cb = vert_card[pv_], tri_card[pt_]
-        return np.where(rank[ca] > rank[cb], 1.0, -1.0) * card_up[cb]
-
-    # Stacking direction of a feather pair: the mean of their outward facings (≈ out of the body,
-    # even where both cards are tilted like blinds)
-    card_out = card_normal / np.maximum(np.linalg.norm(card_normal, axis=1), 1e-14)[:, None] * card_up[:, None]
+        """Side (+1 / -1, along the triangle's own normal) each point belongs on: up the pair's shared
+        "up" when the point's feather is higher in the stacking order, down when lower."""
+        ca = vert_card[pv_]
+        return np.where(rank[ca] > rank[tri_card[pt_]], 1.0, -1.0) * tri_up_sign(ca, pt_)
 
     def stack_dir(pv_, pt_):
         """Unit direction each point should move to get to its side of its candidate triangle."""
         ca, cb = vert_card[pv_], tri_card[pt_]
-        u = card_out[ca] + card_out[cb]
-        ln = np.linalg.norm(u, axis=1)
-        # Cards facing (nearly) opposite ways have no shared "out": use the other card's own
-        opposed = ln < 0.5
-        u[opposed] = card_out[cb[opposed]]
-        ln[opposed] = 1.0
-        u /= np.maximum(ln, 1e-14)[:, None]
-        return u * np.where(rank[ca] > rank[cb], 1.0, -1.0)[:, None]
+        return pair_up(ca, cb) * np.where(rank[ca] > rank[cb], 1.0, -1.0)[:, None]
+
+    def collision_push(x_):
+        """Collision meshes: for every tip-ward point inside (or closer than the collision gap to) the
+        nearest collision surface, the push straight out of it (scaled by how far along the feather it
+        is — bases may stay inside). Returns `(points, pushes)`."""
+        if col_tree is None or not len(col_verts):
+            return np.zeros(0, np.int64), np.zeros((0, 3))
+        reach = col_depth + cgap
+        cand = col_verts[np.all((x_[col_verts] >= lo_b - reach) & (x_[col_verts] <= hi_b + reach), axis=1)]
+        idx, vec = [], []
+        for i in cand.tolist():
+            p_ = x_[i]
+            loc, nrm, _fi, _dist = col_tree.find_nearest(Vector(p_.tolist()), reach)
+            if loc is None:
+                continue
+            nv_ = np.array(nrm[:])
+            d_ = float((p_ - np.array(loc[:])) @ nv_)
+            if d_ < cgap and d_ > -col_depth:
+                idx.append(i)
+                vec.append(nv_ * ((cgap - d_) * col_w[i]))
+        if not idx:
+            return np.zeros(0, np.int64), np.zeros((0, 3))
+        return np.array(idx, dtype=np.int64), np.array(vec)
 
     def solve_contacts(x_, pv_, pt_, side_, w_, spv_, spt_, full_strength=False):
         """Apply contact corrections in place: feather vs feather (averaged per point), then
@@ -832,25 +914,26 @@ def simulate(guide_obj, state):
             if hit.any():
                 apply_push(x_, pv_[hit], p[hit])
                 contacts_ += int(hit.sum())
-        if static is not None and len(spv_):
-            sv, st = static
-            hit, p = _point_triangle_push(
-                x_[spv_], sv[st[spt_, 0]], sv[st[spt_, 1]], sv[st[spt_, 2]],
-                np.ones(len(spv_)), cgap, r, np.ones(len(spv_)))
-            if hit.any():
-                push = _scatter_add(spv_[hit], p[hit], n)
-                cnt = np.bincount(spv_[hit], minlength=n)
-                m = cnt > 0
-                x_[m] += push[m] / cnt[m, None]
-                contacts_ += int(hit.sum())
+        cidx, cvec = collision_push(x_)
+        if len(cidx):
+            x_[cidx] += cvec
+            contacts_ += len(cidx)
         return contacts_
 
-    def crossing_pairs(x_, groups=tri_group):
-        """Every pair of triangles from different feathers that intersect (exact BVH overlap).
-        `groups=tri_card` also counts a feather against its own mirror copy."""
+    def report_left(x_):
+        """Final count for the panel: crossings that could be fixed, and those between two feathers
+        that both don't move (pinned / hidden / not picked) — nothing to do about those."""
+        pairs = crossing_pairs(x_)
+        stuck = (tri_mobility[pairs[:, 0]] == 0.0) & (tri_mobility[pairs[:, 1]] == 0.0) if len(pairs) else \
+            np.zeros(0, dtype=bool)
+        state["intersections"] = int((~stuck).sum())
+        state["stuck_pairs"] = int(stuck.sum())
+
+    def crossing_pairs(x_):
+        """Every pair of triangles from different cards that intersect (exact BVH overlap)."""
         tree = BVHTree.FromPolygons(x_.tolist(), tri_list)
         pairs = np.array(tree.overlap(tree), dtype=np.int64).reshape(-1, 2)
-        return pairs[groups[pairs[:, 0]] != groups[pairs[:, 1]]] if len(pairs) else pairs
+        return pairs[tri_card[pairs[:, 0]] != tri_card[pairs[:, 1]]] if len(pairs) else pairs
 
     def resolve_crossings(x_, pairs=None):
         """Push each crossing triangle's wrong-side corners to its side of the other triangle (plus
@@ -881,24 +964,244 @@ def simulate(guide_obj, state):
             apply_push(x_, pv_[wrong], p_[wrong])
         return len(pairs)
 
+    def _layer_solve():
+        """Layer method (see module doc): slide points along their own card normal, minimal and exact."""
+        nonlocal x
+        # Outward direction per point: its card's rest normal there, flipped to the card's outward side
+        vn = _scatter_add(tri_v.ravel(), np.repeat(tri_n, 3, axis=0), n)
+        ln = np.linalg.norm(vn, axis=1)
+        vn = vn / np.maximum(ln, 1e-14)[:, None] * card_up[vert_card][:, None]
+        mob = mobility
+        free = mob > 0.0
+        h_tot = np.zeros(n)
+        best_x, best_n = None, None
+        layer_step = 0.12 * feather_len   # a pass that makes things worse is undone, so steps can be big
+        acc_con = {}
+        x0 = x.copy()
+        passes = max(1, s.layer_passes)
+        all_pts = np.arange(n)
+
+        def tri_frame(pv_, pt_, x_):
+            a_, b_, c_ = (x_[tri_v[pt_, j]] for j in range(3))
+            e1_, e2_ = b_ - a_, c_ - a_
+            nrm_ = np.cross(e1_, e2_)
+            nrm_ /= np.maximum(np.linalg.norm(nrm_, axis=1), 1e-14)[:, None]
+            d_ = x_[pv_] - a_
+            sd_ = np.einsum('ij,ij->i', d_, nrm_)
+            q_ = d_ - nrm_ * sd_[:, None]
+            d00, d01, d11 = (e1_ * e1_).sum(1), (e1_ * e2_).sum(1), (e2_ * e2_).sum(1)
+            d20, d21 = (q_ * e1_).sum(1), (q_ * e2_).sum(1)
+            den = d00 * d11 - d01 * d01
+            ok_ = np.abs(den) > 1e-24
+            den = np.where(ok_, den, 1.0)
+            bv = (d11 * d20 - d01 * d21) / den
+            bw = (d00 * d21 - d01 * d20) / den
+            bary = np.stack([1.0 - bv - bw, bv, bw], axis=1)
+            inside_ = ok_ & (bary >= -0.02).all(axis=1)
+            return nrm_, sd_, bary, inside_
+
+        for it in range(passes):
+            if state.get("stop"):
+                break
+            state.update(phase="Layering", iteration=it + 1)
+
+            # 1. Every point over / under a neighbour within the search distance: the ones on the wrong
+            #    side or too close need fixing, the rest must stay right while the others are fixed
+            g = _grid_candidates(x, tri_v, tri_card, all_pts, vert_card, r)
+            while True:
+                try:
+                    state["progress"] = 0.05 + 0.95 * (it + 0.5 * next(g)) / passes
+                    yield
+                except StopIteration as done:
+                    pv_, pt_ = done.value
+                    break
+            keep = (mob[pv_] + tri_mobility[pt_]) > 0.0
+            pv_, pt_ = pv_[keep], pt_[keep]
+            nrm_, sd_, bary, inside_ = tri_frame(pv_, pt_, x)
+            side_ = side_of(pv_, pt_)
+            near = inside_ & (side_ * sd_ < r) & (side_ * sd_ > -contact_depth)
+            # ...and every corner of triangles that actually cross (however deep)
+            pairs = crossing_pairs(x)
+            n_cross = len(pairs)
+            if best_n is None or n_cross < best_n:
+                best_x, best_n = x.copy(), n_cross
+            # ...and every spot where an edge of one card pierces another: exactly where they cross
+            pa_l, pb_l, wb_l, ct_l, nrm_l, bary_l, side_l = [], [], [], [], [], [], []
+            if n_cross:
+                ta = np.concatenate([pairs[:, 0], pairs[:, 1]])   # this triangle's edges...
+                tb = np.concatenate([pairs[:, 1], pairs[:, 0]])   # ...through this one
+                a_, b_, c_ = (x[tri_v[tb, j]] for j in range(3))
+                nB = np.cross(b_ - a_, c_ - a_)
+                nB /= np.maximum(np.linalg.norm(nB, axis=1), 1e-14)[:, None]
+                sdA = np.einsum('kjd,kd->kj', x[tri_v[ta]] - a_[:, None, :], nB)
+                for i0, i1 in ((0, 1), (1, 2), (2, 0)):
+                    s0, s1 = sdA[:, i0], sdA[:, i1]
+                    hit = s0 * s1 < 0.0
+                    if not hit.any():
+                        continue
+                    u = s0[hit] / (s0[hit] - s1[hit])
+                    v0, v1 = tri_v[ta[hit], i0], tri_v[ta[hit], i1]
+                    tbh = tb[hit]
+                    P = x[v0] + (x[v1] - x[v0]) * u[:, None]
+                    # barycentric of P in the pierced triangle
+                    A_, B_, C_ = (x[tri_v[tbh, j]] for j in range(3))
+                    e1_, e2_, q_ = B_ - A_, C_ - A_, P - A_
+                    d00, d01, d11 = (e1_ * e1_).sum(1), (e1_ * e2_).sum(1), (e2_ * e2_).sum(1)
+                    d20, d21 = (q_ * e1_).sum(1), (q_ * e2_).sum(1)
+                    den = d00 * d11 - d01 * d01
+                    okb = np.abs(den) > 1e-24
+                    den = np.where(okb, den, 1.0)
+                    bv = (d11 * d20 - d01 * d21) / den
+                    bw = (d00 * d21 - d01 * d20) / den
+                    bb = np.stack([1.0 - bv - bw, bv, bw], axis=1)
+                    ins = okb & (bb >= -1e-6).all(axis=1)
+                    if not ins.any():
+                        continue
+                    pa_l.append(v0[ins]); pb_l.append(v1[ins]); wb_l.append(u[ins]); ct_l.append(tbh[ins])
+                    nrm_l.append(nB[hit][ins]); bary_l.append(bb[ins]); side_l.append(side_of(v0[ins], tbh[ins]))
+            if pa_l:
+                c_pa, c_pb, c_wb, ct = (np.concatenate(v) for v in (pa_l, pb_l, wb_l, ct_l))
+                c_nrm, c_bary, c_side = np.concatenate(nrm_l), np.concatenate(bary_l), np.concatenate(side_l)
+            else:
+                c_pa = c_pb = ct = np.zeros(0, np.int64)
+                c_wb = c_side = np.zeros(0)
+                c_nrm = np.zeros((0, 3))
+                c_bary = np.zeros((0, 3))
+            # A constraint's point is a blend of two vertices (pa, pb by wb): a vertex itself, or the
+            # spot on an edge that pierces the other card (distance 0 there)
+            ip = np.concatenate([pv_[near], c_pa])
+            ip2 = np.concatenate([pv_[near], c_pb])
+            wb = np.concatenate([np.zeros(int(near.sum())), c_wb])
+            it_ = np.concatenate([pt_[near], ct])
+            nT = np.concatenate([nrm_[near], c_nrm])
+            sdk = np.concatenate([sd_[near], np.zeros(len(c_pa))])
+            bk = np.concatenate([bary[near], c_bary])
+            sk = np.concatenate([side_[near], c_side])
+            # How far apart each must end up: the gap where a feather is on the wrong side of its
+            # neighbour or crosses it; where it is already the right way round, only "no closer than
+            # now" — tightly stacked feathers are left as they are instead of being pushed apart (which
+            # adds up through a stack: 30 wing feathers x the gap)
+            sep = sk * sdk
+            right_way = np.concatenate([sep[:int(near.sum())] >= 0.0, np.zeros(len(c_pa), dtype=bool)])
+            target = np.where(right_way, np.minimum(gap, sep), gap)
+            state["contacts"] = int((target - sep > 1e-9).sum())
+            state["intersections"] = n_cross
+            if not state["contacts"] and not n_cross:
+                state["settled"] = True
+                break
+
+            # 2. Linear constraints on the total slides h (per point, along vn, from the start shape):
+            #    side * (sd + sum_p w_p dh_p (vn_p . n) - sum_j bary_j dh_j (vn_j . n)) >= gap,
+            #    linearised here (dh = h_new - h)
+            corners = tri_v[it_]
+            pts = np.stack([ip, ip2], axis=1)
+            wpt = np.stack([1.0 - wb, wb], axis=1)
+            coef_p = sk[:, None] * wpt * np.einsum('kjd,kd->kj', vn[pts], nT)
+            coef_t = -sk[:, None] * bk * np.einsum('kjd,kd->kj', vn[corners], nT)
+            need = target - sep + (coef_p * h_tot[pts]).sum(1) + (coef_t * h_tot[corners]).sum(1)
+            # Only where sliding along the cards actually separates them: for a card standing
+            # across its neighbour, a slide along its normal barely changes the distance and the
+            # "fix" would be a huge jump
+            ok_ = ((coef_p ** 2).sum(1) + (coef_t ** 2).sum(1)) > 0.09
+            # Every constraint found so far is kept (newest wins per point / triangle pair), and the
+            # slides are solved from the start shape each pass — so nothing piles up pass after pass
+            keys = (pts[ok_, 0] * n + pts[ok_, 1]) * len(tri_v) + it_[ok_]
+            for name, val in (("pts", pts[ok_]), ("corners", corners[ok_]), ("coef_p", coef_p[ok_]),
+                              ("coef_t", coef_t[ok_]), ("need", need[ok_]), ("key", keys)):
+                acc_con[name] = np.concatenate([acc_con[name], val]) if name in acc_con else val
+            _u, last = np.unique(acc_con["key"][::-1], return_index=True)
+            keep_i = len(acc_con["key"]) - 1 - last
+            for name in list(acc_con):
+                acc_con[name] = acc_con[name][keep_i]
+            pts_c, corners_c = acc_con["pts"], acc_con["corners"]
+            cp_c, ctc, need_c = acc_con["coef_p"], acc_con["coef_t"], acc_con["need"]
+            m_p, m_t = mob[pts_c], mob[corners_c]
+            denom = (cp_c ** 2 * m_p).sum(1) + (ctc ** 2 * m_t).sum(1)
+            live = denom > 1e-9
+            denom = np.where(live, denom, 1.0)
+            flat_pts, flat_corners = pts_c.ravel(), corners_c.ravel()
+
+            # 3. Smallest slides that satisfy them (Jacobi projections, continuing from the last pass —
+            #    every constraint is remembered, so this can't drift), spread along each card so it
+            #    bends smoothly; the last rounds are pure projection so the constraints hold
+            h_new = h_tot.copy()
+            inner, smooth_rounds = 120, 60
+            for k in range(inner):
+                cur = (cp_c * h_new[pts_c]).sum(1) + (ctc * h_new[corners_c]).sum(1)
+                viol = np.where(live, need_c - cur, 0.0)
+                # Done as soon as everything holds (after the smoothing rounds, or right away when
+                # nothing needs fixing)
+                if (k == 0 or k >= smooth_rounds) and viol.max(initial=0.0) < 0.02 * gap:
+                    break
+                lam = np.maximum(viol, 0.0) / denom
+                act = (lam > 0.0).astype(np.float64)
+                # each point moves by the average of the corrections it is actually part of right now
+                cnt = np.maximum(np.bincount(flat_pts, weights=np.repeat(act, 2), minlength=n)
+                                 + np.bincount(flat_corners, weights=np.repeat(act, 3), minlength=n), 1.0)
+                acc = np.bincount(flat_pts, weights=(m_p * cp_c * lam[:, None]).ravel(), minlength=n)
+                acc += np.bincount(flat_corners, weights=(m_t * ctc * lam[:, None]).ravel(), minlength=n)
+                h_new += acc / cnt
+                if s.smoothing > 0.0 and k < smooth_rounds:
+                    # spread only this pass's correction along the card (smoothing the total would
+                    # keep reshaping the cards every pass, even with nothing left to fix)
+                    dh = h_new - h_tot
+                    nb = (np.bincount(e0, weights=dh[e1], minlength=n) + np.bincount(e1, weights=dh[e0], minlength=n))
+                    nb /= degree[:, 0]
+                    h_new = h_tot + np.where(free, dh + (nb - dh) * (0.5 * s.smoothing), 0.0)
+                if k % 40 == 39:
+                    yield
+
+            # Collision meshes win: slide back out of them
+            cidx, cvec = collision_push(x0 + h_new[:, None] * vn)
+            if len(cidx):
+                # the push, as a slide along the point's own normal (enough of it to clear the surface)
+                nrm_c = cvec / np.maximum(np.linalg.norm(cvec, axis=1), 1e-14)[:, None]
+                cos_c = np.einsum('ij,ij->i', vn[cidx], nrm_c)
+                ok_c = np.abs(cos_c) > 0.2
+                h_new[cidx[ok_c]] += np.linalg.norm(cvec[ok_c], axis=1) / cos_c[ok_c]
+
+            # Limit how far it moves from the last pass (re-checked next pass) and from the start
+            h_new = h_tot + np.clip(h_new - h_tot, -layer_step, layer_step)
+            if max_offset > 0.0:
+                h_new = np.clip(h_new, -max_offset, max_offset)
+            h_new[~free] = 0.0
+
+            # Keep a pass only if it doesn't leave more crossings than before (else try half of it);
+            # when even that is worse, there's nothing more this method can do: stop where it is
+            step = h_new - h_tot
+            accepted = False
+            for frac in (1.0, 0.5, 0.25):
+                h_try = h_tot + step * frac
+                x_try = x0 + h_try[:, None] * vn
+                if len(crossing_pairs(x_try)) <= n_cross:
+                    accepted = True
+                    break
+            if not accepted:
+                state["settled"] = True
+                break
+            state["moved"] = float(np.abs(h_try - h_tot).max()) if n else 0.0
+            h_tot, x = h_try, x_try
+            if (it + 1) % s.live_every == 0:
+                _write_result(out_obj, key_name, x)
+            yield
+
+        left = len(crossing_pairs(x))
+        if best_n is not None and best_n < left:
+            x, left = best_x, best_n
+        report_left(x)
+        _write_result(out_obj, key_name, x)
+        state.update(phase="Done", progress=1.0)
+
     def full_scan(x_):
         """Broad phase over every free point (numpy grid), as a generator returning candidate pairs."""
-        g = _grid_candidates(x_, tri_v, tri_group, query_verts, vert_group, r)
+        g = _grid_candidates(x_, tri_v, tri_card, query_verts, vert_card, r)
         while True:
             try:
                 yield 0.8 * next(g)
             except StopIteration as done:
                 pv_, pt_ = done.value
                 break
-        spv_, spt_ = np.zeros(0, np.int64), np.zeros(0, np.int64)
-        if static is not None:
-            g = _grid_candidates(x_, static[1], None, query_verts, None, r, tri_pos=static[0], keep=4)
-            while True:
-                try:
-                    yield 0.8 + 0.2 * next(g)
-                except StopIteration as done:
-                    spv_, spt_ = done.value
-                    break
+        spv_, spt_ = np.zeros(0, np.int64), np.zeros(0, np.int64)   # collision: see collision_push
         side_ = side_of(pv_, pt_, x_)
         mv = mobility[pv_]
         w_ = mv / np.maximum(mv + tri_mobility[pt_], 1e-9) * s.collision_strength
@@ -914,7 +1217,11 @@ def simulate(guide_obj, state):
             state["progress"] = base_progress + span * frac
             yield
 
-    # ── Iterate ──
+    if s.method == 'LAYER':
+        yield from _layer_solve()
+        return
+
+    # ── Iterate (Simulate / wiggle) ──
     vel = np.zeros_like(x)
     cand = None
     settled_streak = 0
@@ -957,8 +1264,7 @@ def simulate(guide_obj, state):
         contacts += crossings
         state["intersections"] = crossings
 
-        # 6. Mirror symmetry, pins and clamp
-        symmetrize(x)
+        # 6. Pins and clamp
         x[pinned] = rest[pinned]
         if max_offset > 0.0:
             disp = x - rest
@@ -997,7 +1303,6 @@ def simulate(guide_obj, state):
             if best_n is None or len(pairs) < best_n:
                 best_x, best_n = x.copy(), len(pairs)
             found = solve_contacts(x, *cand) + resolve_crossings(x, pairs)
-            symmetrize(x)
             x[pinned] = rest[pinned]
             if max_offset > 0.0:
                 disp = x - rest
@@ -1012,8 +1317,7 @@ def simulate(guide_obj, state):
     left = len(crossing_pairs(x))
     if best_n is not None and best_n < left:
         x, left = best_x, best_n
-    # Reported: every crossing, a feather against its own mirror copy included
-    state["intersections"] = len(crossing_pairs(x, tri_card))
+    report_left(x)
 
     _write_result(out_obj, key_name, x)
     state.update(phase="Done", progress=1.0)
@@ -1125,11 +1429,14 @@ _LAST_RESULT = {}  # guide name -> crossing triangle pairs left after the last r
 def _summary(state):
     elapsed = time.monotonic() - state.get("started", time.monotonic())
     if "guide" in state and "intersections" in state:
-        _LAST_RESULT[state["guide"]] = int(state["intersections"])
+        _LAST_RESULT[state["guide"]] = (int(state["intersections"]), int(state.get("stuck_pairs", 0)))
     how = "stopped" if state.get("stop") else ("settled" if state.get("settled") else "finished")
+    stuck = state.get("stuck_pairs", 0)
     return (
         f"Fix Overlaps {how} after {state.get('iteration', 0)} iterations: "
-        f"{state.get('intersections', 0)} crossing triangle pairs left ({elapsed:.1f}s)."
+        f"{state.get('intersections', 0)} crossing triangle pairs left"
+        + (f", plus {stuck} between feathers that don't move (pinned / not picked)" if stuck else "")
+        + f" ({elapsed:.1f}s)."
     )
 
 
@@ -1167,6 +1474,342 @@ class ARANTOOLS_OT_feather_fix_overlaps_clear(Operator):
 
 
 # ============================================================================
+# Per-feather layers
+# ============================================================================
+
+LAYER_ATTR = "feather_layer"   # EDGE INT on the guide: 0 = Auto, higher = on top
+PIN_ATTR = "feather_fo_pin"    # EDGE INT on the guide: 1 = left out of Fix Overlaps (still an obstacle)
+_ORDER = {}                    # guide name -> chains clicked so far in Layer by Clicks
+
+
+def read_chain_int(guide_obj, name):
+    """Per-feather (chain index) value of an EDGE INT guide attribute, 0 when missing. Read-only."""
+    chains = fc._get_guide_chains_fast(guide_obj)
+    if not chains:
+        return np.zeros(0, dtype=np.int64)
+    me = guide_obj.data
+    first = [ec[0] if ec else -1 for _vc, ec in chains]
+    if guide_obj.mode == 'EDIT':
+        import bmesh
+        bm = bmesh.from_edit_mesh(me)
+        lyr = bm.edges.layers.int.get(name)
+        if lyr is None:
+            return np.zeros(len(chains), dtype=np.int64)
+        bm.edges.ensure_lookup_table()
+        return np.array([bm.edges[e][lyr] if 0 <= e < len(bm.edges) else 0 for e in first], dtype=np.int64)
+    attr = me.attributes.get(name)
+    if attr is None or attr.domain != 'EDGE':
+        return np.zeros(len(chains), dtype=np.int64)
+    vals = np.empty(len(me.edges), dtype=np.int32)
+    attr.data.foreach_get("value", vals)
+    return np.array([int(vals[e]) if 0 <= e < len(vals) else 0 for e in first], dtype=np.int64)
+
+
+def write_chain_int(guide_obj, name, values):
+    """Set an EDGE INT guide attribute per feather: `values` = {chain index: value}."""
+    chains = fc._get_guide_chains_fast(guide_obj)
+    me = guide_obj.data
+    if guide_obj.mode == 'EDIT':
+        import bmesh
+        bm = bmesh.from_edit_mesh(me)
+        lyr = bm.edges.layers.int.get(name) or bm.edges.layers.int.new(name)
+        bm.edges.ensure_lookup_table()
+        for ci, v in values.items():
+            if 0 <= ci < len(chains):
+                for ei in chains[ci][1]:
+                    bm.edges[ei][lyr] = int(v)
+        bmesh.update_edit_mesh(me, loop_triangles=False, destructive=False)
+    else:
+        attr = me.attributes.get(name) or me.attributes.new(name, 'INT', 'EDGE')
+        for ci, v in values.items():
+            if 0 <= ci < len(chains):
+                for ei in chains[ci][1]:
+                    attr.data[ei].value = int(v)
+
+
+def read_layers(guide_obj):
+    """Layer per feather (chain index), 0 = Auto. Read-only, safe in draw."""
+    return read_chain_int(guide_obj, LAYER_ATTR)
+
+
+def _write_layers(guide_obj, values):
+    """Set the layer of feathers: `values` = {chain index: layer}."""
+    write_chain_int(guide_obj, LAYER_ATTR, values)
+
+
+def _layer_targets(context, guide_obj):
+    """Feathers the layer buttons act on: the picks in Feather Select, else the selected feathers."""
+    if fc.is_in_feather_mode(guide_obj) and fc.get_feather_level(context) == 'FEATHER':
+        return fc.get_picked_chains(guide_obj)
+    if guide_obj.mode == 'EDIT':
+        return fc._get_selected_chain_indices(guide_obj)
+    return []
+
+
+class ARANTOOLS_OT_feather_set_layer(Operator):
+    bl_idname = "arantools.feather_set_layer"
+    bl_label = "Set Feather Layer"
+    bl_description = ("Give the picked feathers a layer: higher goes on top in Fix Overlaps. "
+                      "0 = Auto (whichever is already on top over most of the overlap)")
+    bl_options = {'REGISTER', 'UNDO'}
+
+    value: IntProperty(name="Layer", default=1, soft_min=0,
+                       description="Layer to set (or, Relative, to add; the result never goes below 0 = Auto)")
+    relative: BoolProperty(name="Relative", default=False, description="Add to each feather's layer")
+
+    def execute(self, context):
+        guide_obj = fc.get_feather_guide_from_context(context)
+        targets = _layer_targets(context, guide_obj) if guide_obj else []
+        if not targets:
+            self.report({'WARNING'}, "Pick (or select) feathers first.")
+            return {'CANCELLED'}
+        cur = read_layers(guide_obj)
+        _write_layers(guide_obj, {c: max(0, (int(cur[c]) if c < len(cur) else 0) + self.value) if self.relative
+                                  else self.value for c in targets})
+        fc._tag_view3d_redraw(None, context)
+        return {'FINISHED'}
+
+
+class ARANTOOLS_OT_feather_clear_layers(Operator):
+    bl_idname = "arantools.feather_clear_layers"
+    bl_label = "All Layers to Auto"
+    bl_description = "Set every feather of this Feather Object back to Auto (layer 0)"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        guide_obj = fc.get_feather_guide_from_context(context)
+        if guide_obj is None:
+            return {'CANCELLED'}
+        _write_layers(guide_obj, {c: 0 for c in range(len(fc._get_guide_chains_fast(guide_obj)))})
+        fc._tag_view3d_redraw(None, context)
+        return {'FINISHED'}
+
+
+class ARANTOOLS_OT_feather_fo_pin(Operator):
+    bl_idname = "arantools.feather_fo_pin"
+    bl_label = "Pin Feathers"
+    bl_description = ("Pinned feathers are left out of Fix Overlaps: they never move, and the others "
+                      "make room around them")
+    bl_options = {'REGISTER', 'UNDO'}
+
+    pin: BoolProperty(name="Pin", default=True)
+
+    def execute(self, context):
+        guide_obj = fc.get_feather_guide_from_context(context)
+        targets = _layer_targets(context, guide_obj) if guide_obj else []
+        if not targets:
+            self.report({'WARNING'}, "Pick (or select) feathers first.")
+            return {'CANCELLED'}
+        write_chain_int(guide_obj, PIN_ATTR, {c: int(self.pin) for c in targets})
+        fc._tag_view3d_redraw(None, context)
+        return {'FINISHED'}
+
+
+class ARANTOOLS_OT_feather_fo_pick_pinned(Operator):
+    bl_idname = "arantools.feather_fo_pick_pinned"
+    bl_label = "Pick Pinned Feathers"
+    bl_description = "Pick the feathers pinned out of Fix Overlaps (Feather Select)"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        guide_obj = fc.get_feather_guide_from_context(context)
+        return guide_obj is not None and fc.is_in_feather_mode(guide_obj) and fc.get_feather_level(context) == 'FEATHER'
+
+    def execute(self, context):
+        guide_obj = fc.get_feather_guide_from_context(context)
+        pins = read_chain_int(guide_obj, PIN_ATTR)
+        fc._set_picked(guide_obj, [int(c) for c in np.nonzero(pins > 0)[0]], context)
+        return {'FINISHED'}
+
+
+def _order_click(context, guide_obj, c_idx):
+    """Layer by Clicks: the clicked feather goes next in the order; all clicked so far are renumbered."""
+    clicked = _ORDER.setdefault(guide_obj.name, [])
+    if c_idx in clicked:
+        clicked.remove(c_idx)
+    clicked.append(c_idx)
+    seq = list(reversed(clicked)) if get_settings(guide_obj).order_top_first else clicked
+    _write_layers(guide_obj, {c: i + 1 for i, c in enumerate(seq)})
+
+
+class ARANTOOLS_OT_feather_layer_by_clicks(Operator):
+    bl_idname = "arantools.feather_layer_by_clicks"
+    bl_label = "Layer by Clicks"
+    bl_description = ("Click feathers one after the other in Feather Select: each one is layered after the "
+                      "previous (layers 1, 2, 3...). Click Done when finished")
+    bl_options = {'REGISTER', 'UNDO'}
+
+    stop: BoolProperty(default=False, options={'SKIP_SAVE'})
+
+    @classmethod
+    def poll(cls, context):
+        guide_obj = fc.get_feather_guide_from_context(context)
+        return guide_obj is not None and (
+            guide_obj.name in _ORDER
+            or (fc.is_in_feather_mode(guide_obj) and fc.get_feather_level(context) == 'FEATHER'))
+
+    def execute(self, context):
+        guide_obj = fc.get_feather_guide_from_context(context)
+        if self.stop or guide_obj.name in _ORDER:
+            _ORDER.pop(guide_obj.name, None)
+            fc.CLICK_HOOKS.pop(guide_obj.name, None)
+        else:
+            _ORDER[guide_obj.name] = []
+            fc.CLICK_HOOKS[guide_obj.name] = _order_click
+        fc._tag_view3d_redraw(None, context)
+        return {'FINISHED'}
+
+
+_LABELS_KEY = "arantools_feather_layer_labels"
+
+
+def _draw_layer_labels():
+    """Layer number on every feather (and mirror copy) in Feather Select."""
+    import blf
+    from bpy_extras.view3d_utils import location_3d_to_region_2d
+    context = bpy.context
+    try:
+        guide_obj = fc.get_feather_guide_from_context(context)
+    except Exception:
+        return
+    if guide_obj is None:
+        return
+    if not fc.is_in_feather_mode(guide_obj):
+        # Left Feather Select: Layer by Clicks ends with it
+        if _ORDER.pop(guide_obj.name, None) is not None:
+            fc.CLICK_HOOKS.pop(guide_obj.name, None)
+        return
+    if fc.get_feather_level(context) != 'FEATHER':
+        return
+    ordering = guide_obj.name in _ORDER
+    if not (get_settings(guide_obj).show_layers or ordering):
+        return
+    layers = read_layers(guide_obj)
+    pins = read_chain_int(guide_obj, PIN_ATTR)
+    if not ordering and not (layers > 0).any() and not (pins > 0).any():
+        return
+    out_obj = guide_obj.arantools_feather.output_object
+    cache = fc._RUNTIME_CACHE.get(guide_obj.name)
+    if out_obj is None or not cache:
+        return
+    co = fc.displayed_card_coords(out_obj)
+    mw = np.array(out_obj.matrix_world)
+    region, rv3d = context.region, context.region_data
+    if region is None or rv3d is None:
+        return
+    size = int(13 * context.preferences.system.ui_scale)
+    blf.size(0, size)
+    blf.enable(0, blf.SHADOW)
+    blf.shadow(0, 3, 0.0, 0.0, 0.0, 0.9)
+    for rng in list(cache.get("chain_ranges") or []) + list(cache.get("mirror_ranges") or []):
+        c_idx, v0, v1 = rng[0], rng[1], rng[2]
+        if v1 > len(co) or c_idx >= len(layers):
+            continue
+        val = int(layers[c_idx])
+        pinned_f = c_idx < len(pins) and pins[c_idx] > 0
+        if val <= 0 and not ordering and not pinned_f:
+            continue
+        p = co[v0:v1].mean(axis=0) @ mw[:3, :3].T + mw[:3, 3]
+        xy = location_3d_to_region_2d(region, rv3d, Vector(p.tolist()))
+        if xy is None:
+            continue
+        text = (str(val) if val > 0 else ("" if pinned_f and not ordering else "A")) + (" P" if pinned_f else "")
+        w, h = blf.dimensions(0, text)
+        if pinned_f:
+            blf.color(0, 1.0, 0.55, 0.55, 1.0)   # pinned: light red
+        else:
+            blf.color(0, 1.0, 1.0, 1.0, 1.0 if val > 0 else 0.45)
+        blf.position(0, xy.x - w * 0.5, xy.y - h * 0.5, 0)
+        blf.draw(0, text)
+    blf.disable(0, blf.SHADOW)
+
+
+def _install_layer_labels():
+    old = bpy.app.driver_namespace.pop(_LABELS_KEY, None)
+    if old is not None:
+        try:
+            bpy.types.SpaceView3D.draw_handler_remove(old, 'WINDOW')
+        except Exception:
+            pass
+    bpy.app.driver_namespace[_LABELS_KEY] = bpy.types.SpaceView3D.draw_handler_add(
+        _draw_layer_labels, (), 'WINDOW', 'POST_PIXEL')
+
+
+def _uninstall_layer_labels():
+    old = bpy.app.driver_namespace.pop(_LABELS_KEY, None)
+    if old is not None:
+        try:
+            bpy.types.SpaceView3D.draw_handler_remove(old, 'WINDOW')
+        except Exception:
+            pass
+
+
+def _draw_collision_ui(layout, s, guide_obj):
+    coll = layout.column(align=True)
+    coll.prop(s, "use_collision")
+    sub = coll.column(align=True)
+    sub.enabled = s.use_collision
+    sub.prop(s, "collision_collection", text="")
+    if s.collision_collection is None:
+        body = _body_object(guide_obj)
+        hint = sub.row()
+        hint.enabled = False
+        hint.label(text=f"Using {body.name}" if body else "No collection and no Body / Surface mesh",
+                   icon='MESH_DATA' if body else 'INFO')
+    sub.prop(s, "collision_start", slider=True)
+    sub.prop(s, "collision_gap_rel", text="Collision Gap (× length)")
+
+
+def draw_layers_ui(layout, context, guide_obj):
+    """Layering controls: layer for the picked feathers, Layer by Clicks, labels."""
+    s = get_settings(guide_obj)
+    col = layout.column(align=True)
+    col.label(text="Layering", icon='SORTSIZE')
+    if guide_obj.name in _ORDER:
+        n = len(_ORDER[guide_obj.name])
+        info = col.row()
+        info.alert = True
+        info.label(text=f"Click feathers {'top → bottom' if s.order_top_first else 'bottom → top'}  ({n} so far)")
+        col.operator("arantools.feather_layer_by_clicks", text="Done", icon='CHECKMARK').stop = True
+        col.prop(s, "order_top_first")
+        return
+    targets = _layer_targets(context, guide_obj)
+    layers = read_layers(guide_obj)
+    vals = sorted({int(layers[c]) for c in targets if c < len(layers)})
+    note = col.row()
+    note.enabled = False
+    if not targets:
+        note.label(text="Pick feathers to set their layer")
+    elif len(vals) == 1:
+        note.label(text=f"{len(targets)} picked: layer {vals[0] if vals[0] else 'Auto'}")
+    else:
+        note.label(text=f"{len(targets)} picked: layers {vals[0]}–{vals[-1]}")
+    row = col.row(align=True)
+    row.enabled = bool(targets)
+    row.prop(s, "layer_value", text="Layer")
+    row.operator("arantools.feather_set_layer", text="Set").value = s.layer_value
+    op = row.operator("arantools.feather_set_layer", text="", icon='TRIA_UP')
+    op.value, op.relative = 1, True
+    op = row.operator("arantools.feather_set_layer", text="", icon='TRIA_DOWN')
+    op.value, op.relative = -1, True
+    row.operator("arantools.feather_set_layer", text="Auto").value = 0
+    pins = read_chain_int(guide_obj, PIN_ATTR)
+    n_pins = int((pins > 0).sum())
+    row = col.row(align=True)
+    row.enabled = bool(targets)
+    row.operator("arantools.feather_fo_pin", text="Pin", icon='PINNED').pin = True
+    row.operator("arantools.feather_fo_pin", text="Unpin", icon='UNPINNED').pin = False
+    sub = row.row(align=True)
+    sub.enabled = n_pins > 0
+    sub.operator("arantools.feather_fo_pick_pinned", text=f"Pick Pinned ({n_pins})")
+    row = col.row(align=True)
+    row.operator("arantools.feather_layer_by_clicks", text="Layer by Clicks", icon='RESTRICT_SELECT_OFF')
+    row.prop(s, "show_layers", text="", icon='HIDE_OFF' if s.show_layers else 'HIDE_ON')
+    row.operator("arantools.feather_clear_layers", text="", icon='LOOP_BACK')
+
+
+# ============================================================================
 # Panel section
 # ============================================================================
 
@@ -1183,15 +1826,18 @@ def draw_fix_overlaps_ui(layout, context, guide_obj):
         picked = fc.get_picked_chains(guide_obj)
         note.label(text=f"Runs on the {len(picked)} picked feathers" if picked else "Runs on all feathers (none picked)")
     else:
-        note.label(text="Runs on the visible feathers")
-    if guide_obj.arantools_feather.use_mirror:
-        fc.draw_centre_feathers_hint(col, guide_obj)
+        note.label(text="Runs on the visible feathers (all when none are)")
     last = _LAST_RESULT.get(guide_obj.name)
     if last is not None and guide_obj.name not in _RUNS:
+        left, stuck = last
         res = col.row()
-        res.alert = last > 0
-        res.label(text="Last run: no crossing cards" if last == 0 else f"Last run: {last} crossing triangle pairs left",
-                  icon='CHECKMARK' if last == 0 else 'ERROR')
+        res.alert = left > 0
+        res.label(text="Last run: no crossing cards" if left == 0 else f"Last run: {left} crossing triangle pairs left",
+                  icon='CHECKMARK' if left == 0 else 'ERROR')
+        if stuck:
+            st_row = col.row()
+            st_row.enabled = False
+            st_row.label(text=f"+ {stuck} between feathers that don't move (pinned / not picked)", icon='PINNED')
 
     run = _RUNS.get(guide_obj.name)
     if run is not None:
@@ -1201,7 +1847,9 @@ def draw_fix_overlaps_ui(layout, context, guide_obj):
         )
         stat = col.row(align=True)
         stat.enabled = False
-        stat.label(text=f"Iteration {run.get('iteration', 0)} / {s.iterations}   •   {run.get('contacts', 0)} contacts")
+        total = s.layer_passes if s.method == 'LAYER' else s.iterations
+        stat.label(text=f"{'Pass' if s.method == 'LAYER' else 'Iteration'} {run.get('iteration', 0)} / {total}"
+                        f"   •   {run.get('contacts', 0)} contacts")
         if "simulated_points" in run:
             stat2 = col.row(align=True)
             stat2.enabled = False
@@ -1210,6 +1858,7 @@ def draw_fix_overlaps_ui(layout, context, guide_obj):
         col.operator("arantools.feather_fix_overlaps_stop", text="Stop (keep result)", icon='CANCEL')
         return
 
+    col.row(align=True).prop(s, "method", expand=True)
     row = col.row(align=True)
     row.scale_y = 1.3
     row.operator("arantools.feather_fix_overlaps", text="Fix Overlaps", icon='PLAY')
@@ -1220,16 +1869,37 @@ def draw_fix_overlaps_ui(layout, context, guide_obj):
         col.prop(kb, "value", text="Result Blend", slider=True)
 
     col.separator(factor=0.4)
+    draw_layers_ui(box, context, guide_obj)
+    col = box.column(align=True)
+    col.separator(factor=0.4)
     col.prop(s, "show_settings", icon='TRIA_DOWN' if s.show_settings else 'TRIA_RIGHT', emboss=False)
     if not s.show_settings:
         return
 
+    layer = s.method == 'LAYER'
     shape = box.column(align=True)
     shape.label(text="Keep Shape")
     shape.prop(s, "pin_base")
     sub = shape.row(align=True)
     sub.enabled = s.pin_base
     sub.prop(s, "pin_length", slider=True)
+    if layer:
+        shape.prop(s, "smoothing", slider=True)
+        shape.prop(s, "max_offset_rel", text="Max Offset (× length)")
+        cont = box.column(align=True)
+        cont.label(text="Feather Contacts")
+        cont.prop(s, "gap_rel", text="Gap (× length)")
+        cont.prop(s, "search_rel", text="Search (× length)")
+        cont.prop(s, "layer_seed")
+        _draw_collision_ui(box, s, guide_obj)
+        solver = box.column(align=True)
+        solver.label(text="Solver")
+        solver.prop(s, "layer_passes")
+        solver.prop(s, "time_budget_ms")
+        solver.prop(s, "live_every")
+        solver.prop(s, "start_from_current")
+        solver.prop(s, "shape_key_name")
+        return
     shape.prop(s, "root_stiffness", slider=True)
     shape.prop(s, "tip_stiffness", slider=True)
     shape.prop(s, "stiffness_falloff")
@@ -1243,13 +1913,9 @@ def draw_fix_overlaps_ui(layout, context, guide_obj):
     cont.prop(s, "gap_rel", text="Gap (× length)")
     cont.prop(s, "search_rel", text="Search (× length)")
     cont.prop(s, "collision_strength", slider=True)
+    cont.prop(s, "layer_seed")
 
-    coll = box.column(align=True)
-    coll.prop(s, "use_collision")
-    sub = coll.column(align=True)
-    sub.enabled = s.use_collision
-    sub.prop(s, "collision_collection", text="")
-    sub.prop(s, "collision_gap_rel", text="Collision Gap (× length)")
+    _draw_collision_ui(box, s, guide_obj)
 
     solver = box.column(align=True)
     solver.label(text="Solver")
@@ -1273,6 +1939,11 @@ classes = (
     ARANTOOLS_OT_feather_fix_overlaps,
     ARANTOOLS_OT_feather_fix_overlaps_stop,
     ARANTOOLS_OT_feather_fix_overlaps_clear,
+    ARANTOOLS_OT_feather_set_layer,
+    ARANTOOLS_OT_feather_clear_layers,
+    ARANTOOLS_OT_feather_layer_by_clicks,
+    ARANTOOLS_OT_feather_fo_pin,
+    ARANTOOLS_OT_feather_fo_pick_pinned,
 )
 
 
@@ -1280,10 +1951,16 @@ def register():
     for cls in classes:
         bpy.utils.register_class(cls)
     bpy.types.Object.arantools_fix_overlaps = PointerProperty(type=ARANTOOLS_PG_FixOverlaps)
+    if not bpy.app.background:
+        _install_layer_labels()
 
 
 def unregister():
     _RUNS.clear()
+    for name in list(_ORDER):
+        fc.CLICK_HOOKS.pop(name, None)
+    _ORDER.clear()
+    _uninstall_layer_labels()
     if hasattr(bpy.types.Object, "arantools_fix_overlaps"):
         del bpy.types.Object.arantools_fix_overlaps
     for cls in reversed(classes):

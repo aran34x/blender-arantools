@@ -1000,7 +1000,17 @@ def _validate_tree_uvs(obj, context):
     # because the user hasn't re-run Setup after the refactor that
     # introduced `is_branch_entry`.
     src = obj.data
-    if 'is_branch_entry' not in src.attributes:
+    if obj.get("arantools_generated_wood"):
+        # Wood written by tree_wood_gen: no skeleton modifier input.
+        welded = 'branch_base_z_face' in src.attributes
+        results.append(('OK', "Generated wood mesh (tree_wood_gen"
+                        + (", branches connected)." if welded else ").")))
+    elif obj.modifiers and any(
+            m.type == 'NODES' and m.node_group is not None
+            and m.node_group.name == "AranTools_TreeLeavesUV"
+            for m in obj.modifiers):
+        results.append(('OK', "Leaves mesh (Leaves UV modifier)."))
+    elif 'is_branch_entry' not in src.attributes:
         results.append(('FAIL',
             "Skeleton (modifier-input mesh) has NO 'is_branch_entry' "
             "attribute — the tubes geonode can't delete bridge edges, "
@@ -1107,8 +1117,12 @@ def _validate_tree_uvs(obj, context):
                                 f"match mesh max Z ({mesh_max_z:.4f}); "
                                 f"Δ={delta:.4f}."))
                 # U should equal branch_base_z at the corresponding loop.
-                base_z_vals, base_z_domain = _get_attr_values(mesh,
-                                                              'branch_base_z')
+                # Connected (welded) wood keeps a per-FACE copy: a shared
+                # seam vertex can't hold two branches' base_z.
+                bz_name = ('branch_base_z_face'
+                           if 'branch_base_z_face' in mesh.attributes
+                           else 'branch_base_z')
+                base_z_vals, base_z_domain = _get_attr_values(mesh, bz_name)
                 base_z_per_loop = _resolve_per_loop(base_z_vals,
                                                    base_z_domain, mesh)
                 if base_z_per_loop is None:

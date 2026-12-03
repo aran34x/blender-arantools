@@ -231,7 +231,8 @@ def _ensure_blend_geonode_group(rebuild=False):
     cone = mk('GeometryNodeMeshCone', -1500, -1000, fill_type='NONE')
     link(gi,    'Collar Sides', cone, 'Vertices')
     cone.inputs['Side Segments'].default_value = 1
-    cone.inputs['Fill Segments'].default_value = 1
+    if 'Fill Segments' in cone.inputs:   # gone in 5.x when Fill Type = None
+        cone.inputs['Fill Segments'].default_value = 1
     cone.inputs['Radius Top'].default_value = 1.0
     link(gi,    'Collar Flare', cone, 'Radius Bottom')
     cone.inputs['Depth'].default_value = 1.0
@@ -317,7 +318,7 @@ def _ensure_blend_geonode_group(rebuild=False):
 
     # ── Subdivision Surface (optional smoothing) ────────────────────
     subd = mk('GeometryNodeSubdivisionSurface', 1900, 0)
-    link(weld, 'Mesh',                   subd, 'Mesh')
+    link(weld, 'Geometry',               subd, 'Mesh')
     link(gi,   'Smoothing Subdivisions', subd, 'Level')
 
     link(subd, 'Mesh', go, 'Geometry')

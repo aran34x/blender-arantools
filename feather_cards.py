@@ -3944,6 +3944,11 @@ class ARANTOOLS_OT_feather_set_level(Operator):
         return {'FINISHED'}
 
 
+# guide name -> callable(context, guide_obj, chain_index): takes over clicks on feathers in Feather
+# Select while set (box select and Ctrl+A are unaffected)
+CLICK_HOOKS = {}
+
+
 class ARANTOOLS_OT_feather_pick(Operator):
     bl_idname = "arantools.feather_pick"
     bl_label = "Pick Feather"
@@ -3977,6 +3982,13 @@ class ARANTOOLS_OT_feather_pick(Operator):
             if self.mode != 'SET':
                 return {'CANCELLED'}
             _set_picked(guide_obj, [], context)
+            return {'FINISHED'}
+
+        hook = CLICK_HOOKS.get(guide_obj.name)
+        if hook is not None:
+            # Another tool owns plain clicks for now (e.g. Fix Overlaps' layer order)
+            hook(context, guide_obj, c_idx)
+            _tag_view3d_redraw(None, context)
             return {'FINISHED'}
 
         cur = set(get_picked_chains(guide_obj))
@@ -5888,88 +5900,6 @@ class ARANTOOLS_OT_feather_set_mirror(Operator):
         return {'FINISHED'}
 
 
-CENTRE_OVERLAP_DEFAULT = 0.3
-
-
-def centre_line_feathers(guide_obj, overlap=CENTRE_OVERLAP_DEFAULT):
-    """Mirrored feathers that lie across the mirror plane, so their mirror copy lands on top of them.
-
-    A feather counts when at least `overlap` of its card (by vertices) sits inside the span its
-    own copy covers across the plane — a feather on the centre line pointing along it, doubled.
-    Feathers that only touch the plane at the base (pointing sideways from the centre) don't.
-    Read-only (safe in draw); cached per generation."""
-    fprops = guide_obj.arantools_feather
-    out_obj = fprops.output_object
-    obj_cache = _RUNTIME_CACHE.get(guide_obj.name)
-    if not fprops.use_mirror or out_obj is None or not obj_cache or not obj_cache.get("mirror_ranges"):
-        return []
-    key = (obj_cache.get("gen_id"), round(overlap, 4), len(out_obj.data.vertices))
-    hit = obj_cache.get("centre_feathers")
-    if hit is not None and hit[0] == key:
-        return hit[1]
-    me = out_obj.data
-    n = len(me.vertices)
-    co = np.empty(n * 3, dtype=np.float64)
-    (me.shape_keys.reference_key.data if me.shape_keys else me.vertices).foreach_get("co", co)
-    co = co.reshape(-1, 3)
-    out_mw = out_obj.matrix_world
-    rm = np.array(out_mw.inverted_safe() @ _get_mirror_reflection_matrix(fprops) @ out_mw)
-    m3 = np.eye(3) - rm[:3, :3]
-    plane_n = m3[:, int(np.argmax(np.linalg.norm(m3, axis=0)))]
-    plane_n = plane_n / max(np.linalg.norm(plane_n), 1e-12)
-    plane_c = float(plane_n @ rm[:3, 3]) * 0.5
-    mirrored = {r[0] for r in obj_cache["mirror_ranges"]}
-    found = []
-    for c_idx, v0, v1, *_ in obj_cache.get("chain_ranges") or []:
-        if c_idx not in mirrored or v1 > n or v1 <= v0:
-            continue
-        sd = co[v0:v1] @ plane_n - plane_c
-        lo, hi = float(sd.min()), float(sd.max())
-        if lo >= 0.0 or hi <= 0.0:
-            continue
-        if float(((sd >= -hi) & (sd <= -lo)).mean()) >= overlap:
-            found.append(c_idx)
-    obj_cache["centre_feathers"] = (key, found)
-    return found
-
-
-class ARANTOOLS_OT_feather_unmirror_centre(Operator):
-    bl_idname = "arantools.feather_unmirror_centre"
-    bl_label = "Unmirror Centre Feathers"
-    bl_description = (
-        "Turn the mirror copy off on feathers that lie across the mirror line: their copy lands on "
-        "top of them, doubling the feather (and Fix Overlaps has to split the two apart)"
-    )
-    bl_options = {'REGISTER', 'UNDO'}
-
-    overlap: FloatProperty(
-        name="Overlap", default=CENTRE_OVERLAP_DEFAULT, min=0.05, max=1.0, subtype='FACTOR',
-        description="How much of a feather must lie over its own mirror copy to count as doubled",
-    )
-
-    def execute(self, context):
-        guide_obj = get_feather_guide_from_context(context)
-        if guide_obj is None:
-            return {'CANCELLED'}
-        found = centre_line_feathers(guide_obj, self.overlap)
-        if not found:
-            self.report({'INFO'}, "No feather lies across the mirror line.")
-            return {'CANCELLED'}
-        _write_chains_edge_attr(guide_obj, found, "feather_mirror", 'BOOLEAN', lambda _v: False)
-        regenerate_feather_object(guide_obj, force_full_rebuild=True)
-        self.report({'INFO'}, f"Mirror copy off on {len(found)} centre feather(s). Re-run Fix Overlaps.")
-        return {'FINISHED'}
-
-
-def draw_centre_feathers_hint(layout, guide_obj):
-    """One row: how many feathers are doubled on the mirror line, with the Unmirror button."""
-    found = centre_line_feathers(guide_obj)
-    if found:
-        row = layout.row(align=True)
-        row.label(text=f"{len(found)} feathers doubled on the mirror line", icon='MOD_MIRROR')
-        row.operator("arantools.feather_unmirror_centre", text="Unmirror")
-
-
 class ARANTOOLS_OT_feather_mirror_card(Operator):
     bl_idname = "arantools.feather_mirror_card"
     bl_label = "Mirror Copy Card"
@@ -6491,8 +6421,6 @@ def draw_feather_cards_ui(layout, context):
         sub.enabled = fprops.use_mirror
         sub.prop(fprops, "mirror_object", text="")
         ocol.prop(fprops, "random_flip", text="Random Flip", slider=True)
-        if fprops.use_mirror:
-            draw_centre_feathers_hint(ocol, guide_obj)
         if fprops.use_mirror and out_obj is not None and any(
             m.type == 'MIRROR' and m.show_viewport for m in out_obj.modifiers
         ):
@@ -6552,7 +6480,6 @@ classes = (
     ARANTOOLS_OT_feather_pick_cancel,
     ARANTOOLS_OT_feather_hover,
     ARANTOOLS_OT_feather_set_mirror,
-    ARANTOOLS_OT_feather_unmirror_centre,
     ARANTOOLS_OT_feather_mirror_card,
     ARANTOOLS_OT_feather_duplicate_selected,
     ARANTOOLS_OT_feather_delete_selected,

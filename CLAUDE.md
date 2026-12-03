@@ -32,14 +32,143 @@ color encoding that the SpeedTree-style Unreal master material reads.
 Leaves are a separate mesh (their own generator) and get their own UV
 geonode that samples the nearest trunk tip for pivot data.
 
+## Tree object (the one-click front end)
+
+Three objects make a tree:
+
+| Part | What | Link |
+|---|---|---|
+| Skeleton | Artist's vertex+edge stick figure. `obj["arantools_tree"] = True`, root vertex, baked attributes. | — |
+| Wood | `<Skeleton>_Wood`, real mesh written by `tree_wood_gen` (welded junctions + full encoding). Parented to the skeleton. | `skeleton.arantools_tree_wood` ↔ `wood["arantools_wood_of"]` |
+| Leaf volume | The artist's blob mesh (e.g. `Cube` + "⛰ Subdivide" geonode) showing WHERE leaves go — never the final leaves. Once picked it shows as a wireframe (render-hidden; the eye button hides it) so it can be edited with the cards updating live. | `skeleton.arantools_tree_leaf_volume`; `volume["arantools_volume_of"]` |
+| Leaves | `<Skeleton>_Leaves`, leaf cards generated in the volume's shape by `tree_leaves_gen` (or, with no volume, the artist's own card mesh). `Tree Leaves UV` LAST in its stack, `Trunk` = the Wood. | `skeleton.arantools_tree_leaves`; generated: `leaves["arantools_leaves_of"]` |
+
+The N-panel shows one **Tree** section (`tree_object.draw_tree_panel`).
+Once a tree exists it is **tabbed**: Skeleton (root, Trunk Radius, Branch
+Start, taper curves, Advanced) | Wood (thickness, sides, smoothness,
+weld / flare, bark UV scale) | Leaves (volume + card settings) | LODs
+(levels, Generate, Validate). Only the current tab's settings are drawn.
+The tab is `props.tree_tab`; `arantools.tree_select_part` sets it and
+selects that part, and the watcher switches it when the artist selects a
+part in the viewport (`part_kind`).
+`tree_of(obj)` resolves skeleton / wood / leaves to the skeleton, so the
+panel works whichever part is active. **Make Tree** (skeleton): stored
+root or the vertex nearest the object origin (`mesh["arantools_root_auto"]`),
+`bake_skeleton`, create/update the Wood, hook leaves, and remove the old
+Tubes / UV / Blend geonode modifiers from the skeleton (old setups).
+
+**Live updates**: persistent timer `tree_object._watch` (0.25 s, reference
+in `bpy.app.driver_namespace["arantools_tree_watch"]`) watches the active
+tree in Object Mode. It hashes skeleton coords/edges, root, taper-curve
+points and every Shape / Junction setting; on change it re-bakes and
+regenerates the Wood. First sight after load only records the hash.
+
+**Validate Tree** runs the full wood validator on the Wood and
+leaves-specific checks (`_validate_leaves`: UVMap1-3 present, UVMap2.V =
+tree max Z in leaves space, UVMap3 = (0,1), color (0.001, 0.001, B, 1)).
+Leaves sample the wood with Object Info RELATIVE, so keep the leaves
+object's origin at the tree's origin.
+
+## Wood generator (tree_wood_gen.py)
+
+Replaces the Tubes + Branch UV geonodes for wood (they're still registered
+for old files). Per branch, parent first:
+- Path = branch's skeleton verts; a child starts at its parent junction.
+  Catmull-Rom `Smoothness` rings between verts (first child segment kept
+  straight).
+- **Weld (SpeedTree model)** — trim the path where it leaves the parent
+  cylinder; insert `Weld Segments` rings over `Weld Distance` (branch
+  radii). Ring 0 is projected onto the parent bark (all-or-nothing);
+  every ring in the region is spread along the parent (`Spread Top` /
+  `Bottom`, fading out) and pulled to the bark by (1-f)² → concave fillet.
+  `Flare` widens it. Normals start as the parent surface normal and blend
+  back over the region (`Normal Blend`, SpeedTree's Light Seam
+  Reduction). Junctions at the parent's FIRST vertex (roots at the trunk
+  base) are not projected — they start inside the capped base.
+- **Connect Meshes** (default on): the projection weld above is SKIPPED
+  (it fought the union: trimmed + capped bases poked out of the curved
+  bark → necks and stray blobs). Each child keeps starting at its
+  junction point inside the parent (Flare still widens it), child bases
+  are capped, and the whole wood is boolean-unioned with itself (GN Mesh
+  Boolean, EXACT + Self Intersection — MANIFOLD can't self-union) via a
+  temp object → one connected mesh. Face-corner data (all UVs, color)
+  survives. `_finish_connected` then: drops tiny loose boolean slivers
+  (< max(12 verts, 1 % of the biggest piece)); moves `branch_id` to FACE
+  (the validator reads `branch_base_z_face`); runs **Weld Smoothing** as
+  TAUBIN passes (λ 0.5 / μ -0.53, so tubes don't shrink — plain
+  Laplacian smoothing pinched every branch base) on the seam verts +
+  `Weld Segments` rings, fading with ring distance; those verts take the
+  smoothed surface normal, the rest the carried `weld_n`.
+- Parallel-transport frames; tip collapses to a point at radius 0, else a
+  cap; trunk base capped, child bases open.
+- Every branch is its own island (the encoding needs one UVMap2.U per
+  branch).
+
+Writes POINT `branch_t, branch_id, branch_depth, branch_base_x/y/z,
+radius` (Leaves UV samples these) and CORNER `UVMap` (bark: U around, V =
+length / (2π·r_base·UV scale)), `UVMap1`, `UVMap2`, `UVMap3`, `Attribute`
+in that creation order. **`PIVOT_Y_OFFSET = 1.0`** matches the UV geonode
+code (`UVMap1.V = branch_base_y + 1`). The encoding table below says Y is
+passed straight; the code and this constant are the source of truth until
+the artist confirms otherwise.
+
+LODs pass overrides through `GenSettings(props, sides=…, subdiv=…,
+prune=…)`; `prune` drops branches thinner at their base than that
+fraction of the trunk radius, plus their descendants.
+
+## Leaves (tree_leaves_gen.py) — port of the artist's BS_LeafGenerator
+
+Reference: geonode `BS_LeafGenerator` in
+`A:/Unreal Projects/Bird_Simulator/3D/Trees/Tree_Template_1/BS_TreeTemplate.blend`
+(defaults = its modifier values on `Tree_Leaves`). Picking a Leaf Volume
+hides it and rebuilds. Steps in `plan()`:
+1. Clump template: UV sphere 32×16 r=1, verts below Z = `Hemisphere`
+   deleted.
+2. Clumps on the EVALUATED volume (`Density` /m²): aligned to the
+   surface normal, scale × random(size min,max), moved along the normal
+   random(depth min,max), random euler ±rot. Own seed.
+3. Cards on the clump surfaces (`Density` per 10 m², the old /10): 1–3
+   crossed 1×1 quads (2nd turned Spread·90° about X, 3rd about Y), scale
+   / depth / rotation randomness. Own seed.
+4. Custom normals: mix(quad normal, clump sphere normal, Smooth Normals).
+5. Twigs (one per clump) from the nearest skeleton point whose radius is
+   in [Attach Min, Attach Max]·trunk radius to the clump CENTRE; old
+   radius taper curve, bell-shaped wiggle; 4 sides; passed to the wood
+   generator as extra branches.
+`leaf_debug` writes one step instead of the cards (clump points,
+clumps, card points, flat cards, normal ticks). LOD generation refuses
+while a debug view is on. Cards carry FACE `card_id` (LOD Remove groups
+crossed quads by it) and POINT `Leaf`.
+
+## LODs (tree_lod.py)
+
+Scene `arantools_tree_lod`: `levels` (per level: wood sides, smoothness,
+prune; leaves mode REMOVE (default, for cards: delete random loose parts,
+enlarge the rest by 1/√keep) or DECIMATE (solid meshes only), keep /
+ratio), `axis` X/Y/Z, `spacing` (0 = auto: LOD0 size on the axis × 1.25),
+`seed`. **Generate LODs** builds `<Tree>_LOD0…n` in `<Tree>_LODs`: wood
+regenerated per level, leaves evaluated with their Leaves UV `Trunk`
+temporarily pointed at that LOD's wood (restored after), reduced, then
+joined into the wood object (wood active → UV order UVMap, UVMap1-3).
+LOD0 = current settings, leaves unreduced.
+
+**Blender 5.x modifier inputs**: geonode modifier inputs are no longer ID
+properties (`mod["Socket_N"]` raises). They live at
+`mod.properties.inputs.Socket_N.value`. Use `tree_object.get_mod_input` /
+`set_mod_input` / `draw_mod_input`.
+
 ## Modules (tree-related)
 
 | File | Purpose |
 |---|---|
-| [tree_branch.py](tree_branch.py) | Skeleton authoring + per-branch attribute stamping. Owns the Setup operator, the radius / taper-curve PropertyGroup, root vertex management. |
-| [tree_tubes_geonode.py](tree_tubes_geonode.py) | Builds the Mesh→Curve→Mesh tube pipeline. Deletes "bridge" edges so each branch becomes its own connected component before Curve to Mesh. |
-| [tree_uv_geonode.py](tree_uv_geonode.py) | Both the wood UV/color geonode and the leaves UV/color geonode. |
-| [tree_inspect.py](tree_inspect.py) | JSON-dump report builder + the "Validate Tree UVs" operator that checks the final evaluated mesh matches the expected encoding. |
+| [tree_object.py](tree_object.py) | Tree panel, Make Tree / Recalculate, live watcher, wood + leaves objects, Validate Tree, Remove. |
+| [tree_wood_gen.py](tree_wood_gen.py) | Python wood mesh generator (welded junctions, flare, full encoding). |
+| [tree_leaves_gen.py](tree_leaves_gen.py) | Port of BS_LeafGenerator: hemisphere clumps on the leaf volume, crossed cards, smoothed normals, twigs to clump centres, debug views. |
+| [tree_lod.py](tree_lod.py) | LOD levels + Generate LODs (staggered on X/Y/Z, wood+leaves joined). |
+| [tree_branch.py](tree_branch.py) | Skeleton authoring + attribute stamping (`bake_skeleton`, Object Mode); the tree PropertyGroup (radius, Branch Start, wood settings), taper curves, root vertex. |
+| [tree_uv_geonode.py](tree_uv_geonode.py) | Leaves UV geonode (used) and the old wood UV geonode (old files only). |
+| [tree_tubes_geonode.py](tree_tubes_geonode.py), [tree_blend_geonode.py](tree_blend_geonode.py) | Old geonode wood pipeline, kept so old files load. Make Tree removes their modifiers. |
+| [tree_inspect.py](tree_inspect.py) | The wood UV validator (`_validate_tree_uvs`, used by Validate Tree). Its JSON-dump Tree Inspector panel section was removed. |
 
 ## Skeleton attribute spec (what Setup writes)
 
@@ -57,6 +186,8 @@ geonode that samples the nearest trunk tip for pivot data.
 | `branch_base_z` | FLOAT | POINT | Z of the branch's lowest-Z vertex. Mesh-local. |
 | `branch_top_z` | FLOAT | POINT | Max-Z of the branch (used by some downstream geonodes). |
 | `is_underground` | BOOL | POINT | True if vertex Z is below the root vertex's Z (root-side geometry). |
+| `has_parent` | BOOL | POINT | True on every vertex of a non-trunk branch. The Tubes geonode uses it to start child tubes at the junction and to keep the trunk base capped. |
+| `parent_junction_x/y/z` | FLOAT | POINT | Position of the parent junction vertex (0 for the trunk). |
 
 Why split categorical attrs onto EDGE and smoothly-varying ones onto POINT:
 Each edge unambiguously belongs to ONE branch, so `branch_id` on EDGE has
@@ -93,7 +224,7 @@ Blender forbids `bpy.data` writes during addon registration.
 Branch radius rule:
 - Trunk starts at `props.base_radius`.
 - Every child branch starts at the parent's radius at the junction
-  vertex (looked up in the already-filled `radius` array — branches are
+  vertex × `props.branch_start` (Branch Start, default 0.7) (looked up in the already-filled `radius` array — branches are
   processed parent-first via the DFS order from `_build_branches`).
 - Along each branch, radius = `start_r * curve(t)` where `curve` is the
   category's Float Curve evaluated at `t = i / (count - 1)`.
@@ -108,17 +239,30 @@ Pipeline inside `AranTools_TreeBranchTubes`:
 1. Read `is_branch_entry` (EDGE BOOL). Delete those edges. The mesh
    becomes N disconnected per-branch chains.
 2. Mesh to Curve → N curves, one per branch. Point attributes survive
-   (radius, branch_t, branch_base_z, etc.).
-3. Stamp `is_start = True` on each curve's first point via Endpoint
-   Selection. This is used later to identify cap N-gons.
-4. Set Curve Radius from `radius` (× Radius Multiplier input).
-5. Curve to Mesh with Fill Caps = True and a profile circle.
-6. Capture `is_start` as a FLOAT on FACE domain — averages the boolean
-   across each face's corners. Base cap N-gons (all corners on the start
-   point) get avg = 1.0; sidewall quads get 0.5; tip caps get 0.0.
-7. Delete faces where the captured avg > 0.99 → base caps removed,
-   leaving open bases (ready to dock onto the parent branch) and closed
-   tips.
+   (radius, branch_t, branch_base_z, etc.). Reverse any curve whose
+   first point has a higher `branch_t` than its last (base → tip order).
+3. **Start at junction** (curves with `has_parent`): Subdivide Curve adds
+   one point on the first segment; that new point is moved to where the
+   first point was (and given its radius); the first point is moved onto
+   `parent_junction_x/y/z`. The child tube grows out of the inside of its
+   parent — no gap, no collar. Pivot attributes are unchanged.
+4. Stamp `is_start = True` on the first point of CHILD curves only (the
+   trunk keeps its base cap so there's no hole where roots meet it).
+5. radius × Radius Multiplier ("Thickness") → Set Curve Radius AND, on
+   Blender 5.x, Curve to Mesh's `Scale` input. **5.x Curve to Mesh
+   ignores the curve radius**; without the Scale link every tube is the
+   same thickness and taper / Thickness do nothing.
+6. Curve to Mesh with Fill Caps = True and a profile circle.
+7. Capture `is_start` as a FLOAT on FACE domain — averages the boolean
+   across each face's corners. Base cap N-gons get avg = 1.0.
+8. Delete faces where the captured avg > 0.99 → child base caps removed
+   (hidden inside the parent), closed tips, closed trunk base.
+
+5.x builder gotchas: Compare only has the active type's A/B sockets
+(pick `enabled` inputs, not fixed indices); Capture Attribute uses
+`capture_items`; Set Curve Radius' output is `Curve`; Mesh Cone drops
+`Fill Segments` when Fill Type is None; Merge by Distance outputs
+`Geometry`.
 
 The bridge-edge delete (step 1) is critical — if it doesn't run (e.g.
 `is_branch_entry` is missing because Setup wasn't re-run after the
@@ -224,9 +368,9 @@ Key validator checks:
 
 | Symptom | Likely cause | Fix |
 |---|---|---|
-| `UVMap2.U varies within branch_id islands` (validator) | Bridge edges not deleted. `is_branch_entry` missing or only partially flagged on the skeleton. | Re-run Setup Branch Skeleton on the original vertex+edge mesh (NOT the tube mesh — Setup needs the bare skeleton in Edit Mode). |
-| Wood Color.R / Color.A all zero | Old `AranTools_TreeBranchUV` group cached, hasn't been rebuilt since the encoding changed. | Branch UV Geonode → Rebuild Group from Source. |
-| Leaves modifier shows no effect | `Trunk` object input on the modifier is unset. | Set it to your wood mesh in the modifier properties. |
+| `UVMap2.U varies within branch_id islands` (validator) | Bridge edges not deleted. `is_branch_entry` missing or only partially flagged on the skeleton. | Click Recalculate in the Tree panel on the skeleton object. |
+| Wood Color.R / Color.A all zero | Old `AranTools_TreeBranchUV` group cached, hasn't been rebuilt since the encoding changed. | Tree panel → Advanced → Rebuild Tree Node Groups. |
+| Leaves modifier shows no effect | `Trunk` object input on the modifier is unset. | Select the tree and pick the leaves mesh in Leaves → Object (or pick the Tree in the leaf panel). |
 | Panel suddenly disappears after an edit | A draw function raised during register/draw. Common: writing to `bpy.data` during register (forbidden) or referencing a renamed socket. | Toggle the addon off+on, check System Console for the traceback. The "Create Taper Curves" recovery button handles the curve-group-missing case explicitly. |
 | Mojibake (`â€"`, `â€¢`) in code or UI labels | A bulk rename through PowerShell's `Set-Content -Encoding UTF8` cp1252-double-encoded the non-ASCII chars. | Round-trip the file: read as utf-8, encode as cp1252, decode as utf-8, save as utf-8. (See git history for the one-time fix.) |
 

@@ -26,6 +26,7 @@ in. The file itself is not saved or changed.
 import hashlib
 import json
 import os
+import shutil
 import tempfile
 import threading
 import time
@@ -192,8 +193,25 @@ def _exported_objects(scene):
 
 
 def export_copy_path():
+    """A fresh path for the copy to send: <temp>/aran_engine/<stem>/<n>/<stem>.blend.
+
+    Every send gets its own new folder, so Blender never has to rename an earlier copy to
+    .blend1 on save. That rename fails ("Unable to make version backup") when the engine still
+    holds the previous copy open. Earlier copies are removed when nothing holds them any more;
+    one still in use is left and retried on the next send."""
     stem = os.path.splitext(os.path.basename(bpy.data.filepath))[0] or "untitled"
-    folder = os.path.join(tempfile.gettempdir(), "aran_engine")
+    root = os.path.join(tempfile.gettempdir(), "aran_engine")
+    base = os.path.join(root, stem)
+    # Copies written by older versions straight into the temp folder.
+    for suffix in (".blend", ".blend1", ".blend@"):
+        try:
+            os.remove(os.path.join(root, stem + suffix))
+        except OSError:
+            pass
+    if os.path.isdir(base):
+        for name in os.listdir(base):
+            shutil.rmtree(os.path.join(base, name), ignore_errors=True)
+    folder = os.path.join(base, str(time.time_ns()))
     os.makedirs(folder, exist_ok=True)
     return os.path.join(folder, stem + ".blend")
 
