@@ -80,6 +80,12 @@ def _tag_redraw(context):
 AIR_RUN = 0.01          # Time on Ground below this = Air Run
 
 
+def is_humanoid(p):
+    """Humanoid mode gets the newer leg handling; Bird mode keeps the exact
+    behaviour it was tuned with (same keys, value for value)."""
+    return p is not None and getattr(p, "body_type", 'BIRD') == 'HUMAN'
+
+
 def is_air_run(p):
     return p.contact < AIR_RUN
 
@@ -641,6 +647,40 @@ class ARANTOOLS_CycleProps(PropertyGroup):
         name="Delay per Bone", default=0.0, soft_min=0.0, soft_max=0.1, subtype='FACTOR',
         description="Each neck bone follows this much later (fraction of the loop)")
 
+    # --- Arms ------------------------------------------------------------------
+    arm_swing: FloatProperty(
+        update=_upd,
+        name="Arm Swing", default=math.radians(25), soft_min=-math.radians(60),
+        soft_max=math.radians(80), subtype='ANGLE',
+        description="Extra forward/back swing, opposite to the legs, added on top "
+                    "of the arms' own animation (negative = less)")
+    arm_timing: FloatProperty(
+        update=_upd,
+        name="Swing Timing", default=0.0, soft_min=-0.5, soft_max=0.5, subtype='FACTOR',
+        description="Shift the arm swing in the loop (0 = an arm is furthest "
+                    "back when the leg on its side lands)")
+    elbow_bend: FloatProperty(
+        update=_upd,
+        name="Elbow Bend", default=0.0, soft_min=-math.radians(30), soft_max=math.radians(90),
+        subtype='ANGLE', description="Extra constant elbow bend on top of the arms' pose")
+    elbow_pump: FloatProperty(
+        update=_upd,
+        name="Elbow Pump", default=math.radians(10), soft_min=-math.radians(45),
+        soft_max=math.radians(45), subtype='ANGLE',
+        description="The elbow bends more when the arm is back (+) or forward (-)")
+    arm_lag: FloatProperty(
+        update=_upd,
+        name="Delay per Bone", default=0.03, soft_min=0.0, soft_max=0.15, subtype='FACTOR',
+        description="Forearm and hand trail the upper arm (fraction of the loop)")
+    hand_flop: FloatProperty(
+        update=_upd,
+        name="Hand Flop", default=math.radians(8), soft_min=0, soft_max=math.radians(45),
+        subtype='ANGLE', description="The wrist lags and flops with the swing")
+    arms_out: FloatProperty(
+        update=_upd,
+        name="Arms Out", default=0.0, soft_min=-math.radians(30), soft_max=math.radians(45),
+        subtype='ANGLE', description="Spread the arms away from the body (+) or in (-)")
+
     # --- Body: spine bob & tail ---------------------------------------------
     body_with_apply: BoolProperty(
         update=_upd,
@@ -738,12 +778,14 @@ class ARANTOOLS_CycleProps(PropertyGroup):
         description="Move the knee poles away from the body (+) or toward the "
                     "middle (-), mirrored for each leg")
     body_type: EnumProperty(
-        name="Body Type", default='BIRD',
-        update=lambda self, ctx: _tag_redraw(ctx),
-        items=[('BIRD', "Bird", "Knees bend back, body leans forward, tail"),
-               ('HUMAN', "Human", "Knees bend forward, upright spine, no tail")],
-        description="Shape of the figure in the Plan preview (with a rig "
-                    "selected, its real leg lengths are used)")
+        name="Character Type", default='BIRD',
+        update=_upd,
+        items=[('BIRD', "Bird", "Knees bend back, body leans forward. Neck thrust, "
+                "toe fold and tail; the arm bones (wings) are left alone"),
+               ('HUMAN', "Humanoid", "Knees bend forward, upright body. Arms swing; "
+                "no neck thrust or toe fold")],
+        description="Bird or Humanoid: which sections and motions the Cycle "
+                    "Tool uses, and the shape of the preview figure")
 
     # --- Preview -----------------------------------------------------------
     show_preview: BoolProperty(
@@ -770,6 +812,7 @@ class ARANTOOLS_CycleProps(PropertyGroup):
     show_toes: BoolProperty(name="Toes", default=False)
     show_body: BoolProperty(name="Spine & Head", default=False)
     show_neck: BoolProperty(name="Neck", default=False)
+    show_arms: BoolProperty(name="Arms", default=False)
 
 
 # ============================================================================
@@ -990,7 +1033,7 @@ class _FootRig:
         the captured toe poses blended open (w=0) -> folded (w=1), Toe
         Intensity and the base pose applied, mirrored for the right foot.
         Empty when no toe poses are captured or toes are off."""
-        if not p.toe_curl:
+        if not p.toe_curl or is_humanoid(p):
             return []
         key = round(w, 2)
         if key in self._toe_cache:
@@ -1215,6 +1258,7 @@ def _ground_clear(fr, keys, L, Dc, p=None):
     # when the foot is flat on the ground (= the floor for that point)
     pts = [(c - fr.h0, c.z) for c in getattr(fr, "contacts", [fr.toe0])]
     use_toes = p is not None and hasattr(fr, "toe_tips")
+    gstep = 0.5 if is_humanoid(p) else 0.25
 
     def points(t):
         if not use_toes:
@@ -1223,14 +1267,14 @@ def _ground_clear(fr, keys, L, Dc, p=None):
     for _ in range(8):
         sample = keys_sampler(keys, L)
         worst = (0.0, None)
-        t = Dc + 0.25
+        t = Dc + gstep
         while t < L - 0.25:
             head, theta = sample(t)
             R = fr.rot(theta)
             depth = max(floor - (head + R @ o).z for o, floor in points(t))
             if depth > worst[0]:
                 worst = (depth, t)
-            t += 0.25
+            t += gstep
         if worst[0] <= 1e-4:
             break
         tw = worst[1]
@@ -1765,10 +1809,28 @@ def _reach_report(context, ob, feet, start, L, legs=None):
     return out
 
 
+_HIP_MEMO = {}
+
+
+def _hip_memo_clear():
+    _HIP_MEMO.clear()
+
+
 def _hip_matrix_at(ob, p, action, hip_pb, M, base, up_l, fw_l, t, land, height):
     """Armature matrix of the hip bone at time t: location from the planned
     bounce/push, rotation from its rotation curves (the keyed lean or your
-    own keys), all without evaluating the scene."""
+    own keys), all without evaluating the scene. Remembered per time and
+    height until the hip curves change (_hip_memo_clear)."""
+    key = (hip_pb.name, round(t, 3), round(height, 5))
+    m = _HIP_MEMO.get(key)
+    if m is not None:
+        return m
+    m = _hip_matrix_eval(ob, p, action, hip_pb, M, base, up_l, fw_l, t, land, height)
+    _HIP_MEMO[key] = m
+    return m
+
+
+def _hip_matrix_eval(ob, p, action, hip_pb, M, base, up_l, fw_l, t, land, height):
     up, fw = hip_offset(p, L_of(p), t, land)
     loc = base + up_l * (height + up) + fw_l * fw
     prop = _rot_prop(hip_pb)
@@ -1827,7 +1889,10 @@ def _limit_extension(ob, p, fr, keys, t0, start, L):
         Dc = min(p.contact_frames, L * 0.8)
         t_free = Dc - min(p.toe_off_frames, Dc * 0.6)
 
-    heel_max = math.radians(60)            # never roll a planted foot further
+    human = is_humanoid(p)
+    lstep = 0.5 if human else 0.25
+    # never roll a planted foot further (Humanoid; Bird keeps its tuning)
+    heel_max = math.radians(60) if human else float("inf")
 
     def heel_lift(t, head, theta, thigh):
         """(head, theta) with the heel raised just enough, toe fixed; never
@@ -1862,7 +1927,7 @@ def _limit_extension(ob, p, fr, keys, t0, start, L):
     # whole step back a little, balancing the stretch between landing and
     # toe-off. Moving the whole planted stretch keeps its ground speed, so
     # nothing slides; the heel lift below can't help a front foot.
-    if t_free > 0:
+    if t_free > 0 and human:
         for _ in range(3):
             sample = keys_sampler(keys, L)
             ts_ = [i * 0.25 for i in range(int(t_free / 0.25) + 1)]
@@ -1880,22 +1945,22 @@ def _limit_extension(ob, p, fr, keys, t0, start, L):
     for _ in range(24):
         sample = keys_sampler(keys, L)
         worst = (0.0, None, None)
-        t = 0.25 if t_free > 0 else t_free + 0.25
+        t = lstep if t_free > 0 else t_free + lstep
         while t < L - 0.25:
             if any(abs(t - b) < 0.6 for b in blocked):
-                t += 0.25
+                t += lstep
                 continue
             excess, w = excess_at(sample, t)
             if excess > worst[0]:
                 worst = (excess, t, w)
-            t += 0.25
+            t += lstep
         if worst[0] <= 0.0005:
             break
         excess, tw, w = worst
         if tw < t_free:                       # planted: heel lift, toe stays
             head, theta = sample(tw)
             h2, th2 = heel_lift(tw, head, theta, thigh_at(tw))
-            if th2 <= theta + 1e-6:
+            if human and th2 <= theta + 1e-6:
                 blocked.append(tw)                # can't help here: skip it
                 continue
             near = [i for i, k in enumerate(keys) if abs(k[0] - tw) < 0.4]
@@ -1997,6 +2062,7 @@ def apply_centers(ob, p, feet, start, L):
 def analyze(context, ob):
     """The jerkiness warnings for the current settings, worked out from the
     plan alone: nothing is keyed. Used to search for safe values."""
+    _hip_memo_clear()
     p = context.scene.arantools_cycle
     start, L = loop_range(context.scene)
     names = [n for n in (p.foot_l, p.foot_r) if n and n in ob.pose.bones]
@@ -2102,6 +2168,7 @@ def key_character(context, ob):
     """Write every key of the cycle from the settings, with minimal keys:
     feet, hips (bounce + push, lowered so no knee locks), toes and body.
     Instant enough to run on every settings change. Returns (level, msg)."""
+    _hip_memo_clear()
     p = context.scene.arantools_cycle
     start, L = loop_range(context.scene)
     names = [n for n in (p.foot_l, p.foot_r) if n]
@@ -2128,8 +2195,9 @@ def key_character(context, ob):
         plans.append((_plan_foot(fr, p, L, fwd, width_dir), t0))
 
     # body first: the leg limit and the hip fit follow the hips' real tilt
-    toes = _key_toes(ob, action, p, start, L) if p.toe_curl else 0
-    if not p.toe_curl:                 # toes off: back to the original keys
+    toe_on = p.toe_curl and not is_humanoid(p)
+    toes = _key_toes(ob, action, p, start, L) if toe_on else 0
+    if not toe_on:                     # toes off: back to the original keys
         poses = toe_poses(ob)
         for b in _toe_bones(ob, poses):
             for name in (b, mirror_anim._mirror_name(b)):
@@ -2140,6 +2208,7 @@ def key_character(context, ob):
     body = _key_body(ob, action, p, start, L) if p.body_with_apply else (0, 0, 0)
     if hips:
         _key_hips(ob, action, p, start, L, p.hip_height)
+    _hip_memo_clear()                      # the lean / hip curves just changed
 
     # IK snap avoidance: legs first (pull feet in), then hips (lower them)
     if p.limit_legs:
@@ -2415,14 +2484,46 @@ def recheck(context):
         print("Arantools Cycle check:", repr(e))
 
 
-def _on_param(self, context):
-    """A setting changed: re-key (Update on) or just re-check (Update off),
-    so the yellow dots always match the current values."""
-    if self.update_character:
-        refresh(context)
+_PENDING = {"t": 0.0, "scheduled": False}
+_SETTLE = 0.15          # seconds of no change before the heavy work runs
+
+
+def _settled():
+    """Timer: once the sliders have been still for _SETTLE, key (Update on)
+    or re-check (Update off) once, as its own undo step."""
+    import time
+    left = _PENDING["t"] + _SETTLE - time.monotonic()
+    if left > 0:
+        return left
+    _PENDING["scheduled"] = False
+    ctx = bpy.context
+    p = getattr(getattr(ctx, "scene", None), "arantools_cycle", None)
+    if p is None:
+        return None
+    if p.update_character:
+        refresh(ctx)
+        try:
+            bpy.ops.ed.undo_push(message="Cycle Tool update")
+        except Exception:
+            pass
     else:
-        recheck(context)
+        recheck(ctx)
+    _tag_redraw(ctx)
+    return None
+
+
+def _on_param(self, context):
+    """A setting changed. The preview follows at once; the keying (or the
+    yellow-dot check) waits until the slider has been still for a moment,
+    so dragging stays smooth."""
+    import time
     _tag_redraw(context)
+    if _STATE["suspend"]:
+        return
+    _PENDING["t"] = time.monotonic()
+    if not _PENDING["scheduled"] or not bpy.app.timers.is_registered(_settled):
+        _PENDING["scheduled"] = True
+        bpy.app.timers.register(_settled, first_interval=_SETTLE)
 
 
 _READ_MARK = "arantools_cycle_read"
@@ -2481,12 +2582,14 @@ _ARP_GUESS = {
     'TAIL': ["c_tail_00.x", "c_tail_01.x", "c_tail_02.x", "c_tail_03.x",
              "c_tail_04.x", "c_tail_05.x", "c_tail_06.x", "c_tail_07.x"],
     'NECK': ["c_neck.x", "c_neck_01.x", "c_neck_02.x", "c_head.x"],
+    # left arm, root to tip (the right one is mirrored); Auto-Rig Pro FK
+    'ARM': ["c_shoulder.l", "c_arm_fk.l", "c_forearm_fk.l", "c_hand_fk.l"],
 }
 
 
 def chains(ob):
     raw = ob.get(_CHAINS_KEY) if ob is not None else None
-    out = {'SPINE': [], 'TAIL': [], 'NECK': []}
+    out = {'SPINE': [], 'TAIL': [], 'NECK': [], 'ARM': []}
     if raw:
         for k in out:
             out[k] = [n for n in raw.get(k, []) if n in ob.pose.bones]
@@ -2553,6 +2656,12 @@ def _local_axes(pb, fwd):
     return (inv @ side).normalized(), (inv @ up).normalized()
 
 
+def _roll_axis(pb, fwd):
+    """The forward axis in the bone's own rotation space (arms out/in)."""
+    frame = (pb.matrix @ pb.matrix_basis.inverted()).to_3x3().normalized()
+    return (frame.inverted_safe() @ fwd.normalized()).normalized()
+
+
 def _smooth(u):
     return u * u * (3 - 2 * u)
 
@@ -2566,6 +2675,8 @@ def wave(c, t, L):
     each step, the pull in the rest."""
     if c['kind'] == 'cos':
         return c['amp'] * math.cos(2 * math.pi * c['freq'] * (t - c['t0']) / L)
+    if c['kind'] == 'const':
+        return c['amp']
     P = L / 2
     d_out = max(0.02, min(0.98, c['snap'])) * P          # in -> out
     d_in = P - d_out                                     # out -> in
@@ -2576,6 +2687,8 @@ def wave(c, t, L):
 
 
 def _wave_times(c, L):
+    if c['kind'] == 'const':
+        return [c['t0'], c['t0'] + L / 2]
     if c['kind'] == 'cos':
         step = L / (4 * c['freq'])
         return [c['t0'] + k * step for k in range(4 * c['freq'])]
@@ -2607,12 +2720,44 @@ def _key_waves(ob, action, name, comps, fwd, start, L):
     base = _chain_base(ob, action, pb, start, L)
     ax_p, ax_y = _local_axes(pb, fwd)
     prop = _rot_prop(pb)
-    times = _loop_times([t for c in comps for t in _wave_times(c, L)], L)
+    wave_times = [t for c in comps for t in _wave_times(c, L)]
+    # Additive (arms): the waves go on top of the bone's own animation in
+    # the original, keyed at its keys and at the waves' extremes.
+    additive = any(c.get('add') for c in comps)
+    orig_rot = None
+    if additive:
+        src = _original(action)
+        n_ch = 4 if prop in ('rotation_quaternion', 'rotation_axis_angle') else 3
+        fcs = [_find_action_fcurve(src, _bone_path(name, prop), i) for i in range(n_ch)]
+        if any(fc is not None and len(fc.keyframe_points) for fc in fcs):
+            rest = list(_DEFAULTS[prop])[:n_ch]
+
+            def orig_rot(t):
+                vals = [fc.evaluate(t) if fc is not None and len(fc.keyframe_points)
+                        else rest[i] for i, fc in enumerate(fcs)]
+                return _to_quat(pb, vals)
+            for fc in fcs:
+                if fc is not None:
+                    wave_times += [k.co.x for k in fc.keyframe_points]
+    times = _loop_times(wave_times, L)
     chans, prev = {}, None
     for t in times:
         pitch = sum(wave(c, t, L) for c in comps if c['axis'] == 'pitch')
         yaw = sum(wave(c, t, L) for c in comps if c['axis'] == 'yaw')
-        q = Quaternion(ax_p, pitch) @ Quaternion(ax_y, yaw) @ base
+        roll = sum(wave(c, t, L) for c in comps if c['axis'] == 'roll')
+        q0 = orig_rot(t) if orig_rot else base
+        q = Quaternion(ax_p, pitch) @ Quaternion(ax_y, yaw) @ q0
+        swing = sum(wave(c, t, L) for c in comps if c['axis'] == 'swing')
+        if abs(swing) > 1e-9:
+            # forward/back for a limb pointing any way: turn it about the axis
+            # that moves its tip along the forward direction (+ = back)
+            F = (pb.matrix @ pb.matrix_basis.inverted_safe()).to_3x3().normalized()
+            tip = (F @ (q0.to_matrix() @ Vector((0.0, 1.0, 0.0)))).normalized()
+            ax = fwd.normalized().cross(tip)
+            if ax.length > 1e-6:
+                q = Quaternion((F.inverted_safe() @ ax.normalized()).normalized(), swing) @ q
+        if abs(roll) > 1e-9:
+            q = Quaternion(_roll_axis(pb, fwd), roll) @ q
         if prop == 'rotation_euler':
             e = q.to_euler(pb.rotation_mode, prev) if prev else q.to_euler(pb.rotation_mode)
             prev = e
@@ -2643,7 +2788,11 @@ def body_waves(p, L, ch, land, hip_name=None):
         W.setdefault(bone, []).append(c)
 
     sp, tl, nk = ch.get('SPINE', []), ch.get('TAIL', []), ch.get('NECK', [])
-    offs = {k: set(ch.get(k + "_OFF", ())) for k in ('SPINE', 'TAIL', 'NECK')}
+    offs = {k: set(ch.get(k + "_OFF", ())) for k in ('SPINE', 'TAIL', 'NECK', 'ARM')}
+    # the right arm is the left one mirrored: its bones count as switched off
+    # when their left twin is
+    offs['ARM'] |= {mirror_anim._mirror_name(b) for b in list(offs['ARM'])
+                    if mirror_anim._mirror_name(b)}
     _add = add
 
     def add(bone, _kind=None, **c):          # noqa: F811 (wraps the add above)
@@ -2667,7 +2816,7 @@ def body_waves(p, L, ch, land, hip_name=None):
             # + pitch tips a backward bone up, so -lift = lowest at t0
             add(b, 'TAIL', kind='cos', axis='pitch', amp=-p.tail_lift * k, freq=2, t0=t0)
             add(b, 'TAIL', kind='cos', axis='yaw', amp=p.tail_swing * k, freq=1, t0=t0)
-    if nk and p.neck_thrust > 1e-5:
+    if nk and p.neck_thrust > 1e-5 and not is_humanoid(p):
         n = len(nk)
         for i, b in enumerate(nk):
             t_out = land + p.neck_timing * L + i * p.neck_lag * L
@@ -2675,6 +2824,42 @@ def body_waves(p, L, ch, land, hip_name=None):
             if n > 1 and i == n - 1:            # the head: stay level
                 amp = -p.neck_thrust * (n - 1) * p.neck_level
             add(b, 'NECK', kind='thrust', axis='pitch', amp=amp, t_out=t_out, snap=p.neck_snap)
+    arm = ch.get('ARM', []) if is_humanoid(p) else []
+    if arm and (p.arm_swing > 1e-5 or abs(p.elbow_bend) > 1e-5 or abs(p.elbow_pump) > 1e-5
+                or p.hand_flop > 1e-5 or abs(p.arms_out) > 1e-5):
+        # Roles from the tip: last = hand, before it = forearm, the rest
+        # upper arm (a shoulder bone gets a fifth of the swing).
+        n = len(arm)
+        fwd_ = _FORWARD[p.forward]
+        left_out = 1.0 if -fwd_.y >= 0 else -1.0     # +X side = left arm
+        for side, phase, out_sign in (('L', 0.0, left_out), ('R', L / 2, -left_out)):
+            t0 = land + p.arm_timing * L + phase
+            for i, b in enumerate(arm):
+                name = b if side == 'L' else (mirror_anim._mirror_name(b) or None)
+                if not name:
+                    continue
+                role = 'hand' if i == n - 1 and n >= 3 else \
+                       'forearm' if i == n - 2 and n >= 3 else 'upper'
+                ti = t0 + i * p.arm_lag * L
+                if role == 'upper':
+                    k = 0.2 if "shoulder" in b else 1.0
+                    # + pitch swings a hanging arm back: back when the leg on
+                    # its side is forward (at that side's landing)
+                    add(name, 'ARM', kind='cos', axis='swing', amp=p.arm_swing * k,
+                        freq=1, t0=ti, add=True)
+                    if abs(p.arms_out) > 1e-5 and k == 1.0:
+                        add(name, 'ARM', kind='const', axis='roll',
+                            amp=p.arms_out * out_sign, t0=ti, add=True)
+                elif role == 'forearm':
+                    # flexing the elbow is the other way (- pitch)
+                    if abs(p.elbow_bend) > 1e-5:
+                        add(name, 'ARM', kind='const', axis='swing', amp=-p.elbow_bend, t0=ti,
+                            add=True)
+                    add(name, 'ARM', kind='cos', axis='swing', amp=-p.elbow_pump, freq=1, t0=ti,
+                        add=True)
+                else:
+                    add(name, 'ARM', kind='cos', axis='swing', amp=p.hand_flop, freq=1,
+                        t0=ti + p.arm_lag * L, add=True)
     if hip_name and p.lean > 1e-5:
         add(hip_name, kind='cos', axis='pitch', amp=p.lean, freq=2,
             t0=land + p.push_timing * L)
@@ -2730,19 +2915,24 @@ def _key_body(ob, action, p, start, L):
     fwd = _FORWARD[p.forward]
     land = start + p.contact_start
     hip = p.hip_bone if p.hip_bone in ob.pose.bones else None
-    for k in ('SPINE', 'TAIL', 'NECK'):
+    for k in ('SPINE', 'TAIL', 'NECK', 'ARM'):
         ch[k + "_OFF"] = chain_off(ob, k)
     W = body_waves(p, L, ch, land, hip)
     keyed = {b for b, comps in W.items() if _key_waves(ob, action, b, comps, fwd, start, L)}
     # bones whose motion is now 0 go back to the original animation
-    offs = set().union(*(ch[k + "_OFF"] for k in ('SPINE', 'TAIL', 'NECK')))
+    offs = set().union(*(ch[k + "_OFF"] for k in ('SPINE', 'TAIL', 'NECK', 'ARM')))
     candidates = set(ch['SPINE']) | set(ch['TAIL']) | set(ch.get('NECK', []))
+    for b in ch.get('ARM', []):
+        candidates.add(b)
+        m = mirror_anim._mirror_name(b)
+        if m and m in ob.pose.bones:
+            candidates.add(m)
     if hip:
         candidates.add(hip)
     for b in candidates - keyed - offs:
         _restore_rotation(ob, action, b)
     # switched-off bones stay still at their base pose (constant keys)
-    for k in ('SPINE', 'TAIL', 'NECK'):
+    for k in ('SPINE', 'TAIL', 'NECK', 'ARM'):
         for b in ch[k + "_OFF"]:
             if b in keyed or b not in ob.pose.bones:
                 continue
@@ -2781,7 +2971,7 @@ hierarchy). With nothing selected, guess the Auto-Rig Pro bones"""
     bl_label = "Set Chain"
     bl_options = {'REGISTER', 'UNDO'}
 
-    kind: EnumProperty(items=[('SPINE', "Spine", ""), ('TAIL', "Tail", ""), ('NECK', "Neck", "")])
+    kind: EnumProperty(items=[('SPINE', "Spine", ""), ('TAIL', "Tail", ""), ('NECK', "Neck", ""), ('ARM', "Arm", "")])
     guess: BoolProperty(default=False, options={'HIDDEN'})
 
     @classmethod
@@ -2799,7 +2989,7 @@ hierarchy). With nothing selected, guess the Auto-Rig Pro bones"""
             self.report({'WARNING'}, "Select the bones of the chain (Pose Mode).")
             return {'CANCELLED'}
         raw = chains(ob)
-        for k in ('SPINE', 'TAIL', 'NECK'):
+        for k in ('SPINE', 'TAIL', 'NECK', 'ARM'):
             raw[k + "_OFF"] = [n for n in chain_off(ob, k) if n in raw[k]]
         raw[self.kind] = names
         raw[self.kind + "_OFF"] = [n for n in raw[self.kind + "_OFF"] if n in names]
@@ -2817,7 +3007,7 @@ base pose while the rest of the chain moves"""
     bl_label = "Bone On / Off"
     bl_options = {'REGISTER', 'UNDO'}
 
-    kind: EnumProperty(items=[('SPINE', "Spine", ""), ('TAIL', "Tail", ""), ('NECK', "Neck", "")])
+    kind: EnumProperty(items=[('SPINE', "Spine", ""), ('TAIL', "Tail", ""), ('NECK', "Neck", ""), ('ARM', "Arm", "")])
     bone: StringProperty()
 
     @classmethod
@@ -2827,7 +3017,7 @@ base pose while the rest of the chain moves"""
     def execute(self, context):
         ob = _rig(context)
         raw = chains(ob)
-        for k in ('SPINE', 'TAIL', 'NECK'):
+        for k in ('SPINE', 'TAIL', 'NECK', 'ARM'):
             raw[k + "_OFF"] = sorted(chain_off(ob, k))
         offs = set(raw[self.kind + "_OFF"])
         offs ^= {self.bone}
@@ -2844,7 +3034,7 @@ class ARANTOOLS_OT_CycleSelectChain(Operator):
     bl_label = "Select Chain"
     bl_options = {'REGISTER', 'UNDO'}
 
-    kind: EnumProperty(items=[('SPINE', "Spine", ""), ('TAIL', "Tail", ""), ('NECK', "Neck", "")])
+    kind: EnumProperty(items=[('SPINE', "Spine", ""), ('TAIL', "Tail", ""), ('NECK', "Neck", ""), ('ARM', "Arm", "")])
 
     @classmethod
     def poll(cls, context):
@@ -3214,6 +3404,13 @@ def cycle_from_pose(context, ob):
         if m:
             managed.add(m)
 
+    # arm directions on the pose, read before anything is keyed
+    arm_dirs = {}
+    for b in _guess_chain(ob, 'ARM') + [x for x in chains(ob).get('ARM', [])]:
+        for n in (b, mirror_anim._mirror_name(b)):
+            if n and n in P and n not in arm_dirs:
+                arm_dirs[n] = (P[n].tail - P[n].head).normalized()
+
     # the pose, read from what is on screen now
     action = _action(ob, create=True)
     keyed = {m.group(1) for fc in _iter_action_fcurves(action)
@@ -3334,6 +3531,57 @@ def cycle_from_pose(context, ob):
         p.lean = 0.0                 # the pose already holds the lean
         done.append(f"step {p.contact_length * 100:.0f} cm, lift {p.lift_height * 100:.0f} cm, "
                     f"hips bounce {p.bounce_down * 100:.1f}/{p.bounce_up * 100:.1f} cm")
+    # creature type + every bone chain, auto-assigned (chains you already
+    # set are kept)
+    arm_guess = _guess_chain(ob, 'ARM')
+    if any(b in posed or (mirror_anim._mirror_name(b) or "") in posed for b in arm_guess):
+        p.body_type = 'HUMAN'
+    human = is_humanoid(p)
+    raw = chains(ob)
+    for k in ('SPINE', 'TAIL', 'NECK', 'ARM'):
+        raw[k + "_OFF"] = sorted(chain_off(ob, k))
+    wanted = ('SPINE', 'TAIL', 'ARM') if human else ('SPINE', 'TAIL', 'NECK')
+    assigned = []
+    for k in wanted:
+        if not raw[k]:
+            raw[k] = _guess_chain(ob, k)
+        if raw[k]:
+            assigned.append(f"{k.lower()} {len(raw[k])}")
+    ob[_CHAINS_KEY] = raw
+    if assigned:
+        done.append("bones: " + ", ".join(assigned))
+    done.append("type: " + ("Humanoid" if human else "Bird"))
+
+    # arms: swing, elbow pump and timing measured from the pose (left vs
+    # right arm), so the waves reproduce it
+    arm = raw.get('ARM', []) if human else []
+    if len(arm) >= 3:
+        upper, fore = arm[-3], arm[-2]
+        meas = {}
+        for side, up_n, fo_n in (('L', upper, fore),
+                                 ('R', mirror_anim._mirror_name(upper),
+                                  mirror_anim._mirror_name(fore))):
+            if up_n in arm_dirs and fo_n in arm_dirs:
+                du, df = arm_dirs[up_n], arm_dirs[fo_n]
+                meas[side] = (math.atan2(du.dot(fwd), -du.z), du.angle(df, 0.0))
+        if len(meas) == 2:
+            (aL, bL), (aR, bR) = meas['L'], meas['R']
+            # The arms keep your pose <-> mirror swing exactly; the Arm
+            # settings add on top of it, so they start at 0. The timing is
+            # set so extra swing lines up with your pose's own swing.
+            left_back = aL < aR
+            t_back_left = f_pose if left_back else f_pose + L / 2
+            land = start + p.contact_start
+            p.arm_timing = _wrap((t_back_left - land) / L, 1.0)
+            p.arm_swing = 0.0
+            p.elbow_pump = 0.0
+            p.elbow_bend = 0.0
+            p.arms_out = 0.0
+            p.hand_flop = 0.0
+            p.arm_lag = 0.03
+            done.append(f"arms: your pose swings {math.degrees(abs(aL - aR)):.0f}° "
+                        "(Arm settings add on top)")
+
     # body waves off: the pose's own twist and swing are kept
     p.bob_amount = 0.0
     p.sway_amount = 0.0

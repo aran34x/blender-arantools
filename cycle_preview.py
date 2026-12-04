@@ -237,8 +237,10 @@ def _draw():
         return
     # Only while the Cycle Tool is on screen (its page in an Aran Tools
     # editor): the eye button on its first card turns this overlay off.
+    # ...or its section open in the Aran Tools N-panel (Animation tab), in a
+    # 3D View with the sidebar showing.
     from . import tools_window
-    if not tools_window.showing('cycle_tool'):
+    if not (tools_window.showing('cycle_tool') or _npanel_showing(context, scene)):
         return
     region = context.region
     if region is None or region.type != 'WINDOW':
@@ -249,6 +251,17 @@ def _draw():
         if not _failed[0]:
             _failed[0] = True
             print("Arantools gait preview:", repr(e))
+
+
+def _npanel_showing(context, scene):
+    if getattr(scene, "arantools_active_tab", None) != 'ANIMATION':
+        return False
+    if not getattr(scene, "arantools_open_cycle_tool", False):
+        return False
+    area = context.area
+    space = area.spaces.active if area else None
+    return space is not None and space.type == 'VIEW_3D' and \
+        getattr(space, "show_region_ui", False)
 
 
 PANEL_W, PANEL_H = 300, 316          # preview size at scale 1

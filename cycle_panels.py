@@ -116,6 +116,10 @@ def _chain_row(col, ob, kind, label):
 def draw_top(layout, context):
     scene = context.scene
     p = scene.arantools_cycle
+    # what kind of creature: decides the sections and motions below
+    tr = layout.row(align=True)
+    tr.scale_y = 1.3
+    tr.prop(p, "body_type", text="")
     start, L = ct.loop_range(scene)
     fps = scene.render.fps / scene.render.fps_base
     col = layout.column(align=True)
@@ -229,6 +233,18 @@ def draw_neck(c, context, p, ob):
     _p(c, p, "neck_lag", context)
 
 
+def draw_arms(c, context, p, ob):
+    _chain_row(c, ob, 'ARM', "Left arm")
+    c.label(text="The right arm follows, mirrored. Use FK arm controls.", icon='MOD_MIRROR')
+    _p(c, p, "arm_swing", context)
+    _p(c, p, "arm_timing", context, slider=True)
+    _p(c, p, "elbow_bend", context)
+    _p(c, p, "elbow_pump", context)
+    _p(c, p, "arm_lag", context, slider=True)
+    _p(c, p, "hand_flop", context)
+    _p(c, p, "arms_out", context)
+
+
 def draw_tail(c, context, p, ob):
     _chain_row(c, ob, 'TAIL', "Bones")
     _p(c, p, "tail_lift", context)
@@ -271,7 +287,6 @@ def draw_setup(c, context, p, ob):
         c.prop_search(p, "foot_r", ob.pose, "bones")
         c.prop_search(p, "hip_bone", ob.pose, "bones")
     c.prop(p, "forward")
-    c.prop(p, "body_type", expand=True)
     c.label(text="Knee Poles:")
     c.row(align=True).prop(p, "knee_poles", expand=True)
     if p.knee_poles != 'KEEP':
@@ -338,6 +353,9 @@ SECTIONS = [
      {"bob_amount", "bob_freq", "bob_timing", "bob_lag", "head_stabilize", "sway_amount"}, True),
     ("neck", "Neck (Head Thrust)", 'FORWARD', draw_neck,
      {"neck_thrust", "neck_timing", "neck_snap", "neck_level", "neck_lag"}, True),
+    ("arms", "Arms", 'VIEW_PAN', draw_arms,
+     {"arm_swing", "arm_timing", "elbow_bend", "elbow_pump", "arm_lag", "hand_flop",
+      "arms_out"}, True),
     ("tail", "Tail", 'GP_SELECT_STROKES', draw_tail,
      {"tail_lift", "tail_swing", "tail_timing", "tail_lag", "tail_boost"}, True),
     ("toes", "Toes (Fold & Open)", 'HAND', draw_toes,
@@ -352,8 +370,17 @@ SECTIONS = [
 # Inside the Aran Tools N-panel (Animation tab > Cycle Tool)
 # ---------------------------------------------------------------------------
 
+# sections that belong to one creature type only
+_ONLY = {"arms": {'HUMAN'}, "neck": {'BIRD'}, "toes": {'BIRD'}}
+
+
+def section_allowed(sid, p):
+    allowed = _ONLY.get(sid)
+    return allowed is None or p.body_type in allowed
+
+
 _SHOW = {"feet": "show_intent", "hips": "show_hips", "ik": "show_ik", "spine": "show_body",
-         "neck": "show_neck", "tail": "show_tail", "toes": "show_toes",
+         "neck": "show_neck", "tail": "show_tail", "toes": "show_toes", "arms": "show_arms",
          "setup": "show_apply", "manual": "show_swing", "check": "show_check"}
 
 
@@ -362,6 +389,8 @@ def draw_inline(layout, context):
     ob = ct._rig(context)
     draw_top(layout, context)
     for sid, label, icon, fn, props, _closed in SECTIONS:
+        if not section_allowed(sid, p):
+            continue
         flag = _SHOW[sid]
         box = layout.box()
         row = box.row(align=True)
@@ -405,7 +434,10 @@ def window_cards(context):
     The main card and the preview are pinned: always the left column."""
     cards = [("top", "Cycle Tool", draw_top, '', {'pin': True, 'icon': 'CON_FLOOR'}),
              ("preview", "Preview", None, 'preview', {'pin': 'bottom', 'icon': 'HIDE_OFF'})]
+    p = context.scene.arantools_cycle
     for cid, label, icon, fn, props in _WINDOW_CARDS:
+        if not section_allowed(cid, p):
+            continue
         if any(_warnings(context, k) for k in props):
             label += "  (!)"                  # a setting here has a yellow dot
         cards.append((cid, label, _card(fn), '', {'icon': icon}))
