@@ -42,6 +42,7 @@ from . import edge_lining
 from . import modeling_pie
 from . import aran_engine
 from . import scene_rescale
+from . import tools_window
 import importlib as _importlib
 from . import feather_cards
 _importlib.reload(feather_cards)
@@ -108,9 +109,10 @@ class ARANTOOLS_OT_reload_addon(bpy.types.Operator):
 _TOOL_REGISTRY = [
     # (id, name, description, tab, icon, draw_method, is_small)
     # is_small=True: always expanded, no collapse toggle (for single-button tools)
-    ('engine_level',      'Level',             'Send this scene to the running Aran Engine as Static Meshes and a level laid out exactly as here, and refresh it after changes', 'ARANENGINE', 'WORLD', '_draw_t_engine_level', True),
-    ('engine_object',     'Object Export',     'How the selected objects arrive in Aran Engine: Export Mode (None, Auto, Self only) and Exclude from export', 'ARANENGINE', 'OBJECT_DATA', '_draw_t_engine_object', True),
-    ('engine_collection', 'Collection Export', 'How the active collection arrives in Aran Engine: Auto, As asset or Ignore', 'ARANENGINE', 'OUTLINER_COLLECTION', '_draw_t_engine_collection', True),
+    ('engine_level',      'Level',             'Send this scene to the running Aran Engine as Static Meshes and a level laid out exactly as here, and refresh it after changes', 'ENGINE', 'WORLD', '_draw_t_engine_level', True),
+    ('engine_object',     'Object Export',     'How the selected objects arrive in Aran Engine: Export Mode (None, Auto, Self only) and Exclude from export', 'ENGINE', 'OBJECT_DATA', '_draw_t_engine_object', True),
+    ('engine_send_list',  'Send List',         'Every object that will be sent to Aran Engine, with its Export Mode. Click one to select it; set every object to None to start from nothing and pick only what you want', 'ENGINE', 'PRESET', '_draw_t_engine_send_list', True),
+    ('engine_collection', 'Collection Export', 'How the active collection arrives in Aran Engine: Auto, As asset or Ignore', 'ENGINE', 'OUTLINER_COLLECTION', '_draw_t_engine_collection', True),
     ('rescale_scene',  'Rescale Scene',          'Rescale everything in the scene by a factor: object positions and the mesh/data inside each object are scaled, while every object keeps its own Scale value. Location animation, light power and viewport framing follow along; modifiers are left as they are. Objects can be marked to skip the rescale', 'SCENE', 'FULLSCREEN_ENTER', '_draw_t_rescale_scene', True),
     ('edge_lining', 'Edge Lining', 'Create surface bands along marked edges and optionally place fasteners along them', 'MODELING', 'MOD_SOLIDIFY', '_draw_t_edge_lining', False),
     ('brick_damage',   'Brick Damage',           'Damage brick and stone walls with one appliable Geometry Nodes modifier. Every mesh island is a brick: random rotation/scale/offset, noise-width bevel and a global noise warp, then OCD 2.5.0\'s exact breakage as the cut', 'MODELING', 'MOD_EXPLODE', '_draw_t_brick_damage', False),
@@ -121,26 +123,25 @@ _TOOL_REGISTRY = [
     ('join_bind',      'Join & Bind',            'Join costume meshes and bind them to a character by transferring weights',         'RIGGING',      'MOD_DATA_TRANSFER',  '_draw_t_join_bind',      False),
     ('weight_pointer',   'Weight from Pointer',      'Bind mesh islands to bones via sharp edge or UV pointers — requires Auto-Rig Pro', 'RIGGING', 'CURVE_PATH',        '_draw_t_weight_pointer',   False),
     ('island_flatten',   'Flatten Island Weights',   'Average deform bone weights across each mesh island so the island bends as a rigid unit', 'RIGGING', 'MOD_SMOOTH', '_draw_t_island_flatten',   False),
-    ('auto_weights_w', 'Auto Weights (Selected)','Bind the selected mesh(es) to the armature with Blender\'s Automatic Weights, restricted to the selected bones and/or the selected mesh parts via checkboxes', 'WEIGHT', 'MOD_VERTEX_WEIGHT', '_draw_t_auto_weights', False),
-    ('smart_transfer', 'Smart Weight Transfer',  'Copy vertex weights from a source mesh with interpolation options',               'WEIGHT',       'MOD_DATA_TRANSFER',  '_draw_t_smart_transfer', False),
-    ('sync_vgroups',   'Sync Vertex Groups',     'Add missing vertex groups from the armature to the active mesh',                  'WEIGHT',       'GROUP_VERTEX',       '_draw_t_sync_vgroups',   True),
-    ('unify_island',   'Unify Island Weights',   'Blend and unify vertex weights uniformly across UV islands',                      'WEIGHT',       'SNAP_FACE',          '_draw_t_unify_island',   False),
-    ('island_copy',    'Island Weight Copy',     'Copy weights from one mesh island to others using a base vertex reference',       'WEIGHT',       'COPY_ID',            '_draw_t_island_copy',    False),
-    ('contact_flood',  'Contact Weight Flooder', 'Flood vertex weights based on proximity or UV contact with a source object',      'WEIGHT',       'PARTICLE_POINT',     '_draw_t_contact_flood',  False),
-    ('island_rigid',   'Rigid Bind by Island',   'For each mesh island, assign weight 1.0 to the closest bone — a rigid bind where each island follows one bone', 'WEIGHT', 'GROUP_BONE',     '_draw_t_island_rigid',   False),
-    ('batch_rig',      'Batch Rig Transfer',     'Transfer rigs from a source collection to a target collection in bulk',           'ORGANIZATION', 'ARMATURE_DATA',      '_draw_t_batch_rig',      False),
-    ('coll_baker',     'Collection Baker',       'Bake and rename meshes from one collection into another',                         'ORGANIZATION', 'RENDER_STILL',       '_draw_t_coll_baker',     False),
-    ('mod_sync',       'Modifier Sync',          'Save a modifier stack from one object and copy or sync it to other objects',       'ORGANIZATION', 'MODIFIER',           '_draw_t_mod_sync',       False),
-    ('match_bounds',   'Match Bounding Box',     'Move and scale selected objects to match the bounding box of the active object',  'ORGANIZATION', 'OBJECT_ORIGIN',      '_draw_t_match_bounds',   False),
+    ('smart_transfer', 'Smart Weight Transfer',  'Copy vertex weights from a source mesh with interpolation options',               'RIGGING',       'MOD_DATA_TRANSFER',  '_draw_t_smart_transfer', False),
+    ('sync_vgroups',   'Sync Vertex Groups',     'Add missing vertex groups from the armature to the active mesh',                  'RIGGING',       'GROUP_VERTEX',       '_draw_t_sync_vgroups',   True),
+    ('unify_island',   'Unify Island Weights',   'Blend and unify vertex weights uniformly across UV islands',                      'RIGGING',       'SNAP_FACE',          '_draw_t_unify_island',   False),
+    ('island_copy',    'Island Weight Copy',     'Copy weights from one mesh island to others using a base vertex reference',       'RIGGING',       'COPY_ID',            '_draw_t_island_copy',    False),
+    ('contact_flood',  'Contact Weight Flooder', 'Flood vertex weights based on proximity or UV contact with a source object',      'RIGGING',       'PARTICLE_POINT',     '_draw_t_contact_flood',  False),
+    ('island_rigid',   'Rigid Bind by Island',   'For each mesh island, assign weight 1.0 to the closest bone — a rigid bind where each island follows one bone', 'RIGGING', 'GROUP_BONE',     '_draw_t_island_rigid',   False),
+    ('batch_rig',      'Batch Rig Transfer',     'Transfer rigs from a source collection to a target collection in bulk',           'SCENE', 'ARMATURE_DATA',      '_draw_t_batch_rig',      False),
+    ('coll_baker',     'Collection Baker',       'Bake and rename meshes from one collection into another',                         'SCENE', 'RENDER_STILL',       '_draw_t_coll_baker',     False),
+    ('mod_sync',       'Modifier Sync',          'Save a modifier stack from one object and copy or sync it to other objects',       'SCENE', 'MODIFIER',           '_draw_t_mod_sync',       False),
+    ('match_bounds',   'Match Bounding Box',     'Move and scale selected objects to match the bounding box of the active object',  'SCENE', 'OBJECT_ORIGIN',      '_draw_t_match_bounds',   False),
     ('tree',           'Tree',                   'Select a skeleton drawn with vertices + edges and click Make Tree: branches are analyzed from the root (picked automatically) and the tubes, junction blending and UV/vertex-color encoding are added in one go. Recalculate after editing the skeleton; attach leaf meshes to the tree', 'TREE', 'OUTLINER_OB_CURVES', '_draw_t_tree', False),
     ('arp_export',     'ARP Batch Export',       'Export selected meshes as FBX files using Auto-Rig Pro naming conventions',       'EXPORT',       'EXPORT',             '_draw_t_arp_export',     False),
     ('export_sets',    'ARP Export Sets',        'Group meshes into named sets and batch-export each as its own FBX via Auto-Rig Pro. Overwrites existing files', 'EXPORT', 'GROUP',          '_draw_t_export_sets',    False),
     ('normal_bake',    'Normal Map Baker',       'Scan for <name> / <name>_High mesh pairs and bake a tangent-space normal map onto each low mesh, writing a PNG per texture to a folder. Selected-to-active or from-multires; per-object, by-material, or manual groups. Restores the scene afterward', 'BAKING', 'NORMALS_FACE', '_draw_t_normal_bake', False),
     ('multires_setup', 'Multires from High Poly','Add a Multires modifier to each low mesh, subdivide it, and shrinkwrap the detail onto the matching high mesh — baking the high-poly shape into the multires for a clean from-multires normal bake', 'BAKING', 'MOD_MULTIRES', '_draw_t_multires_setup', False),
-    ('seq_namer',      'Object Sequence Namer',  'Name selected objects as a numbered sequence (e.g. Monkey_01, Monkey_02), filling gaps and respecting existing names', 'NAMING', 'LINENUMBERS_ON', '_draw_t_seq_namer', False),
-    ('bone_renamer',   'Bone Renamer',           'Rename bones using a custom token-based format string with auto-counters',        'NAMING',       'SORTALPHA',          '_draw_t_bone_renamer',   False),
-    ('cycle_tool',     'Cycle Tool',             'Build looping run/walk cycles from a few settings: feet, hips, spine, neck, tail and toes, written as minimal keys. Yellow dots mark settings that make the motion jerky (hover them)', 'ANIMATION', 'CON_FLOOR', '_draw_t_cycle_tool', False),
+    ('seq_namer',      'Object Sequence Namer',  'Name selected objects as a numbered sequence (e.g. Monkey_01, Monkey_02), filling gaps and respecting existing names', 'SCENE', 'LINENUMBERS_ON', '_draw_t_seq_namer', False),
+    ('bone_renamer',   'Bone Renamer',           'Rename bones using a custom token-based format string with auto-counters',        'SCENE',       'SORTALPHA',          '_draw_t_bone_renamer',   False),
     ('anim_org',       'Animation Organization', 'Manage an armature\'s actions: list, create (with Fake User), and auto-set the timeline from a "_NNN" duration suffix', 'ANIMATION', 'ACTION',           '_draw_t_anim_org',       False),
+    ('cycle_tool',     'Cycle Tool',             'Build looping run/walk cycles from a few settings: feet, hips, spine, neck, tail and toes, written as minimal keys. Yellow dots mark settings that make the motion jerky (hover them)', 'ANIMATION', 'CON_FLOOR', '_draw_t_cycle_tool', False),
     ('spring_smooth',  'Spring Smooth Curves',   'Damped-spring resample of selected pose bones\' transform curves. Smooths motion between keyframes while preserving stop points', 'ANIMATION', 'IPO_BOUNCE',     '_draw_t_spring_smooth',  False),
     ('inertia_fix',    'Inertia Fix',            'Weighted inertia that moves your existing keys and re-aims handles instead of baking samples. Loop-aware', 'ANIMATION', 'FORCE_DRAG', '_draw_t_inertia_fix', False),
     ('jiggle_bake',    'Jiggle Bake (Loop)',     'Simulate jiggle physics on chosen bones over the scene frame range and bake a seamless loop. Every run restarts from the original animation', 'ANIMATION', 'FORCE_HARMONIC', '_draw_t_jiggle_bake', False),
@@ -149,11 +150,11 @@ _TOOL_REGISTRY = [
     ('noise_bones',    'Noise on Bones',         'Add procedural noise FCurve modifiers to pose bones for organic motion',          'ANIMATION',    'FORCE_TURBULENCE',   '_draw_t_noise_bones',    False),
     ('anim_loop',      'Animation Loop Tools',   'Tools for looping animations', 'ANIMATION', 'FILE_REFRESH', '_draw_t_anim_loop', False),
     ('decal_projector', 'Decal Projector',       'Project the active texture from an active plane onto selected meshes, and bake it into a new image.', 'BAKING', 'IMAGE_PLANE', '_draw_t_decal_projector', False),
-    ('tree_rings',     'Wood Ring Spiral',       'Generate a randomizable growth-ring spiral between an inner and an outer shape. The spiral winds from inner to outer and never crosses the outer boundary, even when rings overlap. Great for wood-grain texture sources', 'EXTRAS', 'FORCE_VORTEX', '_draw_t_tree_rings', False),
-    ('primitive_buildings', 'Primitive Buildings Tool', 'Takes selected meshes, duplicates, joins, Smart UV projects, rotates islands to align wood grain to longest 3D bounding box edge, and separates UVs into quadrants by material', 'EXTRAS', 'MESH_CUBE', '_draw_t_primitive_buildings', False),
-    ('tree_retopo',    'Branch Retopo (Sweep)',  'Auto-retopologise an organic branch/tree sculpt into clean quad cylinders with cylinder UVs. Detect an editable centerline skeleton (finds the cylinders / branch splits), then generate surface-fitted rings with smooth junctions. SpeedTree-style clean cage; fine bark detail goes to the Normal Map Baker', 'EXTRAS', 'MESH_CYLINDER', '_draw_t_tree_retopo', False),
+    ('tree_rings',     'Wood Ring Spiral',       'Generate a randomizable growth-ring spiral between an inner and an outer shape. The spiral winds from inner to outer and never crosses the outer boundary, even when rings overlap. Great for wood-grain texture sources', 'TREE', 'FORCE_VORTEX', '_draw_t_tree_rings', False),
+    ('primitive_buildings', 'Primitive Buildings Tool', 'Takes selected meshes, duplicates, joins, Smart UV projects, rotates islands to align wood grain to longest 3D bounding box edge, and separates UVs into quadrants by material', 'MODELING', 'MESH_CUBE', '_draw_t_primitive_buildings', False),
+    ('tree_retopo',    'Branch Retopo (Sweep)',  'Auto-retopologise an organic branch/tree sculpt into clean quad cylinders with cylinder UVs. Detect an editable centerline skeleton (finds the cylinders / branch splits), then generate surface-fitted rings with smooth junctions. SpeedTree-style clean cage; fine bark detail goes to the Normal Map Baker', 'TREE', 'MESH_CYLINDER', '_draw_t_tree_retopo', False),
     ('feather_cards',  'Feather Object Generator', 'Author feathers as an edge-only mesh with per-edge mesh selection & direction and per-vertex radius, tilt, and smoothing metadata — generated in pure Python without Geometry Nodes', 'HAIRCARDS', 'STRANDS', '_draw_t_feather_cards', False),
-    ('vcol_flow',      'Vertex Color Flow',      'Bake the tangents of a drawn curve (one or many splines) into a vertex color on a mesh, as a flow direction. Smoothable, with a moving-arrow debug view that reads the vertex color', 'DATABAKE', 'GROUP_VCOL', '_draw_t_vcol_flow', False),
+    ('vcol_flow',      'Vertex Color Flow',      'Bake the tangents of a drawn curve (one or many splines) into a vertex color on a mesh, as a flow direction. Smoothable, with a moving-arrow debug view that reads the vertex color', 'BAKING', 'GROUP_VCOL', '_draw_t_vcol_flow', False),
 ]
 
 # Only collapsible (non-small) tools need a BoolProperty
@@ -167,6 +168,178 @@ class ARANTOOLS_OT_clear_search(bpy.types.Operator):
 
     def execute(self, context):
         context.scene.arantools_search = ""
+        return {'FINISHED'}
+
+
+# ============================================================================
+# Sections  (id, label, icon, colour icon, enum number)
+# ============================================================================
+# The enum numbers are the ones the old 14 tabs used, so a saved file opens
+# on the same section when it still exists.
+
+_SECTIONS = [
+    ('MODELING',  'Modeling',      'EDITMODE_HLT',       'COLORSET_10_VEC', 11),
+    ('RIGGING',   'Rig & Weights', 'ARMATURE_DATA',      'COLORSET_11_VEC', 0),
+    ('HAIRCARDS', 'Feathers',      'STRANDS',            'COLORSET_01_VEC', 9),
+    ('ANIMATION', 'Animation',     'ANIM',               'COLORSET_05_VEC', 6),
+    ('TREE',      'Trees',         'OUTLINER_OB_CURVES', 'COLORSET_04_VEC', 7),
+    ('BAKING',    'Bake',          'NORMALS_FACE',       'COLORSET_09_VEC', 4),
+    ('EXPORT',    'Export',        'EXPORT',             'COLORSET_12_VEC', 3),
+    ('SCENE',     'Scene',         'SCENE_DATA',         'COLORSET_14_VEC', 13),
+    ('ENGINE',    'Aran Engine',   'WORLD',              'COLORSET_03_VEC', 14),
+]
+_SECTION_INFO = {s[0]: s for s in _SECTIONS}
+_TAB_VALUES = tuple(s[0] for s in _SECTIONS)
+
+_TOOL_BY_ID = {t[0]: t for t in _TOOL_REGISTRY}
+
+# ── The N-panel: its own 14 tabs, every tool drawn in full ──────────────────
+# (id, label, icon, colour icon, enum number). The Aran Tools window has its
+# own, fewer sections (_SECTIONS); the N-panel keeps the tabs it always had.
+_NPANEL_TABS = [
+    ('MODELING',     'Modeling',             'EDITMODE_HLT',       'COLORSET_10_VEC', 11),
+    ('RIGGING',      'Rigging',              'ARMATURE_DATA',      'COLORSET_11_VEC', 0),
+    ('WEIGHT',       'Weight Tools',         'MOD_VERTEX_WEIGHT',  'COLORSET_02_VEC', 1),
+    ('HAIRCARDS',    'Haircards & Feathers', 'STRANDS',            'COLORSET_01_VEC', 9),
+    ('ORGANIZATION', 'Organization',         'OUTLINER',           'COLORSET_06_VEC', 2),
+    ('EXPORT',       'Export',               'EXPORT',             'COLORSET_12_VEC', 3),
+    ('BAKING',       'Baking',               'NORMALS_FACE',       'COLORSET_09_VEC', 4),
+    ('NAMING',       'Naming',               'SORTALPHA',          'COLORSET_03_VEC', 5),
+    ('ANIMATION',    'Animation',            'ANIM',               'COLORSET_05_VEC', 6),
+    ('TREE',         'Tree Tools',           'OUTLINER_OB_CURVES', 'COLORSET_04_VEC', 7),
+    ('EXTRAS',       'Extras',               'PLUS',               'COLORSET_07_VEC', 8),
+    ('DATABAKE',     'Data Bake',            'GROUP_VCOL',         'COLORSET_08_VEC', 10),
+    ('ARANENGINE',   'Aran Engine',          'WORLD',              'COLORSET_13_VEC', 12),
+    ('SCENE',        'Scene Tools',          'SCENE_DATA',         'COLORSET_14_VEC', 13),
+]
+_NPANEL_TAB_INFO = {t[0]: t for t in _NPANEL_TABS}
+_NPANEL_TAB_VALUES = tuple(t[0] for t in _NPANEL_TABS)
+
+# The tools of every N-panel tab, in the order they are drawn.
+_NPANEL_TOOLS = {
+    'ARANENGINE': ['engine_level', 'engine_object', 'engine_send_list', 'engine_collection'],
+    'SCENE': ['rescale_scene'],
+    'MODELING': ['edge_lining', 'brick_damage'],
+    'RIGGING': ['select_deform', 'snap_bones', 'auto_weights', 'feather_rigger', 'join_bind', 'weight_pointer', 'island_flatten'],
+    'WEIGHT': ['auto_weights', 'smart_transfer', 'sync_vgroups', 'unify_island', 'island_copy', 'contact_flood', 'island_rigid'],
+    'ORGANIZATION': ['batch_rig', 'coll_baker', 'mod_sync', 'match_bounds'],
+    'TREE': ['tree'],
+    'EXPORT': ['arp_export', 'export_sets'],
+    'BAKING': ['normal_bake', 'multires_setup', 'decal_projector'],
+    'NAMING': ['seq_namer', 'bone_renamer'],
+    'ANIMATION': ['anim_org', 'cycle_tool', 'spring_smooth', 'inertia_fix', 'jiggle_bake', 'wave_bake', 'mirror_anim', 'noise_bones', 'anim_loop'],
+    'EXTRAS': ['tree_rings', 'primitive_buildings', 'tree_retopo'],
+    'HAIRCARDS': ['feather_cards'],
+    'DATABAKE': ['vcol_flow'],
+}
+_NPANEL_TAB_OF = {tid: tab for tab, ids in _NPANEL_TOOLS.items() for tid in ids}
+
+# Collapse All leaves these open (the action list stays in sight).
+_ALWAYS_OPEN = {'anim_org'}
+
+
+def npanel_tab(scene):
+    v = getattr(scene, 'arantools_active_tab', '')
+    return v if v in _NPANEL_TAB_INFO else 'HAIRCARDS'
+
+
+def npanel_tools(tab):
+    out = [_TOOL_BY_ID[t] for t in _NPANEL_TOOLS.get(tab, ()) if t in _TOOL_BY_ID]
+    # A tool added later without an N-panel tab still shows up somewhere.
+    if tab == 'EXTRAS':
+        out += [t for t in _TOOL_REGISTRY if t[0] not in _NPANEL_TAB_OF]
+    return out
+
+
+def section_of(scene):
+    """The Aran Tools window's section that goes with the N-panel's tab."""
+    tools = npanel_tools(npanel_tab(scene))
+    return tools[0][3] if tools and tools[0][3] in _SECTION_INFO else _SECTIONS[0][0]
+
+
+def tools_in(section):
+    return [t for t in _TOOL_REGISTRY if t[3] == section]
+
+
+def tools_matching(search):
+    return [t for t in _TOOL_REGISTRY
+            if search in t[1].lower() or search in t[2].lower()]
+
+
+def draw_tool(tool, layout, context):
+    """Draw one tool's UI into layout (N-panel and Aran Tools window)."""
+    getattr(_TOOL_DRAWS, tool[5])(layout, context)
+
+
+# ── Tools pinned to the N-panel (the artist's own pick, kept across files) ──
+
+_PINS = [None]
+
+
+def _pins_file():
+    import os
+    return os.path.join(bpy.utils.user_resource('CONFIG'), "arantools_npanel_pins.json")
+
+
+def npanel_pins():
+    """Ids of the tools the artist pinned to the N-panel, in pin order."""
+    if _PINS[0] is None:
+        import json
+        try:
+            with open(_pins_file(), encoding="utf-8") as fh:
+                pins = [t for t in json.load(fh).get("pins", []) if t in _TOOL_BY_ID]
+        except (OSError, ValueError, AttributeError):
+            pins = []
+        _PINS[0] = pins
+    return _PINS[0]
+
+
+def npanel_pinned(scene, tool_id):
+    return tool_id in npanel_pins()
+
+
+class ARANTOOLS_OT_npanel_pin(bpy.types.Operator):
+    """Pin this tool to the 3D view's N-panel: pinned tools are listed on top of the Aran Tools tab, whatever section is open. Click again to unpin"""
+    bl_idname = "arantools.npanel_pin"
+    bl_label = "Pin to N-panel"
+    bl_options = {'INTERNAL'}
+
+    tool: bpy.props.StringProperty(options={'HIDDEN'})
+
+    def execute(self, context):
+        import json
+        pins = npanel_pins()
+        if self.tool in pins:
+            pins.remove(self.tool)
+        elif self.tool in _TOOL_BY_ID:
+            pins.append(self.tool)
+        try:
+            with open(_pins_file(), "w", encoding="utf-8") as fh:
+                json.dump({"pins": pins}, fh)
+        except OSError:
+            pass
+        for win in context.window_manager.windows:
+            for area in win.screen.areas:
+                area.tag_redraw()
+        return {'FINISHED'}
+
+
+class ARANTOOLS_OT_npanel_collapse_all(bpy.types.Operator):
+    """Collapse every tool of the N-panel (Animation Organization stays open, so the action list remains in sight)"""
+    bl_idname = "arantools.npanel_collapse_all"
+    bl_label = "Collapse All"
+    bl_options = {'INTERNAL'}
+
+    def execute(self, context):
+        scene = context.scene
+        for tool_id in _OPEN_TOOL_IDS:
+            prop = f'arantools_open_{tool_id}'
+            if tool_id in _ALWAYS_OPEN:
+                continue
+            if getattr(scene, prop, False):
+                setattr(scene, prop, False)
+        for area in context.screen.areas:
+            area.tag_redraw()
         return {'FINISHED'}
 
 
@@ -186,30 +359,17 @@ class ARANTOOLS_PT_main(Panel):
         row.prop(scene, 'arantools_search', text="", icon='VIEWZOOM')
         if scene.arantools_search:
             row.operator("arantools.clear_search", text="", icon='X')
+        row.operator("arantools.npanel_collapse_all", text="", icon='TRIA_RIGHT')
+        row.operator("arantools.open_tools_window", text="", icon='WINDOW').tool = ""
 
         search = scene.arantools_search.strip().lower()
         if search:
             self._draw_search(layout, scene, context, search)
             return
 
-        # ── Active tab name ───────────────────────────────────────────────
-        tab_info = {
-            'MODELING':     ('Modeling',             'EDITMODE_HLT'),
-            'RIGGING':      ('Rigging',              'ARMATURE_DATA'),
-            'WEIGHT':       ('Weight Tools',         'MOD_VERTEX_WEIGHT'),
-            'HAIRCARDS':    ('Haircards & Feathers', 'STRANDS'),
-            'ORGANIZATION': ('Organization', 'OUTLINER'),
-            'EXPORT':       ('Export',       'EXPORT'),
-            'BAKING':       ('Baking',       'NORMALS_FACE'),
-            'NAMING':       ('Naming',       'SORTALPHA'),
-            'ANIMATION':    ('Animation',    'ANIM'),
-            'TREE':         ('Tree Tools',   'OUTLINER_OB_CURVES'),
-            'EXTRAS':       ('Extras',       'PLUS'),
-            'DATABAKE':     ('Data Bake',    'GROUP_VCOL'),
-            'ARANENGINE':   ('Aran Engine',  'WORLD'),
-            'SCENE':        ('Scene Tools',  'SCENE_DATA'),
-        }
-        tab_name, tab_icon = tab_info[scene.arantools_active_tab]
+        # ── Active section name ───────────────────────────────────────────
+        active_tab = npanel_tab(scene)
+        _sid, tab_name, tab_icon, _color, _num = _NPANEL_TAB_INFO[active_tab]
         layout.label(text=tab_name, icon=tab_icon)
         layout.separator(factor=0.5)
 
@@ -220,24 +380,7 @@ class ARANTOOLS_PT_main(Panel):
         tab_col.scale_x = 1.3
         tab_col.scale_y = 1.3
 
-        tabs = [
-            ('MODELING',     'EDITMODE_HLT',      'COLORSET_10_VEC'),
-            ('RIGGING',      'ARMATURE_DATA',     'COLORSET_11_VEC'),
-            ('WEIGHT',       'MOD_VERTEX_WEIGHT', 'COLORSET_02_VEC'),
-            ('HAIRCARDS',    'STRANDS',           'COLORSET_01_VEC'),
-            ('ORGANIZATION', 'OUTLINER',          'COLORSET_06_VEC'),
-            ('EXPORT',       'EXPORT',            'COLORSET_12_VEC'),
-            ('BAKING',       'NORMALS_FACE',      'COLORSET_09_VEC'),
-            ('NAMING',       'SORTALPHA',         'COLORSET_03_VEC'),
-            ('ANIMATION',    'ANIM',              'COLORSET_05_VEC'),
-            ('TREE',         'OUTLINER_OB_CURVES','COLORSET_04_VEC'),
-            ('EXTRAS',       'PLUS',              'COLORSET_07_VEC'),
-            ('DATABAKE',     'GROUP_VCOL',        'COLORSET_08_VEC'),
-            ('ARANENGINE',   'WORLD',             'COLORSET_13_VEC'),
-            ('SCENE',        'SCENE_DATA',        'COLORSET_14_VEC'),
-        ]
-
-        for tab_value, tab_icon, color_icon in tabs:
+        for tab_value, _label, tab_icon, color_icon, _num in _NPANEL_TABS:
             row = tab_col.row(align=True)
             color_sub = row.row()
             color_sub.scale_x = 0.4
@@ -249,17 +392,28 @@ class ARANTOOLS_PT_main(Panel):
 
         # ── Content area — collapsible tool sections ──────────────────────
         content_col = main_row.column()
-        active_tab = scene.arantools_active_tab
-        for tool_id, tool_name, tool_desc, tool_tab, tool_icon, draw_method, is_small in _TOOL_REGISTRY:
-            if tool_tab != active_tab:
+        # Pinned tools first, whatever the section.
+        pins = [_TOOL_BY_ID[t] for t in npanel_pins() if t in _TOOL_BY_ID]
+        if pins:
+            content_col.label(text="Pinned", icon='SOLO_ON')
+            for tool in pins:
+                box, expanded = self._section(content_col, scene, tool[0], tool[1], tool[4], tool[6],
+                                              pinned=True)
+                if expanded:
+                    draw_tool(tool, box, context)
+            content_col.separator()
+            content_col.label(text=tab_name, icon=tab_icon)
+        pinned_ids = {t[0] for t in pins}
+        for tool in npanel_tools(active_tab):
+            if tool[0] in pinned_ids:
                 continue
-            box, expanded = self._section(content_col, scene, tool_id, tool_name, tool_icon, is_small)
+            box, expanded = self._section(content_col, scene, tool[0], tool[1], tool[4], tool[6])
             if expanded:
-                getattr(self, draw_method)(box, context)
+                draw_tool(tool, box, context)
 
     # ── Helpers ───────────────────────────────────────────────────────────────
 
-    def _section(self, layout, scene, tool_id, label, icon, is_small=False):
+    def _section(self, layout, scene, tool_id, label, icon, is_small=False, pinned=False):
         """Draw a section header. Returns (box, is_expanded).
 
         Small tools are always expanded with no collapse toggle.
@@ -269,49 +423,49 @@ class ARANTOOLS_PT_main(Panel):
         row = box.row(align=True)
         if is_small:
             row.label(text=label, icon=icon)
+            if pinned:
+                self._unpin_button(row, tool_id)
             return box, True
         prop_name = f'arantools_open_{tool_id}'
         expanded = getattr(scene, prop_name, True)
         row.prop(scene, prop_name, text="",
                  icon='TRIA_DOWN' if expanded else 'TRIA_RIGHT', emboss=False)
         row.label(text=label, icon=icon)
+        if pinned:
+            self._unpin_button(row, tool_id)
         return box, expanded
 
+    @staticmethod
+    def _unpin_button(row, tool_id):
+        sub = row.row(align=True)
+        sub.alignment = 'RIGHT'
+        sub.operator("arantools.npanel_pin", text="", icon='SOLO_ON',
+                     emboss=False).tool = tool_id
+
     def _draw_search(self, layout, scene, context, search):
-        """Draw filtered tools from all tabs matching the search term."""
-        tab_labels = {
-            'MODELING':     ('Modeling',             'EDITMODE_HLT'),
-            'RIGGING':      ('Rigging',              'ARMATURE_DATA'),
-            'WEIGHT':       ('Weight Tools',         'MOD_VERTEX_WEIGHT'),
-            'HAIRCARDS':    ('Haircards & Feathers', 'STRANDS'),
-            'ORGANIZATION': ('Organization', 'OUTLINER'),
-            'EXPORT':       ('Export',       'EXPORT'),
-            'BAKING':       ('Baking',       'NORMALS_FACE'),
-            'NAMING':       ('Naming',       'SORTALPHA'),
-            'ANIMATION':    ('Animation',    'ANIM'),
-            'TREE':         ('Tree Tools',   'OUTLINER_OB_CURVES'),
-            'EXTRAS':       ('Extras',       'PLUS'),
-            'DATABAKE':     ('Data Bake',    'GROUP_VCOL'),
-            'ARANENGINE':   ('Aran Engine',  'WORLD'),
-            'SCENE':        ('Scene Tools',  'SCENE_DATA'),
-        }
-        found = False
+        """Draw filtered tools from all sections matching the search term."""
+        tools = sorted(tools_matching(search),
+                       key=lambda t: _NPANEL_TAB_VALUES.index(_NPANEL_TAB_OF.get(t[0], 'EXTRAS')))
         current_tab = None
-        for tool_id, tool_name, tool_desc, tool_tab, tool_icon, draw_method, is_small in _TOOL_REGISTRY:
-            if search not in tool_name.lower() and search not in tool_desc.lower():
-                continue
-            found = True
-            if tool_tab != current_tab:
-                current_tab = tool_tab
-                tab_name, tab_icon = tab_labels[tool_tab]
-                layout.label(text=tab_name, icon=tab_icon)
-            box, expanded = self._section(layout, scene, tool_id, tool_name, tool_icon, is_small)
+        for tool in tools:
+            tab = _NPANEL_TAB_OF.get(tool[0], 'EXTRAS')
+            if tab != current_tab:
+                current_tab = tab
+                layout.label(text=_NPANEL_TAB_INFO[current_tab][1],
+                             icon=_NPANEL_TAB_INFO[current_tab][2])
+            box, expanded = self._section(layout, scene, tool[0], tool[1], tool[4], tool[6])
             if expanded:
-                getattr(self, draw_method)(box, context)
-        if not found:
+                draw_tool(tool, box, context)
+        if not tools:
             layout.label(text="No tools match your search.", icon='INFO')
 
-    # ── Individual tool content ───────────────────────────────────────────────
+
+class _ToolDraws:
+    """Every tool's UI, as  _draw_t_<tool>(layout, context).
+
+    Not a Panel: the N-panel and the Aran Tools window both draw through
+    draw_tool(), so a tool looks the same wherever it is hosted."""
+
 
     def _draw_t_engine_level(self, layout, context):
         aran_engine.draw_level(layout, context)
@@ -321,6 +475,9 @@ class ARANTOOLS_PT_main(Panel):
 
     def _draw_t_engine_collection(self, layout, context):
         aran_engine.draw_collection(layout, context)
+
+    def _draw_t_engine_send_list(self, layout, context):
+        aran_engine.draw_send_list(layout, context)
 
     def _draw_t_select_deform(self, layout, context):
         layout.operator("arantools.select_deform_bones", icon='BONE_DATA')
@@ -1761,15 +1918,7 @@ class ARANTOOLS_PT_main(Panel):
 
         # ── Action list ──────────────────────────────────────────────────
         col.label(text="Actions:", icon='OUTLINER_DATA_GP_LAYER')
-        col.template_list(
-            "ARANTOOLS_UL_AnimOrg_Actions", "",
-            bpy.data, "actions",
-            props, "action_index",
-            rows=8,
-        )
-        filt = col.row(align=True)
-        filt.prop(props, "only_armature_actions", toggle=True)
-        filt.prop(props, "auto_sync_timeline", toggle=True)
+        _anim.draw_action_list(col, context)
         col.operator("arantools.animorg_purge_foreign_actions",
                      text="Remove Foreign Actions", icon='TRASH')
 
@@ -2180,6 +2329,9 @@ class ARANTOOLS_PT_main(Panel):
         feather_cards.draw_feather_cards_ui(layout, context)
 
 
+_TOOL_DRAWS = _ToolDraws()
+
+
 # ============================================================================
 # Registration
 # ============================================================================
@@ -2188,12 +2340,14 @@ _TOPBAR_DRAW_KEY = "arantools_export_for_unreal_topbar_draw"
 
 
 def _draw_export_for_unreal_topbar(self, context):
-    """Always-accessible 'Checkout' and 'Export for Unreal' buttons in Blender's topbar.
+    """Always-accessible 'Aran Tools' (opens the tools window), 'Checkout' and 'Export for Unreal' buttons in Blender's topbar.
 
     They only draw if the underlying operators (`pptools.checkout_scene` and 
     `object.exportforunreal`) are registered by their respective addons."""
     
     self.layout.separator(factor=0.5)
+    self.layout.operator("arantools.open_tools_window",
+                         text="Aran Tools", icon='TOOL_SETTINGS').tool = ""
 
     checkout_exists = hasattr(bpy.types, "PPTOOLS_OT_checkout_scene") or \
                       "checkout_scene" in dir(getattr(bpy.ops, "pptools", object()))
@@ -2284,13 +2438,11 @@ class ARANTOOLS_AddonPreferences(bpy.types.AddonPreferences):
 classes = [
     ARANTOOLS_OT_reload_addon,
     ARANTOOLS_OT_clear_search,
+    ARANTOOLS_OT_npanel_pin,
+    ARANTOOLS_OT_npanel_collapse_all,
     ARANTOOLS_PT_main,
     ARANTOOLS_AddonPreferences,
 ]
-
-
-_TAB_VALUES = ('MODELING', 'RIGGING', 'WEIGHT', 'HAIRCARDS', 'ORGANIZATION', 'EXPORT',
-               'BAKING', 'NAMING', 'ANIMATION', 'TREE', 'EXTRAS', 'DATABAKE', 'ARANENGINE', 'SCENE')
 
 
 def _tab_file():
@@ -2303,7 +2455,7 @@ def _load_last_tab():
     try:
         with open(_tab_file(), encoding="utf-8") as fh:
             tab = json.load(fh).get("tab")
-        return tab if tab in _TAB_VALUES else None
+        return tab if tab in _NPANEL_TAB_VALUES else None
     except (OSError, ValueError, AttributeError):
         return None
 
@@ -2320,12 +2472,11 @@ def _save_last_tab(self, context):
 def _apply_last_tab(*_args):
     """Put the remembered tab on every scene (new session, new file, reload)."""
     tab = _load_last_tab()
-    if tab is None:
-        return None
     try:
         for sc in bpy.data.scenes:
-            if sc.arantools_active_tab != tab:
-                sc.arantools_active_tab = tab
+            want = tab or npanel_tab(sc)
+            if sc.arantools_active_tab != want:
+                sc.arantools_active_tab = want
     except Exception:
         pass
     return None
@@ -2372,22 +2523,8 @@ def register():
     feather_normals.register()
 
     bpy.types.Scene.arantools_active_tab = bpy.props.EnumProperty(
-        items=[
-            ('MODELING',      "", "Modeling",             'EDITMODE_HLT',       11),
-            ('RIGGING',       "", "Rigging",              'ARMATURE_DATA',      0),
-            ('WEIGHT',        "", "Weight Tools",         'MOD_VERTEX_WEIGHT',  1),
-            ('HAIRCARDS',     "", "Haircards & Feathers", 'STRANDS',            9),
-            ('ORGANIZATION',  "", "Organization",         'OUTLINER',           2),
-            ('EXPORT',        "", "Export",               'EXPORT',             3),
-            ('BAKING',        "", "Baking",               'NORMALS_FACE',       4),
-            ('NAMING',        "", "Naming",               'SORTALPHA',          5),
-            ('ANIMATION',     "", "Animation",            'ANIM',               6),
-            ('TREE',          "", "Tree Tools",           'OUTLINER_OB_CURVES', 7),
-            ('EXTRAS',        "", "Extras",               'PLUS',               8),
-            ('DATABAKE',      "", "Data Bake",            'GROUP_VCOL',         10),
-            ('ARANENGINE',    "", "Aran Engine",          'WORLD',              12),
-            ('SCENE',         "", "Scene Tools",          'SCENE_DATA',         13),
-        ],
+        items=[(sid, "", label, icon, num)
+               for sid, label, icon, _color, num in _NPANEL_TABS],
         default=_load_last_tab() or 'HAIRCARDS',
         update=_save_last_tab,
     )
@@ -2418,6 +2555,7 @@ def register():
 
     for cls in classes:
         bpy.utils.register_class(cls)
+    tools_window.register()
 
     # Add the always-accessible Export-for-Unreal button to the topbar.
     _install_topbar_button()
@@ -2432,6 +2570,10 @@ def unregister():
     if _on_load_post in bpy.app.handlers.load_post:
         bpy.app.handlers.load_post.remove(_on_load_post)
     _uninstall_topbar_button()
+    try:
+        tools_window.unregister()
+    except Exception:
+        pass
     for attr in ('arantools_active_tab', 'arantools_search', *[f'arantools_open_{tid}' for tid in _OPEN_TOOL_IDS]):
         if hasattr(bpy.types.Scene, attr):
             try:

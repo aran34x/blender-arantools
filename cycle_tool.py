@@ -133,6 +133,10 @@ def _backup(action):
     the first time the Cycle Tool writes to it."""
     if action.get(_IS_BACKUP_KEY) or action.get(_BACKUP_KEY) is not None:
         return
+    # The artist removed the backups (Animation Organization): make no new
+    # one. A Cycle Tool version (<name>_cycle) is never backed up either.
+    if action.get("arantools_cycle_no_backup") or action.get("arantools_cycle_is_version"):
+        return
     if not any(True for _ in _iter_action_fcurves(action)):
         return                                    # nothing to keep
     b = action.copy()
@@ -172,6 +176,7 @@ The changed version is kept as <name>_cycle (fake user) so you can compare"""
         name = cur.name
         cur.name = name + "_cycle"
         cur.use_fake_user = True
+        cur["arantools_cycle_is_version"] = True
         new = b.copy()
         new.name = name
         new.use_fake_user = True
@@ -1822,12 +1827,17 @@ def _limit_extension(ob, p, fr, keys, t0, start, L):
         Dc = min(p.contact_frames, L * 0.8)
         t_free = Dc - min(p.toe_off_frames, Dc * 0.6)
 
+    heel_max = math.radians(60)            # never roll a planted foot further
+
     def heel_lift(t, head, theta, thigh):
-        """(head, theta) with the heel raised just enough, toe fixed."""
+        """(head, theta) with the heel raised just enough, toe fixed; never
+        past heel_max (if that isn't enough, the leg stays as is)."""
         toe = head + fr.rot(theta) @ o_toe
         best = (head, theta)
         for k in range(1, 61):
             th = theta + math.radians(k)
+            if th > heel_max:
+                break
             h = toe - fr.rot(th) @ o_toe
             d = (h + fr.rot(th) @ o_ank - thigh).length
             best = (h, th)
@@ -1842,16 +1852,40 @@ def _limit_extension(ob, p, fr, keys, t0, start, L):
             return H @ thigh_local
         return ob.pose.bones[fr.thigh_name].head
 
+    def excess_at(sample, t):
+        head, theta = sample(t)
+        w = head + fr.rot(theta) @ o_ank - thigh_at(t)
+        d = w.length
+        return d - soft(d), w
+
+    # A planted foot overstretched in FRONT (at landing): shift that foot's
+    # whole step back a little, balancing the stretch between landing and
+    # toe-off. Moving the whole planted stretch keeps its ground speed, so
+    # nothing slides; the heel lift below can't help a front foot.
+    if t_free > 0:
+        for _ in range(3):
+            sample = keys_sampler(keys, L)
+            ts_ = [i * 0.25 for i in range(int(t_free / 0.25) + 1)]
+            ex = [excess_at(sample, t)[0] for t in ts_]
+            half_ = len(ts_) // 2
+            f_ex = max(ex[:half_ + 1] or [0.0])
+            b_ex = max(ex[half_:] or [0.0])
+            if f_ex <= 0.0005 or f_ex <= b_ex:
+                break
+            back_by = (f_ex - b_ex) / 2 + 0.001
+            shift = -fwd_.normalized() * back_by
+            keys = [(t, h + shift, th, i) for t, h, th, i in keys]
+
+    blocked = []
     for _ in range(24):
         sample = keys_sampler(keys, L)
         worst = (0.0, None, None)
         t = 0.25 if t_free > 0 else t_free + 0.25
         while t < L - 0.25:
-            head, theta = sample(t)
-            ankle = head + fr.rot(theta) @ o_ank
-            w = ankle - thigh_at(t)
-            d = w.length
-            excess = d - soft(d)
+            if any(abs(t - b) < 0.6 for b in blocked):
+                t += 0.25
+                continue
+            excess, w = excess_at(sample, t)
             if excess > worst[0]:
                 worst = (excess, t, w)
             t += 0.25
@@ -1861,6 +1895,9 @@ def _limit_extension(ob, p, fr, keys, t0, start, L):
         if tw < t_free:                       # planted: heel lift, toe stays
             head, theta = sample(tw)
             h2, th2 = heel_lift(tw, head, theta, thigh_at(tw))
+            if th2 <= theta + 1e-6:
+                blocked.append(tw)                # can't help here: skip it
+                continue
             near = [i for i, k in enumerate(keys) if abs(k[0] - tw) < 0.4]
             if near and all(0.0 < keys[i][0] < t_free for i in near):
                 for i in near:
@@ -3137,6 +3174,207 @@ def read_from_animation(context, ob):
     return done
 
 
+# ============================================================================
+# Cycle from a single pose
+# ============================================================================
+
+def _nonrest(chans):
+    for prop, vals in chans.items():
+        d = _DEFAULTS.get(prop)
+        if d and any(abs(v - dv) > 1e-4 for v, dv in zip(vals, d)):
+            return True
+    return False
+
+
+def cycle_from_pose(context, ob):
+    """Build a whole cycle from the pose on the current frame.
+
+    A run is symmetric, so one stride pose is enough: every posed bone
+    (except the feet, knee poles and hip position, which the planner
+    drives) swings pose -> mirrored pose half a loop later -> pose. That
+    swing becomes the new "original" the tool builds on, the gait settings
+    are measured from the pose, and the feet and hips are then planned.
+    Returns a list of what was set."""
+    scene = context.scene
+    p = scene.arantools_cycle
+    start, L = loop_range(scene)
+    f_pose = scene.frame_current
+    P = ob.pose.bones
+    fwd = _FORWARD[p.forward]
+    done = []
+
+    managed = {p.foot_l, p.foot_r}
+    for n in (p.foot_l, p.foot_r):
+        pole = _arp_bone(ob, "c_leg_pole", n) if n in P else None
+        if pole is not None:
+            managed.add(pole.name)
+    for n in _toe_bones(ob, toe_poses(ob)):
+        managed.add(n)
+        m = mirror_anim._mirror_name(n)
+        if m:
+            managed.add(m)
+
+    # the pose, read from what is on screen now
+    action = _action(ob, create=True)
+    keyed = {m.group(1) for fc in _iter_action_fcurves(action)
+             for m in [mirror_anim._PATH_RE.match(fc.data_path)] if m}
+    A = {pb.name: _bone_channels(pb) for pb in P}
+    posed = set()
+    for name, ch in A.items():
+        if name in managed:
+            continue
+        if not (name.startswith("c_") or name in keyed):
+            continue
+        m = mirror_anim._mirror_name(name) or name
+        if _nonrest(ch) or (m in A and _nonrest(A[m])):
+            posed.add(name)
+
+    # pose -> mirror -> pose on every posed bone
+    t0 = float(f_pose)
+    for name in sorted(posed):
+        m = mirror_anim._mirror_name(name)
+        src = A[m] if m and m in A else A[name]
+        for prop, vals in A[name].items():
+            if name == p.hip_bone and prop == 'location':
+                continue                          # the hips are planned
+            flip = mirror_anim._FLIP.get(prop, ())
+            mir = src.get(prop, vals)
+            for i, a in enumerate(vals):
+                b = -mir[i] if i in flip else mir[i]
+                fc = _ensure_fcurve(ob, action, name, prop, i)
+                if fc is not None:
+                    _write_keys(fc, [(t0, a, 'BEZIER'), (t0 + L / 2, b, 'BEZIER'),
+                                     (t0 + L, a, 'BEZIER')])
+    done.append(f"{len(posed)} bones swing pose > mirror")
+
+    # that swing is the new original: backup, bases and centring follow it
+    old = backup_of(action)
+    nb = action.copy()
+    nb.name = action.name + "_pose_base"
+    nb.use_fake_user = True
+    nb[_IS_BACKUP_KEY] = True
+    for k in (_BACKUP_KEY, _HIP_BASE_KEY, _CHAIN_BASE_KEY):
+        if k in nb.keys():
+            del nb[k]
+    action[_BACKUP_KEY] = nb
+    for k in (_HIP_BASE_KEY, _CHAIN_BASE_KEY):
+        if k in action.keys():
+            del action[k]
+    if _GEO_KEY in ob.keys():
+        del ob[_GEO_KEY]
+    action[_READ_MARK] = True
+    if old is not None and old.name.endswith("_before_cycle"):
+        done.append(f"your previous keys stay in '{old.name}'")
+
+    # gait settings from the pose
+    feet = []
+    for n in (p.foot_l, p.foot_r):
+        if n in P:
+            try:
+                feet.append(_FootRig(ob, n, fwd))
+            except ValueError:
+                pass
+    if len(feet) == 2:
+        apply_centers(ob, p, feet, start, L)
+        R = feet[0].reach or 0.5
+        meas = []
+        for k, fr in enumerate(feet):
+            head = fr.pb.head
+            x = (head - fr.h0).dot(fwd) - fr.center_shift
+            z = max(0.0, head.z - fr.h0.z)
+            th = fr.pb.rotation_euler[fr.pitch_index] * fr.pitch_sign
+            meas.append((x, z, th, k))
+        front = max(meas, key=lambda q: q[0])
+        back = min(meas, key=lambda q: q[0])
+        spread = max(0.0, front[0] - back[0])
+        p.contact = 0.25
+        # a planted foot slides back much less than the feet are apart in
+        # the air: about a third of the spread, kept within the leg
+        p.contact_length = min(max(spread * 0.35, 0.15 * R), 0.55 * R)
+        # lift behind: how high the back foot is (the front one is the
+        # knee coming up), within sane limits for this leg
+        p.lift_height = min(max(back[1], front[1] * 0.5, 0.12 * R), 0.45 * R)
+        p.lift_at = 0.45
+        # foot angles: a run's, not the pose's (a dangling stride-pose foot
+        # would turn into toes scraping the floor)
+        p.toe_off_angle = math.radians(30)
+        p.curl_angle = math.radians(60)
+        p.reach_angle = math.radians(15)
+        p.contact_offset = 0.0
+        p.step_width = 0.0
+        p.center_pull = 0.0
+        p.hold_up = 0.0
+        p.foot_ease = 0.0
+        # the pose's front foot lands just after the pose frame
+        Dc = p.contact_frames
+        Dr = min(p.reach_frames, (L - Dc) * 0.45)
+        land_front = f_pose + Dr
+        land_left = land_front if front[3] == 0 else land_front + L / 2
+        p.land_at = ((land_left - start) % L) / L
+        # run-style hips, scaled to the leg. Rigs often stand with straight
+        # legs at rest; a run needs bent knees, so sit the hips low enough
+        # that a standing leg is at ~86% of its length.
+        p.bounce = True
+        p.hip_height = 0.0
+        th_b = _arp_bone(ob, _ARP_THIGH, feet[0].name)
+        sh_b = _arp_bone(ob, _ARP_SHIN, feet[0].name)
+        if th_b is not None and sh_b is not None:
+            bones = ob.data.bones
+            stand = (bones[th_b.name].head_local - bones[sh_b.name].tail_local).length / R
+            if stand > 0.86:
+                p.hip_height = -(stand - 0.86) * R
+                done.append(f"hips lowered {-p.hip_height * 100:.0f} cm (the rest pose "
+                            f"stands with {stand * 100:.0f}% straight legs)")
+        p.bounce_scale = 1.0
+        p.bounce_down = 0.06 * R
+        p.bounce_up = 0.035 * R
+        p.bounce_shift = 1 / 24
+        p.surge = 0.025 * R
+        p.push_timing = 0.25
+        p.lean = 0.0                 # the pose already holds the lean
+        done.append(f"step {p.contact_length * 100:.0f} cm, lift {p.lift_height * 100:.0f} cm, "
+                    f"hips bounce {p.bounce_down * 100:.1f}/{p.bounce_up * 100:.1f} cm")
+    # body waves off: the pose's own twist and swing are kept
+    p.bob_amount = 0.0
+    p.sway_amount = 0.0
+    p.tail_lift = 0.0
+    p.tail_swing = 0.0
+    p.neck_thrust = 0.0
+    p.limit_legs = True
+    p.fit_reach = False
+    if not toe_poses(ob):
+        p.toe_curl = False
+    return done
+
+
+class ARANTOOLS_OT_CycleFromPose(Operator):
+    """Build a whole cycle from the pose on this frame: everything you posed
+swings to its mirror half a loop later and back (arms, spine, head, lean),
+and the feet and hips get a planned run measured from the pose (step length
+from the feet's spread, lift, foot angles). One stride pose is enough: the
+other half of a run is its mirror"""
+    bl_idname = "arantools.cycle_from_pose"
+    bl_label = "Cycle from This Pose"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        return _rig(context) is not None
+
+    def execute(self, context):
+        ob = _rig(context)
+        p = context.scene.arantools_cycle
+        with suspended():
+            done = cycle_from_pose(context, ob)
+            p.live_rig = ob.name
+            p.update_character = True
+        refresh(context)
+        msg = "Cycle from pose: " + "; ".join(done)
+        self.report({'INFO'}, msg)
+        _tag_redraw(context)
+        return {'FINISHED'}
+
+
 class ARANTOOLS_OT_CycleRead(Operator):
     """Fill the Gait Intention, Placement and Body settings by measuring the
 current action (landing frame, contact, lift, foot angles, hip bounce,
@@ -3457,6 +3695,7 @@ classes = [
     ARANTOOLS_OT_CycleResetBase,
     ARANTOOLS_OT_CycleRestore,
     ARANTOOLS_OT_CycleRead,
+    ARANTOOLS_OT_CycleFromPose,
     ARANTOOLS_OT_CycleCheck,
     ARANTOOLS_OT_CycleFix,
     ARANTOOLS_OT_CycleClean,

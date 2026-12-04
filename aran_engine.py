@@ -614,6 +614,100 @@ class ARANTOOLS_OT_engine_send(bpy.types.Operator):
         return {'FINISHED'}
 
 
+def sent_objects(scene):
+    """The objects whose mark sends them: reached through a collection that is not ignored,
+    not excluded, Export Mode not None. (An Auto mesh parented under another sent object
+    arrives as part of that object's Static Mesh.)"""
+    kept = _exported_objects(scene)
+    return sorted((o for o in scene.objects
+                   if o in kept and o.library is None and o.type == 'MESH'
+                   and not o.aran_exclude and o.aran_export_mode != 'NONE'),
+                  key=lambda o: o.name.lower())
+
+
+class ARANTOOLS_OT_engine_all_none(bpy.types.Operator):
+    bl_idname = "arantools.engine_all_none"
+    bl_label = "Set Every Object to None"
+    bl_description = (
+        "Set the Export Mode of every object in this scene to None, so nothing is sent. Then "
+        "set Auto (or Self only, Asset only) on just the objects you want. Objects you make "
+        "afterwards start at Auto again"
+    )
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def invoke(self, context, event):
+        return context.window_manager.invoke_confirm(self, event)
+
+    def execute(self, context):
+        global _spreading
+        count = 0
+        _spreading = True
+        try:
+            for obj in context.scene.objects:
+                if obj.library is None and obj.aran_export_mode != 'NONE':
+                    obj.aran_export_mode = 'NONE'
+                    count += 1
+        finally:
+            _spreading = False
+        self.report({'INFO'}, "%d object(s) set to None" % count)
+        return {'FINISHED'}
+
+
+class ARANTOOLS_OT_engine_select(bpy.types.Operator):
+    bl_idname = "arantools.engine_select"
+    bl_label = "Select"
+    bl_description = "Select this object (its Export Mode is in Object Export)"
+    bl_options = {'INTERNAL', 'UNDO'}
+
+    name: bpy.props.StringProperty(options={'HIDDEN'})
+
+    def execute(self, context):
+        obj = context.scene.objects.get(self.name)
+        if obj is None or obj.name not in context.view_layer.objects:
+            self.report({'WARNING'}, "'%s' is not in this view layer" % self.name)
+            return {'CANCELLED'}
+        for other in context.selected_objects:
+            other.select_set(False)
+        try:
+            obj.select_set(True)
+        except RuntimeError:
+            self.report({'WARNING'}, "'%s' can't be selected (hidden?)" % self.name)
+            return {'CANCELLED'}
+        context.view_layer.objects.active = obj
+        return {'FINISHED'}
+
+
+_MODE_LABEL = {m[0]: m[1] for m in OBJECT_MODES}
+SEND_LIST_MAX = 60
+
+
+def draw_send_list(layout, context):
+    scene = context.scene
+    col = layout.column(align=True)
+    sent = sent_objects(scene)
+    col.label(text="%d mesh object(s) will be sent" % len(sent),
+              icon='CHECKMARK' if sent else 'INFO')
+    for obj in sent[:SEND_LIST_MAX]:
+        row = col.row(align=True)
+        row.operator("arantools.engine_select", text=obj.name, icon='OBJECT_DATA',
+                     emboss=False).name = obj.name
+        sub = row.row(align=True)
+        sub.alignment = 'RIGHT'
+        sub.label(text=_MODE_LABEL.get(obj.aran_export_mode, obj.aran_export_mode))
+    if len(sent) > SEND_LIST_MAX:
+        col.label(text="… and %d more" % (len(sent) - SEND_LIST_MAX), icon='BLANK1')
+    special = [c for c in bpy.data.collections if c.aran_export in {'ASSET', 'LANDSCAPE'}
+               and c.library is None]
+    if special:
+        col.separator(factor=0.5)
+        for c in special:
+            col.label(text="%s: %s" % (c.name, "one asset" if c.aran_export == 'ASSET'
+                                       else "voxel landscape"),
+                      icon='OUTLINER_COLLECTION')
+    col.separator()
+    col.operator("arantools.engine_all_none", icon='CANCEL')
+
+
 # ---------------------------------------------------------------------------
 # Panel sections (drawn by ARANTOOLS_PT_main)
 # ---------------------------------------------------------------------------
@@ -703,6 +797,8 @@ def draw_level(layout, context):
 
 classes = (
     ARANTOOLS_OT_engine_send,
+    ARANTOOLS_OT_engine_all_none,
+    ARANTOOLS_OT_engine_select,
 )
 
 

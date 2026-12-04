@@ -235,13 +235,10 @@ def _draw():
     p = getattr(scene, "arantools_cycle", None)
     if p is None or not p.show_preview:
         return
-    # Only while the Cycle Tool is on screen: Aran Tools > Animation tab,
-    # Cycle Tool section open, in a 3D View with its sidebar showing.
-    if getattr(scene, "arantools_active_tab", None) != 'ANIMATION'             or not getattr(scene, "arantools_open_cycle_tool", False):
-        return
-    area = context.area
-    space = area.spaces.active if area else None
-    if space is None or not getattr(space, "show_region_ui", False):
+    # Only while the Cycle Tool is on screen (its page in an Aran Tools
+    # editor): the eye button on its first card turns this overlay off.
+    from . import tools_window
+    if not tools_window.showing('cycle_tool'):
         return
     region = context.region
     if region is None or region.type != 'WINDOW':

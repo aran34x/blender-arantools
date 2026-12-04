@@ -308,6 +308,18 @@ class ARANTOOLS_AnimOrg_Props(bpy.types.PropertyGroup):
         default=True,
     )
     action_index: bpy.props.IntProperty(default=0)
+    show_cycle_backups: bpy.props.BoolProperty(
+        name="Cycle Tool Backups",
+        description="Show the copies the Cycle Tool keeps: the action as it "
+                    "was before the tool changed it (<name>_before_cycle) and "
+                    "the tool's version left by Restore Original (<name>_cycle)",
+        default=False,
+    )
+    action_search: bpy.props.StringProperty(
+        name="Search Actions",
+        description="Show only the actions whose name has these words",
+        options={'TEXTEDIT_UPDATE'},
+    )
 
     # ── Import Animations ──
     import_filepath: bpy.props.StringProperty(
@@ -380,6 +392,21 @@ class ARANTOOLS_AnimOrg_Props(bpy.types.PropertyGroup):
     )
 
 
+# Custom properties the Cycle Tool puts on actions (see cycle_tool._backup).
+_CYCLE_BACKUP_KEY = "arantools_cycle_backup"          # on the action: its backup
+_CYCLE_IS_BACKUP_KEY = "arantools_cycle_is_backup"    # on the backup
+_CYCLE_IS_VERSION_KEY = "arantools_cycle_is_version"  # on <name>_cycle
+_CYCLE_NO_BACKUP_KEY = "arantools_cycle_no_backup"    # backups were removed: make no new one
+
+
+def is_cycle_extra(action):
+    """True for the copies the Cycle Tool keeps beside the artist's actions."""
+    if action.get(_CYCLE_IS_BACKUP_KEY) or action.get(_CYCLE_IS_VERSION_KEY):
+        return True
+    # A <name>_cycle left by Restore Original before it was tagged.
+    return action.name.endswith("_cycle") and _CYCLE_BACKUP_KEY in action.keys()
+
+
 class ARANTOOLS_UL_AnimOrg_Actions(bpy.types.UIList):
     """Lists actions: active marker, editable name, fake-user toggle,
 set-active button, delete button."""
@@ -394,7 +421,8 @@ set-active button, delete button."""
                      and arm.animation_data.action == action)
 
         row = layout.row(align=True)
-        row.label(text="", icon='RADIOBUT_ON' if is_active else 'RADIOBUT_OFF')
+        row.label(text="", icon='RADIOBUT_ON' if is_active
+                  else 'RECOVER_LAST' if is_cycle_extra(action) else 'RADIOBUT_OFF')
         row.prop(action, "name", text="", emboss=False)
         # Always protected (see _protect_all_actions) — shown, not toggleable.
         row.label(text="", icon='FAKE_USER_ON')
@@ -418,6 +446,18 @@ set-active button, delete button."""
         else:
             flt_flags = [self.bitflag_filter_item] * len(actions)
 
+        if not props.show_cycle_backups:
+            for i, action in enumerate(actions):
+                if is_cycle_extra(action):
+                    flt_flags[i] = 0
+
+        words = props.action_search.lower().split()
+        if words:
+            for i, action in enumerate(actions):
+                name = action.name.lower()
+                if not all(w in name for w in words):
+                    flt_flags[i] = 0
+
         if props.only_armature_actions:
             arm = props.armature
             used = _armature_used_actions(arm) if arm is not None else set()
@@ -433,6 +473,28 @@ set-active button, delete button."""
 
         flt_neworder = helper.sort_items_by_name(actions, "name")
         return flt_flags, flt_neworder
+
+
+def draw_action_list(layout, context, rows=8):
+    """Search box, the action list and its filters (the Animation
+    Organization tool, and the docked list of the Aran Tools editor)."""
+    props = context.scene.arantools_anim_org
+    layout.prop(props, "action_search", text="", icon='VIEWZOOM')
+    layout.template_list(
+        "ARANTOOLS_UL_AnimOrg_Actions", "",
+        bpy.data, "actions",
+        props, "action_index",
+        rows=rows, maxrows=rows,
+    )
+    filt = layout.row(align=True)
+    filt.prop(props, "only_armature_actions", toggle=True)
+    filt.prop(props, "auto_sync_timeline", toggle=True)
+    n = sum(1 for a in bpy.data.actions if is_cycle_extra(a))
+    if n:
+        row = layout.row(align=True)
+        row.prop(props, "show_cycle_backups", toggle=True, icon='RECOVER_LAST',
+                 text=f"Cycle Tool Backups ({n})")
+        row.operator("arantools.animorg_remove_cycle_backups", text="", icon='TRASH')
 
 
 class ARANTOOLS_UL_AnimOrg_ImportedActions(bpy.types.UIList):
@@ -662,6 +724,35 @@ class ARANTOOLS_OT_AnimOrg_Delete(Operator):
             return {'CANCELLED'}
         bpy.data.actions.remove(action)
         self.report({'INFO'}, f"Deleted '{self.action_name}'.")
+        return {'FINISHED'}
+
+
+class ARANTOOLS_OT_AnimOrg_RemoveCycleBackups(Operator):
+    """Delete every copy the Cycle Tool keeps (<name>_before_cycle and <name>_cycle). Your own actions are not touched and no new backups are made for them; Restore Original stops working for them. A copy that is the active action of an object is kept"""
+    bl_idname = "arantools.animorg_remove_cycle_backups"
+    bl_label = "Remove Cycle Tool Backups"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def invoke(self, context, event):
+        return context.window_manager.invoke_confirm(self, event)
+
+    def execute(self, context):
+        in_use = {ob.animation_data.action for ob in bpy.data.objects
+                  if ob.animation_data and ob.animation_data.action}
+        remove = [a for a in bpy.data.actions
+                  if is_cycle_extra(a) and a not in in_use]
+        gone = set(remove)
+        for a in bpy.data.actions:
+            if a in gone or _CYCLE_BACKUP_KEY not in a.keys():
+                continue
+            if a.get(_CYCLE_BACKUP_KEY) in gone:
+                del a[_CYCLE_BACKUP_KEY]
+                a[_CYCLE_NO_BACKUP_KEY] = True
+        for a in remove:
+            bpy.data.actions.remove(a)
+        kept = sum(1 for a in bpy.data.actions if is_cycle_extra(a))
+        self.report({'INFO'}, f"Removed {len(remove)} Cycle Tool backup(s)"
+                    + (f", kept {kept} that is in use." if kept else "."))
         return {'FINISHED'}
 
 
@@ -1723,6 +1814,7 @@ classes = [
     ARANTOOLS_OT_AnimOrg_SetActive,
     ARANTOOLS_OT_AnimOrg_Delete,
     ARANTOOLS_OT_AnimOrg_ExportAction_ARP,
+    ARANTOOLS_OT_AnimOrg_RemoveCycleBackups,
     ARANTOOLS_OT_AnimOrg_PurgeForeign,
     ARANTOOLS_OT_AnimOrg_SyncTimeline,
     ARANTOOLS_OT_AnimOrg_LoadExternal,

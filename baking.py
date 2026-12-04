@@ -523,6 +523,19 @@ def _get_or_create_image(name, res):
     Returns (image, created_new)."""
     img = bpy.data.images.get(name)
     if img is not None:
+        # An image whose file is missing or unreadable has no pixels, and
+        # Cycles refuses it ("Uninitialized image"). Turn it back into a blank
+        # generated image, keeping the datablock so materials stay wired.
+        try:
+            img.pixels[0]  # forces the pixels to load
+        except (IndexError, RuntimeError):
+            if img.packed_file:
+                img.unpack(method='REMOVE')
+            img.source = 'GENERATED'
+            img.filepath_raw = ""
+            img.generated_width = res
+            img.generated_height = res
+            img.update()
         if tuple(img.size) != (res, res):
             try:
                 img.scale(res, res)

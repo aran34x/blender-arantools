@@ -129,6 +129,7 @@ def draw_top(layout, context):
            icon='HIDE_OFF' if p.show_preview else 'HIDE_ON')
     r = col.row(align=True)
     r.operator("arantools.cycle_read", icon='EYEDROPPER')
+    r.operator("arantools.cycle_from_pose", icon='POSE_HLT')
     r.operator("arantools.cycle_restore", icon='LOOP_BACK')
 
     info = layout.column(align=True)
@@ -143,28 +144,44 @@ def draw_top(layout, context):
                icon='TIME')
 
 
-def draw_feet(c, context, p, ob):
+def draw_feet_contact(c, context, p, ob):
     c.label(text="Timings are parts of the loop (0.5 = half way)")
     _p(c, p, "land_at", context, slider=True)
     _p(c, p, "contact", context, slider=True)
     _p(c, p, "contact_length", context)
     _p(c, p, "center_pull", context, slider=True)
-    c.separator()
+
+
+def draw_feet_air(c, context, p, ob):
     _p(c, p, "hold_up", context, slider=True)
     _p(c, p, "foot_ease", context, slider=True)
     c.separator()
     _p(c, p, "lift_height", context)
     _p(c, p, "lift_at", context, slider=True)
-    c.separator()
+
+
+def draw_feet_heel(c, context, p, ob):
     _p(c, p, "toe_off", context, slider=True)
     _p(c, p, "toe_off_angle", context)
     _p(c, p, "curl_angle", context)
     _p(c, p, "reach_angle", context)
-    c.separator()
+
+
+def draw_feet_reach(c, context, p, ob):
     _p(c, p, "reach", context, slider=True)
     _p(c, p, "reach_overshoot", context)
     _p(c, p, "contact_offset", context)
     _p(c, p, "step_width", context)
+
+
+def draw_feet(c, context, p, ob):
+    draw_feet_contact(c, context, p, ob)
+    c.separator()
+    draw_feet_air(c, context, p, ob)
+    c.separator()
+    draw_feet_heel(c, context, p, ob)
+    c.separator()
+    draw_feet_reach(c, context, p, ob)
 
 
 def draw_hips(c, context, p, ob):
@@ -355,6 +372,44 @@ def draw_inline(layout, context):
             row.label(text="", icon=DOT)
         if open_:
             fn(box.column(align=True), context, p, ob)
+
+
+# ---------------------------------------------------------------------------
+# In the Aran Tools editor: every group is its own card (tools_window.py)
+# ---------------------------------------------------------------------------
+
+# (card id, label, icon, draw, settings it holds (for the mark in the title))
+_WINDOW_CARDS = [
+    ("feet_contact", "Feet: On the Ground", 'CON_FLOOR', draw_feet_contact,
+     {"land_at", "contact", "contact_length", "center_pull"}),
+    ("feet_air", "Feet: In the Air", 'CON_FLOOR', draw_feet_air,
+     {"hold_up", "foot_ease", "lift_height", "lift_at"}),
+    ("feet_heel", "Feet: Heel & Toe Angles", 'CON_FLOOR', draw_feet_heel,
+     {"toe_off", "toe_off_angle", "curl_angle", "reach_angle"}),
+    ("feet_reach", "Feet: Reach & Placement", 'CON_FLOOR', draw_feet_reach,
+     {"reach", "reach_overshoot", "contact_offset", "step_width"}),
+] + [(sid, label, icon, fn, props) for sid, label, icon, fn, props, _closed in SECTIONS
+     if sid != "feet"]
+
+
+def _card(fn):
+    def draw(layout, context):
+        fn(layout.column(align=True), context, context.scene.arantools_cycle,
+           ct._rig(context))
+    return draw
+
+
+def window_cards(context):
+    """[(card id, label, draw(layout, context), kind, opts)] for the editor.
+
+    The main card and the preview are pinned: always the left column."""
+    cards = [("top", "Cycle Tool", draw_top, '', {'pin': True, 'icon': 'CON_FLOOR'}),
+             ("preview", "Preview", None, 'preview', {'pin': 'bottom', 'icon': 'HIDE_OFF'})]
+    for cid, label, icon, fn, props in _WINDOW_CARDS:
+        if any(_warnings(context, k) for k in props):
+            label += "  (!)"                  # a setting here has a yellow dot
+        cards.append((cid, label, _card(fn), '', {'icon': icon}))
+    return cards
 
 
 _classes = [ARANTOOLS_OT_CycleHint]
