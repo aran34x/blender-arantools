@@ -479,6 +479,29 @@ class ARANTOOLS_CycleProps(PropertyGroup):
         name="Toes Up Before Landing", default=math.radians(15), soft_min=0,
         soft_max=math.radians(60), subtype='ANGLE',
         description="Toes-up pitch just before landing")
+    knee_drive: FloatProperty(
+        update=_upd,
+        name="Knee Drive", default=0.0, min=0.0, soft_max=1.0,
+        subtype='DISTANCE', unit='LENGTH',
+        description="Humanoid: how high the foot is at its forward extreme, "
+                    "just before it lands (the knee coming up). 0 = low reach")
+    front_reach: FloatProperty(
+        update=_upd,
+        name="Front Reach", default=0.0, min=0.0, soft_max=1.5,
+        subtype='DISTANCE', unit='LENGTH',
+        description="Humanoid: how far ahead of the body the foot swings in "
+                    "the air. 0 = just past the landing spot")
+    kick_back: FloatProperty(
+        update=_upd,
+        name="Kick Back", default=0.0, min=0.0, soft_max=1.5,
+        subtype='DISTANCE', unit='LENGTH',
+        description="Humanoid: how far behind the body the foot goes at the "
+                    "heel kick (its height is Foot Lift). 0 = just behind toe-off")
+    snap: FloatProperty(
+        update=_upd,
+        name="Snap", default=0.0, min=0.0, max=1.0, subtype='FACTOR',
+        description="Humanoid: hold your keyed poses for a beat and whip "
+                    "between them (cartoony). 0 = as keyed")
     reach: FloatProperty(
         update=_upd,
         name="Reach Time", default=2 / 18, min=0.02, max=0.4, subtype='FACTOR',
@@ -813,6 +836,7 @@ class ARANTOOLS_CycleProps(PropertyGroup):
     show_body: BoolProperty(name="Spine & Head", default=False)
     show_neck: BoolProperty(name="Neck", default=False)
     show_arms: BoolProperty(name="Arms", default=False)
+    show_timing: BoolProperty(name="Pose Timing", default=False)
 
 
 # ============================================================================
@@ -1165,10 +1189,21 @@ def _plan_foot(fr, p, L, fwd, width_dir):
     t_lift = Dc + p.lift_at * (1 - 0.5 * e) * swing
     back = (peel_head - base).dot(fwd)
     f_lift = back + (half - back) * 0.2
+    f_reach = half + p.reach_overshoot * p.contact_length
+    z_reach = p.lift_height * 0.25
+    if is_humanoid(p):
+        # the two stride poses of a rough cycle: heel kick behind, knee
+        # drive in front (0 = the default path above)
+        if p.kick_back > 1e-6:
+            f_lift = -p.kick_back
+        if p.front_reach > 1e-6:
+            f_reach = p.front_reach
+        if p.knee_drive > 1e-6:
+            z_reach = p.knee_drive
     keys.append((t_lift, base + fwd * f_lift + Vector((0, 0, p.lift_height)),
                  p.curl_angle, 'BEZIER'))
-    keys.append((L - Dr, base + fwd * (half + p.reach_overshoot * p.contact_length)
-                 + Vector((0, 0, p.lift_height * 0.25)), -p.reach_angle, 'BEZIER'))
+    keys.append((L - Dr, base + fwd * f_reach + Vector((0, 0, z_reach)),
+                 -p.reach_angle, 'BEZIER'))
     keys.append((float(L), planted(0.0), 0.0, 'LINEAR'))
     keys = _hold_up(keys, base.z, p)
     return _ground_clear(fr, keys, L, Dc, p)
@@ -1520,9 +1555,13 @@ def _original(action):
     measured here, never from keys the tool wrote: those already contain
     the bounce and the hip lowering, and measuring them again would make the
     hips sink a little more every time."""
-    lb = action.get(_LOOPBASE_KEY) if action is not None else None
-    if isinstance(lb, bpy.types.Action):
-        return lb             # Humanoid: the rough cycle, made to loop
+    if action is not None:
+        sb = action.get(_SNAPBASE_KEY)
+        if isinstance(sb, bpy.types.Action):
+            return sb         # Humanoid: the looping rough cycle, with Snap
+        lb = action.get(_LOOPBASE_KEY)
+        if isinstance(lb, bpy.types.Action):
+            return lb         # Humanoid: the rough cycle, made to loop
     return backup_of(action) or action
 
 
@@ -2255,6 +2294,8 @@ def key_character(context, ob):
         t0 = start + p.contact_start + k * L / 2
         plans.append((_plan_foot(fr, p, L, fwd, width_dir), t0))
 
+    if is_humanoid(p) and apply_snap(action, p.snap, L):
+        sync_authored(ob, action, p)
     # body first: the leg limit and the hip fit follow the hips' real tilt
     toe_on = p.toe_curl and not is_humanoid(p)
     toes = _key_toes(ob, action, p, start, L) if toe_on else 0
@@ -2599,7 +2640,11 @@ def _on_update_toggle(self, context):
             # First Update on an action the tool never touched: take the
             # settings from the animation, so the first write reproduces it
             # instead of applying whatever the panel happens to hold.
-            if act is not None and backup_of(act) is None and not act.get(_READ_MARK):
+            # (Humanoid: also after Restore Original, which has no looped base.)
+            fresh = act is not None and backup_of(act) is None and not act.get(_READ_MARK)
+            if act is not None and not fresh and is_humanoid(self):
+                fresh = not isinstance(act.get(_LOOPBASE_KEY), bpy.types.Action)
+            if fresh:
                 with suspended():
                     done = read_from_animation(context, ob)
                 print("Arantools Cycle: read before the first Update:", "; ".join(done))
@@ -3433,6 +3478,71 @@ def read_from_animation(context, ob):
 # ============================================================================
 
 _LOOPBASE_KEY = "arantools_cycle_loop_base"
+_SNAPBASE_KEY = "arantools_cycle_snap_base"
+_ARMPLAN_KEY = "arantools_cycle_armplan"
+
+
+def _moving(fc):
+    vals = [k.co.y for k in fc.keyframe_points]
+    return len(vals) > 1 and max(vals) - min(vals) > 1e-6
+
+
+def apply_snap(action, snap, L):
+    """Humanoid: rebuild the snap base from the loop base. Every key of the
+    rough cycle becomes a short hold (two keys with the same value), so the
+    poses are held and the moves between them get faster. 0 = a plain copy."""
+    lb = action.get(_LOOPBASE_KEY)
+    sb = action.get(_SNAPBASE_KEY)
+    if not (isinstance(lb, bpy.types.Action) and isinstance(sb, bpy.types.Action)):
+        return False
+    src = {(fc.data_path, fc.array_index): fc for fc in _iter_action_fcurves(lb)}
+    for dst in _iter_action_fcurves(sb):
+        fc = src.get((dst.data_path, dst.array_index))
+        if fc is None or not _moving(fc):
+            continue
+        if snap <= 1e-4:
+            mirror_anim._copy_curve(fc, dst, False)
+            _ensure_cycles(dst)
+            continue
+        ks = [(k.co.x, k.co.y) for k in fc.keyframe_points]
+        if abs(ks[-1][1] - ks[0][1]) < 1e-6 and abs((ks[-1][0] - ks[0][0]) - L) < 0.01:
+            ks = ks[:-1]                       # drop the closing copy
+        n = len(ks)
+        out = []
+        for i, (t, val) in enumerate(ks):
+            t_prev = ks[i - 1][0] if i > 0 else ks[-1][0] - L
+            t_next = ks[i + 1][0] if i < n - 1 else ks[0][0] + L
+            h = snap * 0.45 * min(t - t_prev, t_next - t)
+            out += [(t - h, val, 'BEZIER'), (t + h, val, 'BEZIER')]
+        out.append((out[0][0] + L, out[0][1], 'BEZIER'))
+        _write_keys(dst, out)
+    return True
+
+
+def sync_authored(ob, action, p):
+    """Humanoid: bring the (snapped) rough cycle into the working action for
+    everything the planner doesn't drive: feet, knee poles, toes and the
+    hips' position are left alone."""
+    sb = action.get(_SNAPBASE_KEY)
+    if not isinstance(sb, bpy.types.Action):
+        return
+    P = ob.pose.bones
+    skip = {p.foot_l, p.foot_r}
+    for n in (p.foot_l, p.foot_r):
+        pole = _arp_bone(ob, "c_leg_pole", n) if n in P else None
+        if pole is not None:
+            skip.add(pole.name)
+    for fc in _iter_action_fcurves(sb):
+        m = mirror_anim._PATH_RE.match(fc.data_path)
+        if not m or not _moving(fc):
+            continue
+        bone, prop = m.group(1), m.group(2)
+        if bone in skip or bone not in P or (bone == p.hip_bone and prop == 'location'):
+            continue
+        dst = _ensure_fcurve(ob, action, bone, prop, fc.array_index)
+        if dst is not None:
+            mirror_anim._copy_curve(fc, dst, False)
+            _ensure_cycles(dst)
 
 
 def fix_loops(action, start, L, bones=None):
@@ -3506,11 +3616,23 @@ def _read_humanoid(context, ob):
     lb.name = action.name + "_loop_base"
     lb.use_fake_user = True
     lb[_IS_BACKUP_KEY] = True
-    for k in (_BACKUP_KEY, _HIP_BASE_KEY, _CHAIN_BASE_KEY, _LOOPBASE_KEY):
+    for k in (_BACKUP_KEY, _HIP_BASE_KEY, _CHAIN_BASE_KEY, _LOOPBASE_KEY, _SNAPBASE_KEY):
         if k in lb.keys():
             del lb[k]
     r_, c_, a_ = fix_loops(lb, start, L)
     action[_LOOPBASE_KEY] = lb
+    old_sb = action.get(_SNAPBASE_KEY)
+    if isinstance(old_sb, bpy.types.Action):
+        try:
+            bpy.data.actions.remove(old_sb)
+        except Exception:
+            pass
+    sb = lb.copy()                          # the loop base with Snap applied
+    sb.name = action.name + "_snap_base"
+    sb.use_fake_user = True
+    sb[_IS_BACKUP_KEY] = True
+    action[_SNAPBASE_KEY] = sb
+    apply_snap(action, p.snap, L)
     fix_loops(action, start, L)
     if r_ or c_ or a_:
         done.append(f"made it loop ({c_} seam(s) closed, Cycles on {a_} curve(s))")
@@ -3543,23 +3665,28 @@ def _read_humanoid(context, ob):
             except ValueError:
                 pass
     arm = raw_ch.get('ARM', [])
-    arm_names = []
+    arm_names, fore_names = [], []
     if len(arm) >= 3:
         for n in (arm[-3], mirror_anim._mirror_name(arm[-3])):
             if n and n in P:
                 arm_names.append(n)
+        for n in (arm[-2], mirror_anim._mirror_name(arm[-2])):
+            if n and n in P:
+                fore_names.append(n)
     hip_pb = P.get(p.hip_bone)
     keep = scene.frame_current
-    S = {"head": {fr.name: [] for fr in feet}, "hipz": [], "arm": {n: [] for n in arm_names}}
+    S = {"head": {fr.name: [] for fr in feet}, "th": {fr.name: [] for fr in feet},
+         "hipz": [], "arm": {n: [] for n in arm_names + fore_names}}
     _assign_action(ob, lb)
     try:
         for f in range(start, start + L):
             scene.frame_set(f)
             for fr in feet:
                 S["head"][fr.name].append(fr.pb.head.copy())
+                S["th"][fr.name].append(fr.pb.rotation_euler[fr.pitch_index] * fr.pitch_sign)
             if hip_pb is not None:
                 S["hipz"].append(hip_pb.head.z)
-            for n in arm_names:
+            for n in arm_names + fore_names:
                 S["arm"][n].append((P[n].tail - P[n].head).normalized())
     finally:
         _assign_action(ob, action)
@@ -3572,31 +3699,61 @@ def _read_humanoid(context, ob):
         xs = [[(h - fr.h0).dot(fwd) - fr.center_shift for h in S["head"][fr.name]] for fr in feet]
         zs = [[max(0.0, h.z - fr.h0.z) for h in S["head"][fr.name]] for fr in feet]
         i_ext = max(range(L), key=lambda i: abs(xs[0][i] - xs[1][i]))
-        front = 0 if xs[0][i_ext] > xs[1][i_ext] else 1
-        back = 1 - front
         spread = abs(xs[0][i_ext] - xs[1][i_ext])
-        p.contact = 0.25
+        # Each foot's two stride poses: furthest forward (the knee drive,
+        # just before it lands) and furthest back (the heel kick, just
+        # after push-off). Averaged over both feet.
+        i_front = [max(range(L), key=lambda i: xs[k][i]) for k in (0, 1)]
+        i_back = [min(range(L), key=lambda i: xs[k][i]) for k in (0, 1)]
+
+        def avg(vals):
+            return sum(vals) / len(vals)
+        xf = avg([xs[k][i_front[k]] for k in (0, 1)])
+        zf = avg([zs[k][i_front[k]] for k in (0, 1)])
+        tf = avg([S["th"][feet[k].name][i_front[k]] for k in (0, 1)])
+        xb = avg([xs[k][i_back[k]] for k in (0, 1)])
+        zb = avg([zs[k][i_back[k]] for k in (0, 1)])
+        tb = avg([S["th"][feet[k].name][i_back[k]] for k in (0, 1)])
+        lim = math.radians(80)
+        # Timing. From a foot's front pose to its heel kick there are three
+        # moves: down to the ground, the slide back, the kick up. An even
+        # split keeps all three at about the same speed (a run: short
+        # ground time).
+        gap = (i_back[0] - i_front[0]) % L
+        if gap < 3:
+            gap = L / 2
+        third = gap / 3.0
+        p.contact = min(0.4, max(0.08, third / L))
         # a planted foot slides back much less than the feet are apart in
         # the air: about a third of the spread, kept within the leg
         p.contact_length = min(max(spread * 0.35, 0.15 * R), 0.55 * R)
-        p.lift_height = min(max(zs[back][i_ext], zs[front][i_ext] * 0.5, 0.12 * R), 0.45 * R)
-        p.lift_at = 0.45
+        p.front_reach = max(0.0, xf)
+        p.knee_drive = zf
+        p.kick_back = max(0.0, -xb)
+        p.lift_height = max(zb, 0.05 * R)                  # heel kick height
+        p.reach_angle = max(-lim, min(lim, -tf))           # foot angle at the knee drive
+        p.curl_angle = max(-lim, min(lim, tb))             # foot angle at the heel kick
         p.toe_off_angle = math.radians(30)
-        p.curl_angle = math.radians(60)
-        p.reach_angle = math.radians(15)
         p.contact_offset = 0.0
         p.step_width = 0.0
         p.center_pull = 0.0
         p.hold_up = 0.0
         p.foot_ease = 0.0
-        # the left foot lands around where you keyed it lowest
-        low = min(zs[0])
-        lows = [i for i in range(L) if zs[0][i] - low < 0.01 * R]
-        i_low = lows[len(lows) // 2]
-        p.land_at = ((i_low - p.contact_frames / 2) % L) / L
-        done.append(f"stride at frame {start + i_ext}: step {p.contact_length * 100:.0f} cm, "
-                    f"lift {p.lift_height * 100:.0f} cm; left foot down around frame "
-                    f"{start + i_low}")
+        # Timing: a foot swings forward through the air, lands a few frames
+        # after its front pose and slides back on the ground. (A rough cycle
+        # often has the ground key between back and front: the wrong way.)
+        Dc = p.contact_frames
+        p.reach = min(0.4, max(0.02, third / max(L - Dc, 1.0)))
+        Dr = min(p.reach_frames, (L - Dc) * 0.45)
+        land_left = (i_front[0] + Dr) % L
+        p.land_at = land_left / L
+        t_lift = (i_back[0] - land_left) % L               # the heel kick pose on its frame
+        p.lift_at = min(0.9, max(0.05, (t_lift - Dc) / max(L - Dc - Dr, 1e-6)))
+        done.append(f"stride poses: knee drive at frame {start + i_front[0]} "
+                    f"({p.front_reach * 100:.0f} cm ahead, {p.knee_drive * 100:.0f} cm up), "
+                    f"heel kick at frame {start + i_back[0]} ({p.kick_back * 100:.0f} cm back, "
+                    f"{p.lift_height * 100:.0f} cm up); step {p.contact_length * 100:.0f} cm; "
+                    f"left foot lands frame {start + land_left:.0f}")
 
         # 5. hips: your bounce if you keyed one, else a run bounce for this leg
         p.bounce = True
@@ -3632,12 +3789,35 @@ def _read_humanoid(context, ob):
         # 6. arms keep your keys; the Arm settings add on top (start at 0),
         #    timed to your own swing
         if len(arm_names) == 2:
+            def fang(d):
+                return math.atan2(d.dot(fwd), -d.z)       # + = forward of straight down
             aL = S["arm"][arm_names[0]][i_ext]
             aR = S["arm"][arm_names[1]][i_ext]
-            angL = math.atan2(aL.dot(fwd), -aL.z)
-            angR = math.atan2(aR.dot(fwd), -aR.z)
+            angL, angR = fang(aL), fang(aR)
             t_back_left = (start + i_ext) if angL < angR else (start + i_ext + L / 2)
             p.arm_timing = _wrap((t_back_left - (start + p.contact_start)) / L, 1.0)
+            plan = {"back": min(angL, angR), "front": max(angL, angR),
+                    "bend_back": 0.3, "bend_front": 1.2}
+            # seen from the front: how far out each arm is (+ = away from the body)
+            side = fwd.cross(Vector((0.0, 0.0, 1.0)))
+            sL = ob.data.bones[arm_names[0]].head_local.dot(side)
+            sgn = 1.0 if sL >= 0 else -1.0
+
+            def oang(d, k):
+                return math.atan2(k * d.dot(side), -d.z)
+            left_back = angL < angR
+            oL, oR = oang(aL, sgn), oang(aR, -sgn)
+            plan["out_back"], plan["out_front"] = (oL, oR) if left_back else (oR, oL)
+            plan["shoulder_w"] = abs(sL)
+            if len(fore_names) == 2:
+                fL = S["arm"][fore_names[0]][i_ext]
+                fR = S["arm"][fore_names[1]][i_ext]
+                bL = aL.angle(fL, 0.0)
+                bR = aR.angle(fR, 0.0)
+                plan["bend_back"], plan["bend_front"] = (bL, bR) if left_back else (bR, bL)
+                gL, gR = oang(fL, sgn), oang(fR, -sgn)
+                plan["fout_back"], plan["fout_front"] = (gL, gR) if left_back else (gR, gL)
+            ob[_ARMPLAN_KEY] = plan
             done.append(f"arms: your swing kept ({math.degrees(abs(angL - angR)):.0f}° apart "
                         "at the stride)")
     p.arm_swing = 0.0

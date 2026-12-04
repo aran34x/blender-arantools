@@ -161,6 +161,11 @@ def draw_feet_air(c, context, p, ob):
     c.separator()
     _p(c, p, "lift_height", context)
     _p(c, p, "lift_at", context, slider=True)
+    if ct.is_humanoid(p):
+        c.separator()
+        _p(c, p, "kick_back", context)
+        _p(c, p, "knee_drive", context)
+        _p(c, p, "front_reach", context)
 
 
 def draw_feet_heel(c, context, p, ob):
@@ -242,6 +247,11 @@ def draw_arms(c, context, p, ob):
     _p(c, p, "arm_lag", context, slider=True)
     _p(c, p, "hand_flop", context)
     _p(c, p, "arms_out", context)
+
+
+def draw_timing(c, context, p, ob):
+    _p(c, p, "snap", context, slider=True)
+    c.label(text="Holds your keyed poses, then whips to the next.", icon='INFO')
 
 
 def draw_tail(c, context, p, ob):
@@ -349,7 +359,7 @@ def draw_check(c, context, p, ob):
 SECTIONS = [
     ("feet", "Feet", 'CON_FLOOR', draw_feet,
      {"land_at", "contact", "contact_length", "center_pull", "hold_up", "foot_ease",
-      "lift_height", "lift_at",
+      "lift_height", "lift_at", "kick_back", "knee_drive", "front_reach",
       "toe_off", "toe_off_angle", "curl_angle", "reach_angle", "reach",
       "reach_overshoot", "contact_offset", "step_width"}, False),
     ("hips", "Hips", 'ORIENTATION_GIMBAL', draw_hips,
@@ -363,6 +373,7 @@ SECTIONS = [
     ("arms", "Arms", 'VIEW_PAN', draw_arms,
      {"arm_swing", "arm_timing", "elbow_bend", "elbow_pump", "arm_lag", "hand_flop",
       "arms_out"}, True),
+    ("timing", "Pose Timing", 'IPO_CONSTANT', draw_timing, {"snap"}, True),
     ("tail", "Tail", 'GP_SELECT_STROKES', draw_tail,
      {"tail_lift", "tail_swing", "tail_timing", "tail_lag", "tail_boost"}, True),
     ("toes", "Toes (Fold & Open)", 'HAND', draw_toes,
@@ -378,7 +389,7 @@ SECTIONS = [
 # ---------------------------------------------------------------------------
 
 # sections that belong to one creature type only
-_ONLY = {"arms": {'HUMAN'}, "neck": {'BIRD'}, "toes": {'BIRD'}}
+_ONLY = {"arms": {'HUMAN'}, "timing": {'HUMAN'}, "neck": {'BIRD'}, "toes": {'BIRD'}}
 
 
 def section_allowed(sid, p):
@@ -387,7 +398,7 @@ def section_allowed(sid, p):
 
 
 _SHOW = {"feet": "show_intent", "hips": "show_hips", "ik": "show_ik", "spine": "show_body",
-         "neck": "show_neck", "tail": "show_tail", "toes": "show_toes", "arms": "show_arms",
+         "neck": "show_neck", "tail": "show_tail", "toes": "show_toes", "arms": "show_arms", "timing": "show_timing",
          "setup": "show_apply", "manual": "show_swing", "check": "show_check"}
 
 
@@ -419,7 +430,8 @@ _WINDOW_CARDS = [
     ("feet_contact", "Feet: On the Ground", 'CON_FLOOR', draw_feet_contact,
      {"land_at", "contact", "contact_length", "center_pull"}),
     ("feet_air", "Feet: In the Air", 'CON_FLOOR', draw_feet_air,
-     {"hold_up", "foot_ease", "lift_height", "lift_at"}),
+     {"hold_up", "foot_ease", "lift_height", "lift_at", "kick_back", "knee_drive",
+      "front_reach"}),
     ("feet_heel", "Feet: Heel & Toe Angles", 'CON_FLOOR', draw_feet_heel,
      {"toe_off", "toe_off_angle", "curl_angle", "reach_angle"}),
     ("feet_reach", "Feet: Reach & Placement", 'CON_FLOOR', draw_feet_reach,

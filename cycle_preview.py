@@ -126,6 +126,55 @@ def intention(p, L, fig):
     return foot_at, hip_z, foot
 
 
+def arm_plan(p, rig):
+    """The arm swing the Plan draws (Humanoid): the poses Read measured in
+    your cycle, or a plain run swing. None when arms don't apply."""
+    if not ct.is_humanoid(p):
+        return None
+    plan = {"back": -0.6, "front": 0.7, "bend_back": 0.4, "bend_front": 1.3,
+            "out_back": 0.2, "out_front": 0.1, "fout_back": 0.1, "fout_front": -0.4,
+            "shoulder_w": 0.0}
+    stored = rig.get(ct._ARMPLAN_KEY) if rig is not None else None
+    if stored is not None:
+        try:
+            plan.update({k: float(stored[k]) for k in plan if k in stored})
+        except (TypeError, ValueError, KeyError):
+            pass
+    return plan
+
+
+def arm_chain(p, L, t, plan, phase, seg, front=False):
+    """Shoulder-relative elbow and hand (x forward, y up) at time t from
+    the left landing. phase 0 = left arm, L / 2 = right. Your swing plus
+    the Arm settings, the same sign rules as the keys. front=True: seen
+    from the front instead (x = away from the body, y up)."""
+    w = 2.0 * math.pi / L
+    t0 = p.arm_timing * L + phase                 # this arm is back-most
+    c = math.cos(w * (t - t0))
+    k = (1.0 - c) / 2.0                           # 0 back .. 1 front
+    up = plan["back"] + (plan["front"] - plan["back"]) * k - p.arm_swing * c
+    bend = (plan["bend_back"] + (plan["bend_front"] - plan["bend_back"]) * k
+            + p.elbow_bend + p.elbow_pump * math.cos(w * (t - t0 - p.arm_lag * L)))
+    bend = max(0.0, bend)
+    elbow = seg * Vector((math.sin(up), -math.cos(up)))
+    hand = elbow + seg * Vector((math.sin(up + bend), -math.cos(up + bend)))
+    if not front:
+        return elbow, hand
+
+    def seen(a_fwd, a_out):
+        """A bone with these side-view / front-view angles, seen from the
+        front: (outward, up)."""
+        ta = max(-20.0, min(20.0, math.tan(a_fwd)))
+        tb = max(-20.0, min(20.0, math.tan(a_out)))
+        v = Vector((ta, tb, -1.0)) * (1.0 if math.cos(a_fwd) >= 0 else -1.0)
+        v.normalize()
+        return seg * Vector((v.y, v.z))
+    o_up = plan["out_back"] + (plan["out_front"] - plan["out_back"]) * k + p.arms_out
+    o_fo = plan["fout_back"] + (plan["fout_front"] - plan["fout_back"]) * k + p.arms_out
+    e = seen(up, o_up)
+    return e, e + seen(up + bend, o_fo)
+
+
 def body_chain(p, L, t, n, kind, n_neck=2, seg=0.05, spine_deg=40.0):
     """2D points (x forward, z up) of a nominal spine or tail at time t
     (from the left landing), starting at the hip (0, 0). Uses the same
@@ -291,7 +340,8 @@ def _draw_panel(context, scene, p, region, s=None, x0=None, y0=None, bg=0.72):
     _text(x0 + 8 * s, y + 4 * s, "Plan", 11 * s)
     _text(x0 + 44 * s, y + 4 * s, "(what Update writes)", 9 * s, _DIM)
     _text(x1 - 112 * s, y + 4 * s, ct.speed_text(p, fps), 10 * s, _DIM)
-    fbox = (x1 - 70 * s, y - hA, x1 - 6 * s, y)          # front view
+    f_w = (104 if ct.is_humanoid(p) else 70) * s           # arms need room
+    fbox = (x1 - f_w, y - hA, x1 - 6 * s, y)             # front view
     box = (x0 + 6 * s, y - hA, fbox[0] - 4 * s, y)
     fig = figure(p, rig)
     foot_at, hip_z, nom = intention(p, L, fig)
@@ -330,10 +380,22 @@ def _draw_panel(context, scene, p, region, s=None, x0=None, y0=None, bg=0.72):
         pts = [m(q.x, q.z) for q in (hip, knee, ankle, base, tip)]
         _lines(pts, col, 3 * s, region)
     t_body = t_now - p.contact_start
+    aplan = arm_plan(p, rig)
+    arm_front = None                    # (shoulder height, arm bone length)
     for kind, n, col in (('TAIL', n_tl, _TAIL), ('SPINE', n_sp, _SPINE)):
         if not n:
             continue
         pts = body_chain(p, L, t_body, n, kind, n_nk, seg, sdeg)
+        if kind == 'SPINE' and aplan is not None and len(pts) > 1:
+            # arms hang from the top of the spine, below the neck; the far
+            # (right) arm first so the near one is drawn over the body
+            sh = pts[max(1, len(pts) - 1 - min(n_nk, len(pts) - 2))]
+            a_seg = (len(pts) - 1) * seg * 0.42
+            arm_front = (hip.z + sh.y, a_seg)
+            for phase, acol in ((L / 2, _RED), (0.0, _BLUE)):
+                e, h = arm_chain(p, L, t_body, aplan, phase, a_seg)
+                _lines([m(hip.x + q.x, hip.z + q.y) for q in (sh, sh + e, sh + h)],
+                       acol, 2.2 * s, region)
         _lines([m(hip.x + q.x, hip.z + q.y) for q in pts], col, 2.5 * s, region)
     _dot(hx, hy, 3.5 * s, _TEXT)
 
@@ -342,8 +404,14 @@ def _draw_panel(context, scene, p, region, s=None, x0=None, y0=None, bg=0.72):
     _text(fbox[0] + 3 * s, fbox[3] - 11 * s, "front", 8 * s, _DIM)
     fw_ = max(0.0, fig['foot_w'] * (1 - p.center_pull) + p.step_width)
     span = max(fig['hip_w'], fig['foot_w'], fw_) * 1.6
+    f_top = hip.z + 0.02
+    if arm_front is not None:           # room for the arms (Humanoid)
+        sh_z, a_seg = arm_front
+        sh_w = aplan["shoulder_w"] or fig['hip_w'] * 1.6
+        span = max(span, sh_w + a_seg * 1.3)
+        f_top = sh_z + a_seg * 0.5
     mf = _Map((fbox[0], fbox[1], fbox[2], fbox[3] - 12 * s), [-span, span],
-              [0.0, hip.z + 0.02], 4 * s)
+              [0.0, f_top], 4 * s)
     _lines([mf(-span, 0.0), mf(span, 0.0)], _GRID, 1.2 * s, region)
     for side, phase, col in ((-1, L / 2, _RED), (1, 0.0, _BLUE)):
         ankle, base, tip = foot_at.toes(t_now - p.contact_start - phase)
@@ -352,6 +420,13 @@ def _draw_panel(context, scene, p, region, s=None, x0=None, y0=None, bg=0.72):
         tpt = mf(side * fw_, min(base.z, tip.z))
         _lines([hpt, apt, tpt], col, 2.5 * s, region)
     _lines([mf(-fig['hip_w'], hip.z), mf(fig['hip_w'], hip.z)], _TEXT, 2 * s, region)
+    if arm_front is not None:
+        _lines([mf(0.0, hip.z), mf(0.0, sh_z)], _SPINE, 2 * s, region)
+        _lines([mf(-sh_w, sh_z), mf(sh_w, sh_z)], _TEXT, 2 * s, region)
+        for side, phase, col in ((-1, L / 2, _RED), (1, 0.0, _BLUE)):
+            e, h = arm_chain(p, L, t_body, aplan, phase, a_seg, front=True)
+            _lines([mf(side * sh_w, sh_z), mf(side * (sh_w + e.x), sh_z + e.y),
+                    mf(side * (sh_w + h.x), sh_z + h.y)], col, 2.2 * s, region)
 
     # ---------------- contact bar ----------------------------------------
     y = box[1] - 4 * s
