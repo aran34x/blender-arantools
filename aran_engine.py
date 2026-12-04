@@ -192,6 +192,167 @@ def _exported_objects(scene):
     return kept
 
 
+# ---------------------------------------------------------------------------
+# Rigged characters
+# ---------------------------------------------------------------------------
+
+_GENERIC_RIG_NAMES = {"rig", "armature", "root", "skeleton", "metarig"}
+
+
+def _sendable(obj, kept):
+    return (obj.library is None and obj in kept and not obj.aran_exclude
+            and obj.aran_export_mode != 'NONE')
+
+
+def _deformed_by(obj, armature):
+    """The mesh is skinned to this armature (an Armature modifier, or armature parenting)."""
+    if any(m.type == 'ARMATURE' and m.object == armature for m in obj.modifiers):
+        return True
+    return obj.parent == armature and obj.parent_type == 'ARMATURE'
+
+
+def rig_units(scene, kept=None):
+    """The rigged characters of the scene: [(armature, [skinned mesh objects], name)].
+
+    A character is an armature and the meshes it deforms. It goes to the engine as one
+    Skeletal Mesh with its Skeleton and Animations, never as static meshes."""
+    kept = _exported_objects(scene) if kept is None else kept
+    stem = os.path.splitext(os.path.basename(bpy.data.filepath))[0] or "Character"
+    found = []
+    for armature in scene.objects:
+        if armature.type != 'ARMATURE' or not _sendable(armature, kept):
+            continue
+        meshes = [
+            o for o in scene.objects
+            if o.type == 'MESH' and _sendable(o, kept) and len(o.data.polygons) > 0
+            and _deformed_by(o, armature)
+        ]
+        if meshes:
+            found.append((armature, meshes))
+    units = []
+    used = set()
+    for armature, meshes in found:
+        # Named after the character, not after the rig object ("rig", "Armature").
+        name = armature.name
+        if name.lower().split(".")[0] in _GENERIC_RIG_NAMES:
+            name = meshes[0].name if len(meshes) == 1 else stem
+        if name.lower().split(".")[0] in _GENERIC_RIG_NAMES or name in used:
+            name = "%s_%s" % (stem, armature.name)
+        used.add(name)
+        units.append((armature, meshes, name))
+    return units
+
+
+def rig_helper_names(scene):
+    """Objects that only exist to draw a rig: the custom shapes of its bones."""
+    names = set()
+    for obj in scene.objects:
+        if obj.type != 'ARMATURE' or obj.pose is None:
+            continue
+        for bone in obj.pose.bones:
+            if bone.custom_shape is not None:
+                names.add(bone.custom_shape.name)
+    return names
+
+
+def _gltf_options(**wanted):
+    """Only the options this Blender's glTF exporter knows (their names change over versions)."""
+    known = bpy.ops.export_scene.gltf.get_rna_type().properties.keys()
+    return {key: value for key, value in wanted.items() if key in known}
+
+
+def export_rig(context, armature, meshes, path):
+    """Writes one rigged character to `path` as GLB: its deform bones only (control and
+    mechanism bones, their constraints and drivers are baked into them), the skinned meshes,
+    and every action as a sampled animation. Selection and visibility are put back."""
+    view = context.view_layer
+    if context.mode != 'OBJECT' and view.objects.active is not None:
+        bpy.ops.object.mode_set(mode='OBJECT')
+    active = view.objects.active
+    selected = [o for o in view.objects if o.select_get()]
+    shown = []
+    try:
+        for obj in selected:
+            obj.select_set(False)
+        for obj in [armature] + list(meshes):
+            if obj.hide_get():
+                obj.hide_set(False)
+                shown.append(obj)
+            obj.select_set(True)
+        view.objects.active = armature
+        keys = any(o.data.shape_keys is not None for o in meshes)
+        bpy.ops.export_scene.gltf(**_gltf_options(
+            filepath=path,
+            export_format='GLB',
+            use_selection=True,
+            export_yup=True,
+            # Modifiers as seen (the Armature one stays live). Shape keys cannot survive that.
+            export_apply=not keys,
+            export_skins=True,
+            export_def_bones=True,
+            export_morph=keys,
+            export_animations=True,
+            export_animation_mode='ACTIONS',
+            export_force_sampling=True,
+            export_bake_animation=False,
+            export_anim_single_armature=True,
+            export_reset_pose_bones=True,
+            export_optimize_animation_size=True,
+            export_optimize_animation_keep_anim_armature=True,
+            export_rest_position_armature=True,
+            export_current_frame=False,
+            export_materials='EXPORT',
+            export_image_format='AUTO',
+            export_texcoords=True,
+            export_normals=True,
+            export_tangents=False,
+            export_cameras=False,
+            export_lights=False,
+            export_extras=False,
+            check_existing=False,
+        ))
+    finally:
+        for obj in view.objects:
+            try:
+                obj.select_set(obj in selected)
+            except RuntimeError:
+                pass
+        for obj in shown:
+            obj.hide_set(True)
+        view.objects.active = active
+    return path
+
+
+def write_rig_files(context, folder):
+    """Exports every rigged character of the scene into `folder`. Returns (rigs, skip):
+    `rigs` for the engine ({name, uid, file, meshes, armature}) and `skip`, the names of the
+    objects that must not arrive as static meshes (the skinned meshes and the bone shapes)."""
+    scene = context.scene
+    rigs = []
+    skip = set(rig_helper_names(scene))
+    for armature, meshes, name in rig_units(scene):
+        safe = "".join(c if c.isalnum() or c in "-_" else "_" for c in name) or "Character"
+        path = os.path.join(folder, safe + ".glb")
+        started = time.monotonic()
+        try:
+            export_rig(context, armature, meshes, path)
+        except Exception as error:
+            print("[AranTools] could not export the character %s: %s" % (name, error))
+            continue
+        if not os.path.isfile(path):
+            continue
+        print("[AranTools] Aran Engine: character %s written in %.1f s" % (name, time.monotonic() - started))
+        rigs.append({
+            "name": name,
+            "uid": armature.aran_id,
+            "file": path,
+            "armature": armature.name,
+            "meshes": [m.name for m in meshes],
+        })
+        skip.update(m.name for m in meshes)
+    return rigs, sorted(skip)
+
+
 def export_copy_path():
     """A fresh path for the copy to send: <temp>/aran_engine/<stem>/<n>/<stem>.blend.
 
@@ -529,6 +690,19 @@ def send_summary(result, seconds=None):
         parts.append(_plural(landscapes - calm, "landscape rebuilt", "landscapes rebuilt"))
     if calm:
         parts.append("landscape unchanged" if landscapes == 1 else _plural(calm, "landscape unchanged", "landscapes unchanged"))
+    characters = result.get("characters") or {}
+    if characters.get("added"):
+        parts.append(_plural(characters["added"], "new character", "new characters"))
+    if characters.get("updated"):
+        parts.append(_plural(characters["updated"], "character updated", "characters updated"))
+    if characters.get("animations"):
+        parts.append(_plural(characters["animations"], "animation", "animations"))
+    if not result.get("level") and characters:
+        # A file of characters only: no level was made.
+        head = "Sent " + ", ".join(characters.get("names") or [])
+        if seconds is not None:
+            head += " in %.1f s" % seconds
+        return head + ": " + ", ".join(parts)
     if not parts:
         parts.append("%d placed" % result.get("placed", 0))
     head = "%s %s" % ("Made level" if result.get("created") else "Updated", result.get("level", ""))
@@ -537,11 +711,15 @@ def send_summary(result, seconds=None):
     return head + ": " + ", ".join(parts)
 
 
-def _send(path, read_path, scene, prints=None, started=None):
+def _send(path, read_path, scene, prints=None, started=None, rigs=None, skip=None):
     try:
         op = {"op": "syncBlend", "path": path, "readPath": read_path, "scene": scene}
         if prints:
             op["prints"] = prints
+        if rigs:
+            op["rigs"] = rigs
+        if skip:
+            op["skip"] = skip
         results = _run_job([op], 900.0)
         result = results[0] if results else {}
         _focus_engine(result.get("window", ""))
@@ -576,7 +754,9 @@ class ARANTOOLS_OT_engine_send(bpy.types.Operator):
     bl_description = (
         "Send this scene to the running Aran Engine: its exported objects become Static Meshes "
         "and a level laid out exactly as here (collections set to Landscape become voxel "
-        "landscapes). The first time it makes a folder named after the "
+        "landscapes). A rigged character (an armature and the meshes it deforms) becomes a "
+        "Skeletal Mesh with its Skeleton and one Animation per action: only its deform bones "
+        "are sent, with the rig's controls baked in. The first time it makes a folder named after the "
         "file in the folder open in the Content Browser; after that it updates the level and "
         "its meshes in place"
     )
@@ -602,13 +782,19 @@ class ARANTOOLS_OT_engine_send(bpy.types.Operator):
             self.report({'ERROR'}, "Could not write the copy to send: %s" % error)
             return {'CANCELLED'}
         print("[AranTools] Aran Engine: copy written in %.1f s" % (time.monotonic() - started))
+        # Rigged characters travel as files of their own, beside the copy.
+        try:
+            rigs, skip = write_rig_files(context, os.path.dirname(read_path))
+        except Exception as error:
+            self.report({'ERROR'}, "Could not export the rigged characters: %s" % error)
+            return {'CANCELLED'}
         _state["busy"] = True
         _state["message"] = "Sending…"
         _state["error"] = False
         _start_pump()
         threading.Thread(
             target=_send,
-            args=(bpy.data.filepath, read_path, context.scene.name, prints, started),
+            args=(bpy.data.filepath, read_path, context.scene.name, prints, started, rigs, skip),
             daemon=True,
         ).start()
         return {'FINISHED'}

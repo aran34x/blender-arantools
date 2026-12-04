@@ -1520,6 +1520,9 @@ def _original(action):
     measured here, never from keys the tool wrote: those already contain
     the bounce and the hip lowering, and measuring them again would make the
     hips sink a little more every time."""
+    lb = action.get(_LOOPBASE_KEY) if action is not None else None
+    if isinstance(lb, bpy.types.Action):
+        return lb             # Humanoid: the rough cycle, made to loop
     return backup_of(action) or action
 
 
@@ -2928,9 +2931,10 @@ def _restore_rotation(ob, action, bone, props=None):
     """Put a bone's curves (rotation, or the given props) back to the
     original animation (the backup). Used when a motion is turned off or
     down to 0, so the tool's old keys don't stay behind."""
-    src = backup_of(action)
-    if src is None or bone not in ob.pose.bones:
+    if backup_of(action) is None or bone not in ob.pose.bones:
         return
+    # Humanoid: the looping copy of the rough cycle; Bird: the backup itself
+    src = _original(action)
     pb = ob.pose.bones[bone]
     for prop in (props or [_rot_prop(pb)]):
         _restore_prop(ob, action, src, bone, prop)
@@ -3215,6 +3219,8 @@ def _planted_run(zs, tol, along=None):
 def read_from_animation(context, ob):
     """Measure the active action and write the Cycle settings. Returns a
     list of what was read."""
+    if is_humanoid(context.scene.arantools_cycle):
+        return _read_humanoid(context, ob)       # rough cycles; Bird below is unchanged
     scene = context.scene
     p = scene.arantools_cycle
     start, L = loop_range(scene)
@@ -3423,105 +3429,112 @@ def read_from_animation(context, ob):
 
 
 # ============================================================================
-# Cycle from a single pose
+# Humanoid: Read from a rough, broken cycle
 # ============================================================================
 
-def _nonrest(chans):
-    for prop, vals in chans.items():
-        d = _DEFAULTS.get(prop)
-        if d and any(abs(v - dv) > 1e-4 for v, dv in zip(vals, d)):
-            return True
-    return False
+_LOOPBASE_KEY = "arantools_cycle_loop_base"
 
 
-def cycle_from_pose(context, ob):
-    """Build a whole cycle from the pose on the current frame.
+def fix_loops(action, start, L, bones=None):
+    """Make every moving curve of `action` loop over L frames: add Cycles,
+    stretch/squash the keys to a whole number of repeats, set the last key
+    equal to the first. Returns (rescaled, closed, added)."""
+    rescaled = closed = added = 0
+    for fc in _iter_action_fcurves(action):
+        m = mirror_anim._PATH_RE.match(fc.data_path)
+        if bones is not None and (not m or m.group(1) not in bones):
+            continue
+        kp = fc.keyframe_points
+        if len(kp) < 2:
+            continue
+        vals = [k.co.y for k in kp]
+        if max(vals) - min(vals) < 1e-5:
+            continue
+        if not _has_cycles(fc):
+            fc.modifiers.new('CYCLES')
+            added += 1
+        first = kp[0].co.x
+        per = kp[-1].co.x - first
+        if per > 1e-6:
+            n = max(1, round(L / per))
+            target = L / n
+            if abs(per - target) > 0.01:
+                sc_ = target / per
+                for k in kp:
+                    for pt in (k.co, k.handle_left, k.handle_right):
+                        pt.x = first + (pt.x - first) * sc_
+                rescaled += 1
+        dv = kp[0].co.y - kp[-1].co.y
+        if abs(dv) > 1e-6:
+            last = kp[-1]
+            last.co.y += dv
+            last.handle_left.y += dv
+            last.handle_right.y += dv
+            closed += 1
+        fc.update()
+    return rescaled, closed, added
 
-    A run is symmetric, so one stride pose is enough: every posed bone
-    (except the feet, knee poles and hip position, which the planner
-    drives) swings pose -> mirrored pose half a loop later -> pose. That
-    swing becomes the new "original" the tool builds on, the gait settings
-    are measured from the pose, and the feet and hips are then planned.
-    Returns a list of what was set."""
+
+def _read_humanoid(context, ob):
+    """Humanoid Read from Animation: make sense of a rough, broken cycle.
+
+    The upper body stays as keyed (only made to loop, in a working copy:
+    the untouched rough keys remain the Restore Original backup). The stride
+    is measured where the feet are furthest apart, each foot lands where it
+    was keyed lowest, and the hips get the keyed bounce or a run bounce
+    scaled to the legs. Returns a list of what was read."""
+    from .animation import _assign_action
     scene = context.scene
     p = scene.arantools_cycle
     start, L = loop_range(scene)
-    f_pose = scene.frame_current
-    P = ob.pose.bones
     fwd = _FORWARD[p.forward]
+    P = ob.pose.bones
+    action = _action(ob)
     done = []
 
-    managed = {p.foot_l, p.foot_r}
-    for n in (p.foot_l, p.foot_r):
-        pole = _arp_bone(ob, "c_leg_pole", n) if n in P else None
-        if pole is not None:
-            managed.add(pole.name)
-    for n in _toe_bones(ob, toe_poses(ob)):
-        managed.add(n)
-        m = mirror_anim._mirror_name(n)
-        if m:
-            managed.add(m)
-
-    # arm directions on the pose, read before anything is keyed
-    arm_dirs = {}
-    for b in _guess_chain(ob, 'ARM') + [x for x in chains(ob).get('ARM', [])]:
-        for n in (b, mirror_anim._mirror_name(b)):
-            if n and n in P and n not in arm_dirs:
-                arm_dirs[n] = (P[n].tail - P[n].head).normalized()
-
-    # the pose, read from what is on screen now
-    action = _action(ob, create=True)
-    keyed = {m.group(1) for fc in _iter_action_fcurves(action)
-             for m in [mirror_anim._PATH_RE.match(fc.data_path)] if m}
-    A = {pb.name: _bone_channels(pb) for pb in P}
-    posed = set()
-    for name, ch in A.items():
-        if name in managed:
-            continue
-        if not (name.startswith("c_") or name in keyed):
-            continue
-        m = mirror_anim._mirror_name(name) or name
-        if _nonrest(ch) or (m in A and _nonrest(A[m])):
-            posed.add(name)
-
-    # pose -> mirror -> pose on every posed bone
-    t0 = float(f_pose)
-    for name in sorted(posed):
-        m = mirror_anim._mirror_name(name)
-        src = A[m] if m and m in A else A[name]
-        for prop, vals in A[name].items():
-            if name == p.hip_bone and prop == 'location':
-                continue                          # the hips are planned
-            flip = mirror_anim._FLIP.get(prop, ())
-            mir = src.get(prop, vals)
-            for i, a in enumerate(vals):
-                b = -mir[i] if i in flip else mir[i]
-                fc = _ensure_fcurve(ob, action, name, prop, i)
-                if fc is not None:
-                    _write_keys(fc, [(t0, a, 'BEZIER'), (t0 + L / 2, b, 'BEZIER'),
-                                     (t0 + L, a, 'BEZIER')])
-    done.append(f"{len(posed)} bones swing pose > mirror")
-
-    # that swing is the new original: backup, bases and centring follow it
-    old = backup_of(action)
-    nb = action.copy()
-    nb.name = action.name + "_pose_base"
-    nb.use_fake_user = True
-    nb[_IS_BACKUP_KEY] = True
-    for k in (_BACKUP_KEY, _HIP_BASE_KEY, _CHAIN_BASE_KEY):
-        if k in nb.keys():
-            del nb[k]
-    action[_BACKUP_KEY] = nb
+    # 1. the untouched rough keys stay as the backup; a looping copy of them
+    #    is what the tool builds on (hip base, body bases, centring)
+    _backup(action)
+    raw = backup_of(action) or action
+    old_lb = action.get(_LOOPBASE_KEY)
+    if isinstance(old_lb, bpy.types.Action):
+        try:
+            bpy.data.actions.remove(old_lb)
+        except Exception:
+            pass
+    lb = raw.copy()
+    lb.name = action.name + "_loop_base"
+    lb.use_fake_user = True
+    lb[_IS_BACKUP_KEY] = True
+    for k in (_BACKUP_KEY, _HIP_BASE_KEY, _CHAIN_BASE_KEY, _LOOPBASE_KEY):
+        if k in lb.keys():
+            del lb[k]
+    r_, c_, a_ = fix_loops(lb, start, L)
+    action[_LOOPBASE_KEY] = lb
+    fix_loops(action, start, L)
+    if r_ or c_ or a_:
+        done.append(f"made it loop ({c_} seam(s) closed, Cycles on {a_} curve(s))")
     for k in (_HIP_BASE_KEY, _CHAIN_BASE_KEY):
         if k in action.keys():
             del action[k]
     if _GEO_KEY in ob.keys():
         del ob[_GEO_KEY]
-    action[_READ_MARK] = True
-    if old is not None and old.name.endswith("_before_cycle"):
-        done.append(f"your previous keys stay in '{old.name}'")
 
-    # gait settings from the pose
+    # 2. bone chains for this type (the ones you set are kept)
+    raw_ch = chains(ob)
+    for k in ('SPINE', 'TAIL', 'NECK', 'ARM'):
+        raw_ch[k + "_OFF"] = sorted(chain_off(ob, k))
+    assigned = []
+    for k in ('SPINE', 'TAIL', 'ARM'):
+        if not raw_ch[k]:
+            raw_ch[k] = _guess_chain(ob, k)
+        if raw_ch[k]:
+            assigned.append(f"{k.lower()} {len(raw_ch[k])}")
+    ob[_CHAINS_KEY] = raw_ch
+    if assigned:
+        done.append("bones: " + ", ".join(assigned))
+
+    # 3. sample the rough cycle itself (not keys the tool wrote)
     feet = []
     for n in (p.foot_l, p.foot_r):
         if n in P:
@@ -3529,29 +3542,45 @@ def cycle_from_pose(context, ob):
                 feet.append(_FootRig(ob, n, fwd))
             except ValueError:
                 pass
+    arm = raw_ch.get('ARM', [])
+    arm_names = []
+    if len(arm) >= 3:
+        for n in (arm[-3], mirror_anim._mirror_name(arm[-3])):
+            if n and n in P:
+                arm_names.append(n)
+    hip_pb = P.get(p.hip_bone)
+    keep = scene.frame_current
+    S = {"head": {fr.name: [] for fr in feet}, "hipz": [], "arm": {n: [] for n in arm_names}}
+    _assign_action(ob, lb)
+    try:
+        for f in range(start, start + L):
+            scene.frame_set(f)
+            for fr in feet:
+                S["head"][fr.name].append(fr.pb.head.copy())
+            if hip_pb is not None:
+                S["hipz"].append(hip_pb.head.z)
+            for n in arm_names:
+                S["arm"][n].append((P[n].tail - P[n].head).normalized())
+    finally:
+        _assign_action(ob, action)
+        scene.frame_set(keep)
+
+    # 4. legs
     if len(feet) == 2:
         apply_centers(ob, p, feet, start, L)
         R = feet[0].reach or 0.5
-        meas = []
-        for k, fr in enumerate(feet):
-            head = fr.pb.head
-            x = (head - fr.h0).dot(fwd) - fr.center_shift
-            z = max(0.0, head.z - fr.h0.z)
-            th = fr.pb.rotation_euler[fr.pitch_index] * fr.pitch_sign
-            meas.append((x, z, th, k))
-        front = max(meas, key=lambda q: q[0])
-        back = min(meas, key=lambda q: q[0])
-        spread = max(0.0, front[0] - back[0])
+        xs = [[(h - fr.h0).dot(fwd) - fr.center_shift for h in S["head"][fr.name]] for fr in feet]
+        zs = [[max(0.0, h.z - fr.h0.z) for h in S["head"][fr.name]] for fr in feet]
+        i_ext = max(range(L), key=lambda i: abs(xs[0][i] - xs[1][i]))
+        front = 0 if xs[0][i_ext] > xs[1][i_ext] else 1
+        back = 1 - front
+        spread = abs(xs[0][i_ext] - xs[1][i_ext])
         p.contact = 0.25
         # a planted foot slides back much less than the feet are apart in
         # the air: about a third of the spread, kept within the leg
         p.contact_length = min(max(spread * 0.35, 0.15 * R), 0.55 * R)
-        # lift behind: how high the back foot is (the front one is the
-        # knee coming up), within sane limits for this leg
-        p.lift_height = min(max(back[1], front[1] * 0.5, 0.12 * R), 0.45 * R)
+        p.lift_height = min(max(zs[back][i_ext], zs[front][i_ext] * 0.5, 0.12 * R), 0.45 * R)
         p.lift_at = 0.45
-        # foot angles: a run's, not the pose's (a dangling stride-pose foot
-        # would turn into toes scraping the floor)
         p.toe_off_angle = math.radians(30)
         p.curl_angle = math.radians(60)
         p.reach_angle = math.radians(15)
@@ -3560,16 +3589,35 @@ def cycle_from_pose(context, ob):
         p.center_pull = 0.0
         p.hold_up = 0.0
         p.foot_ease = 0.0
-        # the pose's front foot lands just after the pose frame
-        Dc = p.contact_frames
-        Dr = min(p.reach_frames, (L - Dc) * 0.45)
-        land_front = f_pose + Dr
-        land_left = land_front if front[3] == 0 else land_front + L / 2
-        p.land_at = ((land_left - start) % L) / L
-        # run-style hips, scaled to the leg. Rigs often stand with straight
-        # legs at rest; a run needs bent knees, so sit the hips low enough
-        # that a standing leg is at ~86% of its length.
+        # the left foot lands around where you keyed it lowest
+        low = min(zs[0])
+        lows = [i for i in range(L) if zs[0][i] - low < 0.01 * R]
+        i_low = lows[len(lows) // 2]
+        p.land_at = ((i_low - p.contact_frames / 2) % L) / L
+        done.append(f"stride at frame {start + i_ext}: step {p.contact_length * 100:.0f} cm, "
+                    f"lift {p.lift_height * 100:.0f} cm; left foot down around frame "
+                    f"{start + i_low}")
+
+        # 5. hips: your bounce if you keyed one, else a run bounce for this leg
         p.bounce = True
+        p.bounce_scale = 1.0
+        hz = S["hipz"]
+        if hz and max(hz) - min(hz) > 0.01 * R:
+            mean = sum(hz) / len(hz)
+            p.bounce_down = mean - min(hz)
+            p.bounce_up = max(hz) - mean
+            i_min = min(range(L), key=lambda i: hz[i])
+            p.bounce_shift = _wrap(i_min - p.contact_start - p.contact_frames / 2, L / 2) / L
+            done.append(f"hips: your bounce {p.bounce_down * 100:.1f}/{p.bounce_up * 100:.1f} cm")
+        else:
+            p.bounce_down = 0.06 * R
+            p.bounce_up = 0.035 * R
+            p.bounce_shift = 1 / 24
+            done.append(f"hips: run bounce {p.bounce_down * 100:.1f}/{p.bounce_up * 100:.1f} cm "
+                        "(none keyed)")
+        p.surge = 0.025 * R
+        p.push_timing = 0.25
+        p.lean = 0.0                       # your keyed lean is kept
         p.hip_height = 0.0
         th_b = _arp_bone(ob, _ARP_THIGH, feet[0].name)
         sh_b = _arp_bone(ob, _ARP_SHIN, feet[0].name)
@@ -3578,107 +3626,34 @@ def cycle_from_pose(context, ob):
             stand = (bones[th_b.name].head_local - bones[sh_b.name].tail_local).length / R
             if stand > 0.86:
                 p.hip_height = -(stand - 0.86) * R
-                done.append(f"hips lowered {-p.hip_height * 100:.0f} cm (the rest pose "
-                            f"stands with {stand * 100:.0f}% straight legs)")
-        p.bounce_scale = 1.0
-        p.bounce_down = 0.06 * R
-        p.bounce_up = 0.035 * R
-        p.bounce_shift = 1 / 24
-        p.surge = 0.025 * R
-        p.push_timing = 0.25
-        p.lean = 0.0                 # the pose already holds the lean
-        done.append(f"step {p.contact_length * 100:.0f} cm, lift {p.lift_height * 100:.0f} cm, "
-                    f"hips bounce {p.bounce_down * 100:.1f}/{p.bounce_up * 100:.1f} cm")
-    # creature type + every bone chain, auto-assigned (chains you already
-    # set are kept)
-    arm_guess = _guess_chain(ob, 'ARM')
-    if any(b in posed or (mirror_anim._mirror_name(b) or "") in posed for b in arm_guess):
-        p.body_type = 'HUMAN'
-    human = is_humanoid(p)
-    raw = chains(ob)
-    for k in ('SPINE', 'TAIL', 'NECK', 'ARM'):
-        raw[k + "_OFF"] = sorted(chain_off(ob, k))
-    wanted = ('SPINE', 'TAIL', 'ARM') if human else ('SPINE', 'TAIL', 'NECK')
-    assigned = []
-    for k in wanted:
-        if not raw[k]:
-            raw[k] = _guess_chain(ob, k)
-        if raw[k]:
-            assigned.append(f"{k.lower()} {len(raw[k])}")
-    ob[_CHAINS_KEY] = raw
-    if assigned:
-        done.append("bones: " + ", ".join(assigned))
-    done.append("type: " + ("Humanoid" if human else "Bird"))
+                done.append(f"hips lowered {-p.hip_height * 100:.0f} cm (rest pose stands "
+                            f"with {stand * 100:.0f}% straight legs)")
 
-    # arms: swing, elbow pump and timing measured from the pose (left vs
-    # right arm), so the waves reproduce it
-    arm = raw.get('ARM', []) if human else []
-    if len(arm) >= 3:
-        upper, fore = arm[-3], arm[-2]
-        meas = {}
-        for side, up_n, fo_n in (('L', upper, fore),
-                                 ('R', mirror_anim._mirror_name(upper),
-                                  mirror_anim._mirror_name(fore))):
-            if up_n in arm_dirs and fo_n in arm_dirs:
-                du, df = arm_dirs[up_n], arm_dirs[fo_n]
-                meas[side] = (math.atan2(du.dot(fwd), -du.z), du.angle(df, 0.0))
-        if len(meas) == 2:
-            (aL, bL), (aR, bR) = meas['L'], meas['R']
-            # The arms keep your pose <-> mirror swing exactly; the Arm
-            # settings add on top of it, so they start at 0. The timing is
-            # set so extra swing lines up with your pose's own swing.
-            left_back = aL < aR
-            t_back_left = f_pose if left_back else f_pose + L / 2
-            land = start + p.contact_start
-            p.arm_timing = _wrap((t_back_left - land) / L, 1.0)
-            p.arm_swing = 0.0
-            p.elbow_pump = 0.0
-            p.elbow_bend = 0.0
-            p.arms_out = 0.0
-            p.hand_flop = 0.0
-            p.arm_lag = 0.03
-            done.append(f"arms: your pose swings {math.degrees(abs(aL - aR)):.0f}° "
-                        "(Arm settings add on top)")
-
-    # body waves off: the pose's own twist and swing are kept
+        # 6. arms keep your keys; the Arm settings add on top (start at 0),
+        #    timed to your own swing
+        if len(arm_names) == 2:
+            aL = S["arm"][arm_names[0]][i_ext]
+            aR = S["arm"][arm_names[1]][i_ext]
+            angL = math.atan2(aL.dot(fwd), -aL.z)
+            angR = math.atan2(aR.dot(fwd), -aR.z)
+            t_back_left = (start + i_ext) if angL < angR else (start + i_ext + L / 2)
+            p.arm_timing = _wrap((t_back_left - (start + p.contact_start)) / L, 1.0)
+            done.append(f"arms: your swing kept ({math.degrees(abs(angL - angR)):.0f}° apart "
+                        "at the stride)")
+    p.arm_swing = 0.0
+    p.elbow_pump = 0.0
+    p.elbow_bend = 0.0
+    p.arms_out = 0.0
+    p.hand_flop = 0.0
+    # body waves off: your own twist and swing are kept
     p.bob_amount = 0.0
     p.sway_amount = 0.0
     p.tail_lift = 0.0
     p.tail_swing = 0.0
-    p.neck_thrust = 0.0
     p.limit_legs = True
     p.fit_reach = False
-    if not toe_poses(ob):
-        p.toe_curl = False
+    action[_READ_MARK] = True
     return done
-
-
-class ARANTOOLS_OT_CycleFromPose(Operator):
-    """Build a whole cycle from the pose on this frame: everything you posed
-swings to its mirror half a loop later and back (arms, spine, head, lean),
-and the feet and hips get a planned run measured from the pose (step length
-from the feet's spread, lift, foot angles). One stride pose is enough: the
-other half of a run is its mirror"""
-    bl_idname = "arantools.cycle_from_pose"
-    bl_label = "Cycle from This Pose"
-    bl_options = {'REGISTER', 'UNDO'}
-
-    @classmethod
-    def poll(cls, context):
-        return _rig(context) is not None
-
-    def execute(self, context):
-        ob = _rig(context)
-        p = context.scene.arantools_cycle
-        with suspended():
-            done = cycle_from_pose(context, ob)
-            p.live_rig = ob.name
-            p.update_character = True
-        refresh(context)
-        msg = "Cycle from pose: " + "; ".join(done)
-        self.report({'INFO'}, msg)
-        _tag_redraw(context)
-        return {'FINISHED'}
 
 
 class ARANTOOLS_OT_CycleRead(Operator):
@@ -3876,39 +3851,7 @@ a whole number of times) per loop, and set the last key equal to the first"""
         ob = _rig(context)
         start, L = loop_range(context.scene)
         sel = {pb.name for pb in (context.selected_pose_bones or [])} if self.selected_only else None
-        rescaled = closed = added = 0
-        for fc in _iter_action_fcurves(_action(ob, write=True)):
-            m = mirror_anim._PATH_RE.match(fc.data_path)
-            if sel is not None and (not m or m.group(1) not in sel):
-                continue
-            kp = fc.keyframe_points
-            if len(kp) < 2:
-                continue
-            vals = [k.co.y for k in kp]
-            if max(vals) - min(vals) < 1e-5:
-                continue
-            if not _has_cycles(fc):
-                fc.modifiers.new('CYCLES')
-                added += 1
-            first = kp[0].co.x
-            per = kp[-1].co.x - first
-            if per > 1e-6:
-                n = max(1, round(L / per))
-                target = L / n
-                if abs(per - target) > 0.01:
-                    s = target / per
-                    for k in kp:
-                        for pt in (k.co, k.handle_left, k.handle_right):
-                            pt.x = first + (pt.x - first) * s
-                    rescaled += 1
-            dv = kp[0].co.y - kp[-1].co.y
-            if abs(dv) > 1e-6:
-                last = kp[-1]
-                last.co.y += dv
-                last.handle_left.y += dv
-                last.handle_right.y += dv
-                closed += 1
-            fc.update()
+        rescaled, closed, added = fix_loops(_action(ob, write=True), start, L, sel)
         context.view_layer.update()
         self.report({'INFO'}, f"Rescaled {rescaled}, closed {closed} seam(s), "
                               f"added Cycles to {added} curve(s).")
@@ -4001,7 +3944,6 @@ classes = [
     ARANTOOLS_OT_CycleResetBase,
     ARANTOOLS_OT_CycleRestore,
     ARANTOOLS_OT_CycleRead,
-    ARANTOOLS_OT_CycleFromPose,
     ARANTOOLS_OT_CycleStorePoles,
     ARANTOOLS_OT_CycleCheck,
     ARANTOOLS_OT_CycleFix,

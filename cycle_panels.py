@@ -133,7 +133,6 @@ def draw_top(layout, context):
            icon='HIDE_OFF' if p.show_preview else 'HIDE_ON')
     r = col.row(align=True)
     r.operator("arantools.cycle_read", icon='EYEDROPPER')
-    r.operator("arantools.cycle_from_pose", icon='POSE_HLT')
     r.operator("arantools.cycle_restore", icon='LOOP_BACK')
 
     info = layout.column(align=True)
