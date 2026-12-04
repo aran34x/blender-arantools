@@ -290,6 +290,14 @@ def draw_setup(c, context, p, ob):
     c.label(text="Knee Poles:")
     c.row(align=True).prop(p, "knee_poles", expand=True)
     if p.knee_poles != 'KEEP':
+        r = c.row(align=True)
+        r.operator("arantools.cycle_store_poles", icon='PINNED')
+        has = bool(ct.stored_poles(ob)) if ob is not None else False
+        if has:
+            o = r.operator("arantools.cycle_store_poles", text="", icon='X')
+            o.clear = True
+        c.label(text="Stored spot" if has else "Rest spot (move the poles, then Store)",
+                icon='CHECKMARK' if has else 'BLANK1')
         c.prop(p, "pole_forward")
         c.prop(p, "pole_height")
         c.prop(p, "pole_side")

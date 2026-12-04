@@ -1354,6 +1354,61 @@ def _pole_offset(ob, p, pole, fwd):
     return fwd * p.pole_forward + up * p.pole_height + out * p.pole_side
 
 
+_POLES_KEY = "arantools_cycle_poles"
+
+
+def stored_poles(ob):
+    """{pole bone: {"at": armature position, "rel": offset from its foot
+    controller}} stored with Store Pole Positions."""
+    raw = ob.get(_POLES_KEY) if ob is not None else None
+    if not raw:
+        return {}
+    return {k: {"at": Vector(v["at"]), "rel": Vector(v["rel"])} for k, v in raw.items()}
+
+
+class ARANTOOLS_OT_CycleStorePoles(Operator):
+    """Remember where the knee poles are now (move them in the viewport
+    first). Fixed keeps them exactly there, Follow Foot keeps that offset from
+    each foot; the Pole sliders then nudge from this spot"""
+    bl_idname = "arantools.cycle_store_poles"
+    bl_label = "Store Pole Positions"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    clear: BoolProperty(default=False, options={'HIDDEN'})
+
+    @classmethod
+    def poll(cls, context):
+        return _rig(context) is not None
+
+    def execute(self, context):
+        ob = _rig(context)
+        p = context.scene.arantools_cycle
+        if self.clear:
+            if _POLES_KEY in ob.keys():
+                del ob[_POLES_KEY]
+            self.report({'INFO'}, "Knee poles back to their rest spot.")
+        else:
+            out = {}
+            for n in (p.foot_l, p.foot_r):
+                pole = _arp_bone(ob, "c_leg_pole", n) if n in ob.pose.bones else None
+                if pole is None:
+                    continue
+                foot = ob.pose.bones[n]
+                out[pole.name] = {"at": list(pole.head), "rel": list(pole.head - foot.head)}
+            if not out:
+                self.report({'WARNING'}, "No knee poles found (Auto-Rig Pro c_leg_pole).")
+                return {'CANCELLED'}
+            ob[_POLES_KEY] = out
+            with suspended():
+                p.pole_forward = p.pole_height = p.pole_side = 0.0
+                if p.knee_poles == 'KEEP':
+                    p.knee_poles = 'FIXED'
+            self.report({'INFO'}, f"Stored {len(out)} knee pole position(s).")
+        refresh(context)
+        _tag_redraw(context)
+        return {'FINISHED'}
+
+
 def _key_pole_fixed(ob, action, p, fr, start, L):
     """The knee pole stays in one spot: its rest spot moved by the Pole
     sliders. Constant keys, and the pole's parent switch keyed to world
@@ -1362,7 +1417,9 @@ def _key_pole_fixed(ob, action, p, fr, start, L):
     if pole is None:
         return False
     fwd = _FORWARD[p.forward]
-    target = ob.data.bones[pole.name].head_local + _pole_offset(ob, p, pole, fwd)
+    stored = stored_poles(ob).get(pole.name)
+    spot = stored["at"] if stored else ob.data.bones[pole.name].head_local
+    target = spot + _pole_offset(ob, p, pole, fwd)
     # world-space frame of the pole: Child Of (world target) @ rest
     F = pole.bone.matrix_local.copy()
     for con in pole.constraints:
@@ -1400,8 +1457,9 @@ def _key_pole(ob, action, fr, keys, t0):
         return False
     bones = ob.data.bones
     p = bpy.context.scene.arantools_cycle
-    offset = (bones[pole.name].head_local - bones[fr.name].head_local
-              + _pole_offset(ob, p, pole, _FORWARD[p.forward]))
+    stored = stored_poles(ob).get(pole.name)
+    rel = stored["rel"] if stored else bones[pole.name].head_local - bones[fr.name].head_local
+    offset = rel + _pole_offset(ob, p, pole, _FORWARD[p.forward])
     M_pole = pole.matrix @ pole.matrix_basis.inverted_safe()
     follows_foot = bool(pole.get("pole_parent", 0))
     if follows_foot:
@@ -3944,6 +4002,7 @@ classes = [
     ARANTOOLS_OT_CycleRestore,
     ARANTOOLS_OT_CycleRead,
     ARANTOOLS_OT_CycleFromPose,
+    ARANTOOLS_OT_CycleStorePoles,
     ARANTOOLS_OT_CycleCheck,
     ARANTOOLS_OT_CycleFix,
     ARANTOOLS_OT_CycleClean,
