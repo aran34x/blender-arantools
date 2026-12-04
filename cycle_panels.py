@@ -134,6 +134,8 @@ def draw_top(layout, context):
     r = col.row(align=True)
     r.operator("arantools.cycle_read", icon='EYEDROPPER')
     r.operator("arantools.cycle_restore", icon='LOOP_BACK')
+    if ct.is_humanoid(p):
+        col.operator("arantools.cycle_store_original", icon='FILE_TICK')
 
     info = layout.column(align=True)
     info.scale_y = 0.8
@@ -159,20 +161,29 @@ def draw_feet_air(c, context, p, ob):
     _p(c, p, "hold_up", context, slider=True)
     _p(c, p, "foot_ease", context, slider=True)
     c.separator()
+    if ct.is_humanoid(p):
+        # the two stride poses, each with its own foot angle
+        c.label(text="Behind (heel kick)")
+        _p(c, p, "kick_back", context)
+        _p(c, p, "lift_height", context, text="Kick Height")
+        _p(c, p, "curl_angle", context, text="Foot Angle Behind")
+        _p(c, p, "lift_at", context, slider=True, text="Kick Timing")
+        c.separator()
+        c.label(text="In front (knee drive)")
+        _p(c, p, "front_reach", context)
+        _p(c, p, "knee_drive", context)
+        _p(c, p, "reach_angle", context, text="Foot Angle in Front")
+        return
     _p(c, p, "lift_height", context)
     _p(c, p, "lift_at", context, slider=True)
-    if ct.is_humanoid(p):
-        c.separator()
-        _p(c, p, "kick_back", context)
-        _p(c, p, "knee_drive", context)
-        _p(c, p, "front_reach", context)
 
 
 def draw_feet_heel(c, context, p, ob):
     _p(c, p, "toe_off", context, slider=True)
     _p(c, p, "toe_off_angle", context)
-    _p(c, p, "curl_angle", context)
-    _p(c, p, "reach_angle", context)
+    if not ct.is_humanoid(p):          # Humanoid: with the stride poses above
+        _p(c, p, "curl_angle", context)
+        _p(c, p, "reach_angle", context)
 
 
 def draw_feet_reach(c, context, p, ob):
@@ -225,6 +236,8 @@ def draw_spine(c, context, p, ob):
     _p(c, p, "bob_timing", context, slider=True)
     _p(c, p, "bob_lag", context)
     _p(c, p, "head_stabilize", context, slider=True)
+    if ct.is_humanoid(p):
+        _p(c, p, "head_front", context, slider=True)
     _p(c, p, "sway_amount", context)
 
 
@@ -247,6 +260,35 @@ def draw_arms(c, context, p, ob):
     _p(c, p, "arm_lag", context, slider=True)
     _p(c, p, "hand_flop", context)
     _p(c, p, "arms_out", context)
+
+
+def draw_poses(c, context, p, ob):
+    poses = ct.cycle_poses(ob) if ob is not None else {}
+    steps = (('STRIDE', "1. Stride pose", "Mid-air: one knee forward, other leg",
+              "kicked back, arms at their extremes."),
+             ('DOWN', "2. Down pose (optional)", "Just after landing: weight on one",
+              "foot, hips at their lowest."))
+    for kind, title, l1, l2 in steps:
+        c.label(text=title)
+        t = c.column(align=True)
+        t.scale_y = 0.75
+        t.label(text=l1)
+        t.label(text=l2)
+        r = c.row(align=True)
+        have = kind in poses
+        o = r.operator("arantools.cycle_capture_pose",
+                       text="Captured: capture again" if have else "Capture",
+                       icon='CHECKMARK' if have else 'ADD')
+        o.kind = kind
+        s = r.row(align=True)
+        s.enabled = have
+        o = s.operator("arantools.cycle_show_pose", text="", icon='HIDE_OFF')
+        o.kind = kind
+        c.separator()
+    r = c.row()
+    r.scale_y = 1.4
+    r.operator("arantools.cycle_build_poses", icon='PLAY')
+    c.label(text="Replaces this action's keys (a copy is kept).", icon='INFO')
 
 
 def draw_timing(c, context, p, ob):
@@ -357,6 +399,7 @@ def draw_check(c, context, p, ob):
 
 # (id, label, icon, draw, settings it holds (for the header dot), closed?)
 SECTIONS = [
+    ("poses", "From Poses", 'ARMATURE_DATA', draw_poses, set(), True),
     ("feet", "Feet", 'CON_FLOOR', draw_feet,
      {"land_at", "contact", "contact_length", "center_pull", "hold_up", "foot_ease",
       "lift_height", "lift_at", "kick_back", "knee_drive", "front_reach",
@@ -367,7 +410,8 @@ SECTIONS = [
       "push_timing", "lean"}, True),
     ("ik", "IK Snap Avoidance", 'CON_KINEMATIC', draw_ik, {"leg_soft", "leg_max"}, True),
     ("spine", "Spine & Head", 'BONE_DATA', draw_spine,
-     {"bob_amount", "bob_freq", "bob_timing", "bob_lag", "head_stabilize", "sway_amount"}, True),
+     {"bob_amount", "bob_freq", "bob_timing", "bob_lag", "head_stabilize", "head_front",
+      "sway_amount"}, True),
     ("neck", "Neck (Head Thrust)", 'FORWARD', draw_neck,
      {"neck_thrust", "neck_timing", "neck_snap", "neck_level", "neck_lag"}, True),
     ("arms", "Arms", 'VIEW_PAN', draw_arms,
@@ -389,7 +433,7 @@ SECTIONS = [
 # ---------------------------------------------------------------------------
 
 # sections that belong to one creature type only
-_ONLY = {"arms": {'HUMAN'}, "timing": {'HUMAN'}, "neck": {'BIRD'}, "toes": {'BIRD'}}
+_ONLY = {"poses": {'HUMAN'}, "arms": {'HUMAN'}, "timing": {'HUMAN'}, "neck": {'BIRD'}, "toes": {'BIRD'}}
 
 
 def section_allowed(sid, p):
@@ -398,7 +442,7 @@ def section_allowed(sid, p):
 
 
 _SHOW = {"feet": "show_intent", "hips": "show_hips", "ik": "show_ik", "spine": "show_body",
-         "neck": "show_neck", "tail": "show_tail", "toes": "show_toes", "arms": "show_arms", "timing": "show_timing",
+         "neck": "show_neck", "tail": "show_tail", "toes": "show_toes", "arms": "show_arms", "timing": "show_timing", "poses": "show_poses",
          "setup": "show_apply", "manual": "show_swing", "check": "show_check"}
 
 

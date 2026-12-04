@@ -733,6 +733,12 @@ class ARANTOOLS_CycleProps(PropertyGroup):
         name="Steady Head", default=0.5, min=0.0, max=1.0, subtype='FACTOR',
         description="The last spine bone (head) counter-rotates to stay "
                     "level: 0 = rides along, 1 = cancels the bob")
+    head_front: FloatProperty(
+        update=_upd,
+        name="Head Faces Front", default=0.0, min=0.0, max=1.0, subtype='FACTOR',
+        description="Humanoid: the head counter-turns to keep looking ahead "
+                    "while the torso twists under it. 0 = as keyed, 1 = locked "
+                    "ahead and level (its nod stays as keyed)")
     sway_amount: FloatProperty(
         update=_upd,
         name="Side Sway", default=math.radians(3), soft_min=0, soft_max=math.radians(20),
@@ -837,6 +843,7 @@ class ARANTOOLS_CycleProps(PropertyGroup):
     show_neck: BoolProperty(name="Neck", default=False)
     show_arms: BoolProperty(name="Arms", default=False)
     show_timing: BoolProperty(name="Pose Timing", default=False)
+    show_poses: BoolProperty(name="From Poses", default=False)
 
 
 # ============================================================================
@@ -2307,9 +2314,16 @@ def key_character(context, ob):
                     pb = ob.pose.bones[name]
                     _restore_rotation(ob, action, name,
                                       ['location', _rot_prop(pb), 'scale'])
+    if is_humanoid(p) and action.get(_HEADFRONT_KEY):
+        # the head keys are Head Faces Front's from last time: start again
+        # from yours
+        _restore_rotation(ob, action, _head_bone(ob) or "")
+        del action[_HEADFRONT_KEY]
     body = _key_body(ob, action, p, start, L) if p.body_with_apply else (0, 0, 0)
     if hips:
         _key_hips(ob, action, p, start, L, p.hip_height)
+    if is_humanoid(p):
+        _face_front(ob, action, p, start, L)
     _hip_memo_clear()                      # the lean / hip curves just changed
 
     # IK snap avoidance: legs first (pull feet in), then hips (lower them)
@@ -3861,6 +3875,484 @@ spine bob, tail). Apply to Character then rebuilds it cleanly"""
 
 
 # ============================================================================
+# Humanoid: head faces front, Store New Original, cycle from poses
+# ============================================================================
+
+_HEADFRONT_KEY = "arantools_cycle_head_front"     # on the action: head keys are ours
+
+
+def _head_bone(ob):
+    """The head: the last bone of the Spine chain, else ARP's c_head.x."""
+    sp = chains(ob).get('SPINE', [])
+    if sp:
+        return sp[-1]
+    return "c_head.x" if "c_head.x" in ob.pose.bones else None
+
+
+def _face_front(ob, action, p, start, L):
+    """Humanoid, Head Faces Front: the head counter-turns so it keeps
+    looking ahead while the torso twists under it. Its nod stays as keyed;
+    the turn and sideways tilt are taken out (by the given amount). Eight
+    keys per loop."""
+    name = _head_bone(ob)
+    if not name or name not in ob.pose.bones:
+        return 0
+    if p.head_front <= 1e-4:
+        return 0
+    pb = ob.pose.bones[name]
+    # Where the head and the thing it sits on point, at eight moments of the
+    # loop. Rigs hang the head on constraints, so this is read from the
+    # evaluated rig (the only place the tool steps through frames).
+    scene = bpy.context.scene
+    f0, sub0 = scene.frame_current, scene.frame_subframe
+    N = 8
+    times = [start + L * i / N for i in range(N)]
+    pqs, hqs = [], []
+    try:
+        for t in times:
+            fi = int(math.floor(t))
+            scene.frame_set(fi, subframe=t - fi)
+            M = pb.matrix
+            hqs.append(M.to_quaternion())
+            pqs.append((M @ pb.matrix_basis.inverted()).to_quaternion())
+    finally:
+        scene.frame_set(f0, subframe=sub0)
+    # Ahead and level, with the nod it has at that moment: the turn and the
+    # sideways tilt it picks up from the torso are what gets taken out.
+    fwd = _FORWARD[p.forward]
+    side = fwd.cross(Vector((0.0, 0.0, 1.0)))
+    rest = ob.data.bones[name].matrix_local.to_quaternion()
+    targets = []
+    for hq in hqs:
+        v = (hq @ rest.inverted()) @ fwd
+        nod = math.atan2(v.z, math.sqrt(max(0.0, 1.0 - v.z * v.z)))
+        tq = Quaternion(side, nod) @ rest
+        if tq.dot(hq) < 0:
+            tq.negate()
+        targets.append(tq)
+
+    prop = _rot_prop(pb)
+    n = 4 if prop in ('rotation_quaternion', 'rotation_axis_angle') else 3
+    rows = []
+    prev_e = None
+    prev_q = None
+    for pq, hq, tq in zip(pqs, hqs, targets):
+        q = pq.inverted() @ hq.slerp(tq, min(1.0, p.head_front))
+        if prop == 'rotation_euler':
+            e = q.to_euler(pb.rotation_mode, prev_e) if prev_e is not None \
+                else q.to_euler(pb.rotation_mode)
+            prev_e = e
+            rows.append(list(e))
+        elif prop == 'rotation_quaternion':
+            if prev_q is not None and q.dot(prev_q) < 0:
+                q.negate()
+            prev_q = q
+            rows.append(list(q))
+        else:
+            axis, ang = q.to_axis_angle()
+            rows.append([ang, axis.x, axis.y, axis.z])
+    for i in range(n):
+        fc = _ensure_fcurve(ob, action, name, prop, i)
+        if fc is None:
+            continue
+        keys = [(t, r[i], 'BEZIER') for t, r in zip(times, rows)]
+        keys.append((start + L, rows[0][i], 'BEZIER'))
+        _write_keys(fc, keys)
+    action[_HEADFRONT_KEY] = True
+    return N
+
+
+def _planned_bones(ob, p):
+    """Bones whose keys the planner owns (never part of the 'original')."""
+    P = ob.pose.bones
+    out = {p.foot_l, p.foot_r}
+    for n in (p.foot_l, p.foot_r):
+        pole = _arp_bone(ob, "c_leg_pole", n) if n in P else None
+        if pole is not None:
+            out.add(pole.name)
+    return out
+
+
+def _fcurve_in(action, path, index, group):
+    """The curve in an action that may not be the assigned one."""
+    fc = _find_action_fcurve(action, path, index)
+    if fc is not None:
+        return fc
+    for layer in getattr(action, 'layers', []):
+        for strip in layer.strips:
+            for cb in strip.channelbags:
+                try:
+                    return cb.fcurves.new(path, index=index, group_name=group)
+                except Exception:
+                    pass
+    try:
+        return action.fcurves.new(path, index=index, action_group=group)
+    except Exception:
+        return None
+
+
+# settings that add motion on top of the original: once the result is stored
+# as the new original they are part of it, so they go back to 0
+_ADDED = ("arm_swing", "elbow_pump", "elbow_bend", "arms_out", "hand_flop", "bob_amount",
+          "sway_amount", "tail_lift", "tail_swing", "neck_thrust", "lean", "snap",
+          "head_front")
+
+
+def store_original(context, ob):
+    """Humanoid: what the character does now becomes the original the tool
+    builds on (and what Restore Original returns to), for everything except
+    the feet, knee poles and the hips' position, which stay planned.
+    Returns (curves stored, settings reset)."""
+    p = context.scene.arantools_cycle
+    action = _action(ob)
+    skip = _planned_bones(ob, p)
+    targets = [(backup_of(action), False)]
+    for k in (_LOOPBASE_KEY, _SNAPBASE_KEY):
+        a = action.get(k)
+        if isinstance(a, bpy.types.Action):
+            targets.append((a, True))
+    n = 0
+    for fc in list(_iter_action_fcurves(action)):
+        m = mirror_anim._PATH_RE.match(fc.data_path)
+        if not m or m.group(2) not in _TRANSFORM_PROPS or not len(fc.keyframe_points):
+            continue
+        bone, prop = m.group(1), m.group(2)
+        if bone in skip or (bone == p.hip_bone and prop == 'location'):
+            continue
+        for tgt, loops in targets:
+            if tgt is None:
+                continue
+            dst = _fcurve_in(tgt, fc.data_path, fc.array_index, bone)
+            if dst is None:
+                continue
+            mirror_anim._copy_curve(fc, dst, False)
+            if loops:
+                _ensure_cycles(dst)
+        n += 1
+    for k in (_CHAIN_BASE_KEY, _HEADFRONT_KEY):
+        if k in action.keys():
+            del action[k]
+    reset = []
+    for name in _ADDED:
+        if abs(getattr(p, name)) > 1e-6:
+            setattr(p, name, 0.0)
+            reset.append(p.bl_rna.properties[name].name)
+    return n, reset
+
+
+class ARANTOOLS_OT_CycleStoreOriginal(Operator):
+    """You changed the animation by hand: store what the character does now
+as the new original the tool builds on (and what Restore Original returns
+to). Without this, Update puts your old keys back.
+The feet, knee poles and the hips' position stay planned from the settings.
+Settings that add motion (Snap, arm swing, Head Faces Front...) return to 0:
+their result is now part of the original"""
+    bl_idname = "arantools.cycle_store_original"
+    bl_label = "Store as New Original"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        ob = _rig(context)
+        return (ob is not None and is_humanoid(context.scene.arantools_cycle)
+                and backup_of(_action(ob)) is not None)
+
+    def execute(self, context):
+        ob = _rig(context)
+        with suspended():
+            n, reset = store_original(context, ob)
+        refresh(context)
+        msg = f"Stored {n} curves as the new original."
+        if reset:
+            msg += " Back to 0 (now part of it): " + ", ".join(reset) + "."
+        self.report({'INFO'}, msg)
+        _tag_redraw(context)
+        return {'FINISHED'}
+
+
+# ---- Cycle from poses -------------------------------------------------------
+
+_POSES_KEY = "arantools_cycle_poses"        # on the rig: JSON {kind: pose}
+_FROMPOSES_KEY = "arantools_cycle_from_poses"   # on the action: built from poses
+
+
+def cycle_poses(ob):
+    import json
+    raw = ob.get(_POSES_KEY) if ob is not None else None
+    if not raw:
+        return {}
+    try:
+        return json.loads(raw)
+    except (TypeError, ValueError):
+        return {}
+
+
+def _pose_candidates(ob, action):
+    """Bones a pose can hold: the rig's controllers (c_...), anything keyed,
+    or every bone on a rig without c_ controllers."""
+    P = ob.pose.bones
+    keyed = set()
+    if action is not None:
+        keyed = {m.group(1) for fc in _iter_action_fcurves(action)
+                 for m in [mirror_anim._PATH_RE.match(fc.data_path)] if m}
+    has_c = any(pb.name.startswith("c_") for pb in P)
+    return [pb for pb in P if pb.name in keyed or not has_c or pb.name.startswith("c_")]
+
+
+def capture_cycle_pose(context, ob, kind):
+    """Remember the pose on screen as the stride or down pose."""
+    import json
+    p = context.scene.arantools_cycle
+    P = ob.pose.bones
+    fwd = _FORWARD[p.forward]
+    bones = {pb.name: _bone_channels(pb) for pb in _pose_candidates(ob, _action(ob))}
+    pose = {"bones": bones}
+    feet = [P[n] for n in (p.foot_l, p.foot_r) if n in P]
+    if len(feet) == 2:
+        # which foot is in front (stride) / carries the weight (down: the lower)
+        pose["front"] = 0 if feet[0].head.dot(fwd) >= feet[1].head.dot(fwd) else 1
+        dz = feet[0].head.z - feet[1].head.z
+        pose["low"] = None if abs(dz) < 1e-3 else (0 if dz < 0 else 1)
+    allp = cycle_poses(ob)
+    allp[kind] = pose
+    ob[_POSES_KEY] = json.dumps(allp)
+    return len(bones)
+
+
+def _apply_pose(ob, pose):
+    P = ob.pose.bones
+    for name, ch in pose.get("bones", {}).items():
+        pb = P.get(name)
+        if pb is None:
+            continue
+        for prop, vals in ch.items():
+            try:
+                setattr(pb, prop, vals)
+            except Exception:
+                pass
+
+
+def _mirrored(bones, name):
+    """The channels `name` has in the mirrored pose."""
+    m = mirror_anim._mirror_name(name)
+    src = bones.get(m) if m and m in bones else bones.get(name)
+    out = {}
+    for prop, vals in (src or {}).items():
+        flip = mirror_anim._FLIP.get(prop, ())
+        out[prop] = [-v if i in flip else v for i, v in enumerate(vals)]
+    return out
+
+
+def build_from_poses(context, ob):
+    """Write a rough cycle from the captured poses: stride pose, (down pose),
+    mirrored stride pose half a loop later, (mirrored down pose), stride pose.
+    It replaces the action's keys; the previous keys are kept in a copy.
+    Returns a list of what was done. Read from Animation takes it from there."""
+    scene = context.scene
+    p = scene.arantools_cycle
+    start, L = loop_range(scene)
+    P = ob.pose.bones
+    poses = cycle_poses(ob)
+    stride = poses.get('STRIDE')
+    if not stride:
+        raise ValueError("Capture the stride pose first.")
+    down = poses.get('DOWN')
+    done = []
+    action = _action(ob, create=True)
+
+    # keep what was there
+    old = backup_of(action)
+    if old is not None and action.get(_FROMPOSES_KEY):
+        try:                                    # an earlier build from poses
+            bpy.data.actions.remove(old)
+        except Exception:
+            pass
+    elif old is not None:
+        old.name = action.name + "_before_poses"
+        old.use_fake_user = True
+        done.append(f"your previous keys stay in '{old.name}'")
+    elif any(True for _ in _iter_action_fcurves(action)):
+        keep = action.copy()
+        keep.name = action.name + "_before_poses"
+        keep.use_fake_user = True
+        keep[_IS_BACKUP_KEY] = True
+        done.append(f"your previous keys stay in '{keep.name}'")
+    for k in (_LOOPBASE_KEY, _SNAPBASE_KEY):
+        a = action.get(k)
+        if isinstance(a, bpy.types.Action):
+            try:
+                bpy.data.actions.remove(a)
+            except Exception:
+                pass
+    for k in (_BACKUP_KEY, _HIP_BASE_KEY, _CHAIN_BASE_KEY, _LOOPBASE_KEY, _SNAPBASE_KEY,
+              _READ_MARK, _HEADFRONT_KEY):
+        if k in action.keys():
+            del action[k]
+    for k in (_GEO_KEY, _ARMPLAN_KEY):
+        if k in ob.keys():
+            del ob[k]
+
+    A = stride["bones"]
+    # the down pose goes a quarter loop after the stride pose, on the foot
+    # that was in front; posed on the other foot, it is used mirrored
+    D = None
+    if down:
+        D = down["bones"]
+        if down.get("low") is not None and stride.get("front") is not None \
+                and down["low"] != stride["front"]:
+            D = {n: _mirrored(D, n) for n in D}
+            done.append("down pose mirrored (it stands on the stride's back foot)")
+
+    def moved(bones, name):
+        for prop, vals in bones.get(name, {}).items():
+            d = _DEFAULTS.get(prop)
+            if d and any(abs(v - dv) > 1e-4 for v, dv in zip(vals, d)):
+                return True
+        return False
+
+    posed = set()
+    for name in A:
+        if name not in P:
+            continue
+        m = mirror_anim._mirror_name(name) or name
+        if any(moved(src, n) for src in ((A, D) if D else (A,)) for n in (name, m)):
+            posed.add(name)
+
+    # bones keyed before but at rest in the poses: back to rest
+    for fc in list(_iter_action_fcurves(action)):
+        m = mirror_anim._PATH_RE.match(fc.data_path)
+        if m and m.group(1) not in posed and m.group(2) in _DEFAULTS:
+            d = _DEFAULTS[m.group(2)]
+            if fc.array_index < len(d):
+                _write_keys(fc, [(start, d[fc.array_index], 'CONSTANT')])
+
+    two_pi = 2 * math.pi
+    for name in sorted(posed):
+        a = A[name]
+        am = _mirrored(A, name)
+        seq = [(0.0, a), (0.5, am), (1.0, a)]
+        if D and name in D:
+            seq = [(0.0, a), (0.25, D[name]), (0.5, am), (0.75, _mirrored(D, name)), (1.0, a)]
+        for prop in a:
+            rows = [list(ch.get(prop, a[prop])) for _, ch in seq]
+            if prop == 'rotation_quaternion':
+                for i in range(1, len(rows) - 1):
+                    if sum(x * y for x, y in zip(rows[i], rows[i - 1])) < 0:
+                        rows[i] = [-x for x in rows[i]]
+            elif prop == 'rotation_euler':          # never the long way round
+                for i in range(1, len(rows) - 1):
+                    for j in range(3):
+                        while rows[i][j] - rows[i - 1][j] > math.pi:
+                            rows[i][j] -= two_pi
+                        while rows[i][j] - rows[i - 1][j] < -math.pi:
+                            rows[i][j] += two_pi
+            for j in range(len(rows[0])):
+                fc = _ensure_fcurve(ob, action, name, prop, j)
+                if fc is not None:
+                    _write_keys(fc, [(start + f * L, r[j], 'BEZIER')
+                                     for (f, _), r in zip(seq, rows)])
+    action[_FROMPOSES_KEY] = True
+    done.insert(0, f"{len(posed)} bones: stride" + (" > down" if D else "")
+                + " > mirrored stride" + (" > mirrored down" if D else ""))
+    return done
+
+
+class ARANTOOLS_OT_CycleCapturePose(Operator):
+    """Remember the pose on screen for Build Cycle from Poses.
+Stride: mid-air, one knee driven forward, the other leg kicked back, the
+arms at their extremes, the body leaning and twisted as you want it.
+Down (optional): just after landing, the weight on one foot, hips at their
+lowest: the squash"""
+    bl_idname = "arantools.cycle_capture_pose"
+    bl_label = "Capture Pose"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    kind: EnumProperty(items=[('STRIDE', "Stride", ""), ('DOWN', "Down", "")])
+
+    @classmethod
+    def poll(cls, context):
+        return _rig(context) is not None
+
+    def execute(self, context):
+        n = capture_cycle_pose(context, _rig(context), self.kind)
+        self.report({'INFO'}, f"{self.kind.title()} pose captured ({n} bones).")
+        _tag_redraw(context)
+        return {'FINISHED'}
+
+
+class ARANTOOLS_OT_CycleShowPose(Operator):
+    """Put the captured pose back on the character (to look at it or change
+it, then capture again). With Shift: forget this pose"""
+    bl_idname = "arantools.cycle_show_pose"
+    bl_label = "Show Captured Pose"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    kind: EnumProperty(items=[('STRIDE', "Stride", ""), ('DOWN', "Down", "")])
+    forget: BoolProperty(default=False, options={'SKIP_SAVE'})
+
+    @classmethod
+    def poll(cls, context):
+        return _rig(context) is not None
+
+    def invoke(self, context, event):
+        self.forget = bool(event.shift)
+        return self.execute(context)
+
+    def execute(self, context):
+        import json
+        ob = _rig(context)
+        poses = cycle_poses(ob)
+        if self.kind not in poses:
+            self.report({'WARNING'}, "No such pose captured yet.")
+            return {'CANCELLED'}
+        if self.forget:
+            del poses[self.kind]
+            ob[_POSES_KEY] = json.dumps(poses)
+            self.report({'INFO'}, f"{self.kind.title()} pose forgotten.")
+        else:
+            _apply_pose(ob, poses[self.kind])
+            context.view_layer.update()
+        _tag_redraw(context)
+        return {'FINISHED'}
+
+
+class ARANTOOLS_OT_CycleBuildPoses(Operator):
+    """Build a whole run cycle from the captured poses. The stride pose
+swings to its mirror half a loop later and back (with the down pose in
+between, if captured); the feet and hips are then planned from it, the same
+way Read from Animation treats a rough cycle.
+Replaces the keys of the current action (the old ones are kept in a copy)"""
+    bl_idname = "arantools.cycle_build_poses"
+    bl_label = "Build Cycle from Poses"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        ob = _rig(context)
+        return ob is not None and 'STRIDE' in cycle_poses(ob)
+
+    def execute(self, context):
+        ob = _rig(context)
+        p = context.scene.arantools_cycle
+        try:
+            with suspended():
+                p.update_character = False
+                p.body_type = 'HUMAN'
+                done = build_from_poses(context, ob)
+                context.view_layer.update()
+                done += read_from_animation(context, ob)
+                p.live_rig = ob.name
+                p.update_character = True
+        except ValueError as e:
+            self.report({'ERROR'}, str(e))
+            return {'CANCELLED'}
+        refresh(context)
+        self.report({'INFO'}, "Cycle from poses: " + "; ".join(done))
+        _tag_redraw(context)
+        return {'FINISHED'}
+
+
+# ============================================================================
 # Check / Fix / Clean
 # ============================================================================
 
@@ -4125,6 +4617,10 @@ classes = [
     ARANTOOLS_OT_CycleRestore,
     ARANTOOLS_OT_CycleRead,
     ARANTOOLS_OT_CycleStorePoles,
+    ARANTOOLS_OT_CycleStoreOriginal,
+    ARANTOOLS_OT_CycleCapturePose,
+    ARANTOOLS_OT_CycleShowPose,
+    ARANTOOLS_OT_CycleBuildPoses,
     ARANTOOLS_OT_CycleCheck,
     ARANTOOLS_OT_CycleFix,
     ARANTOOLS_OT_CycleClean,
