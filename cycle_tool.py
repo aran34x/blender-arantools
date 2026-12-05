@@ -844,6 +844,7 @@ class ARANTOOLS_CycleProps(PropertyGroup):
     show_arms: BoolProperty(name="Arms", default=False)
     show_timing: BoolProperty(name="Pose Timing", default=False)
     show_poses: BoolProperty(name="From Poses", default=False)
+    adjusting: BoolProperty(name="Adjusting by Hand", default=False)
 
 
 # ============================================================================
@@ -2555,6 +2556,9 @@ def refresh(context):
     """Re-write the keys now if Update Character is on (and not suspended)."""
     p = getattr(context.scene, "arantools_cycle", None)
     if p is None or _STATE["suspend"]:
+        return
+    if p.adjusting:                   # Adjust by Hand: your pose stays put
+        _tag_redraw(context)
         return
     if not p.update_character:
         recheck(context)              # keep the yellow dots current
@@ -4352,6 +4356,314 @@ Replaces the keys of the current action (the old ones are kept in a copy)"""
         return {'FINISHED'}
 
 
+# ---- Adjust by Hand ---------------------------------------------------------
+# Enter, move things on the character at any frame, Apply: the tool compares
+# the pose with what it had keyed there and changes the settings that produce
+# that part of the motion (feet, hips) or keys it into the original (the rest).
+
+_ADJ = {"ref": "", "static": {}}
+# what the Humanoid panel calls these settings
+_HUMAN_LABELS = {"lift_height": "Kick Height", "curl_angle": "Foot Angle Behind",
+                 "reach_angle": "Foot Angle in Front", "lift_at": "Kick Timing"}
+_ADJ_EPS = 1e-4
+
+
+def adjust_enter(context, ob):
+    p = context.scene.arantools_cycle
+    action = _action(ob)
+    old = bpy.data.actions.get(_ADJ["ref"]) if _ADJ["ref"] else None
+    if old is not None:
+        bpy.data.actions.remove(old)
+    ref = action.copy()                      # what was keyed when you started
+    ref.name = action.name + "_adjust_ref"
+    ref[_IS_BACKUP_KEY] = True
+    _ADJ["ref"] = ref.name
+    _ADJ["static"] = {pb.name: _bone_channels(pb) for pb in _pose_candidates(ob, action)}
+    p.adjusting = True
+
+
+def _adjust_end(context):
+    ref = bpy.data.actions.get(_ADJ["ref"]) if _ADJ["ref"] else None
+    if ref is not None:
+        bpy.data.actions.remove(ref)
+    _ADJ["ref"] = ""
+    _ADJ["static"] = {}
+    context.scene.arantools_cycle.adjusting = False
+
+
+def _insert_looping(fc, t, v, start, L, snap=0.0):
+    """Set the curve to v at time t (wrapped into the loop), keeping it a
+    loop. snap: use an existing key's frame if one is this close (a rough
+    cycle's mirrored pose is rarely exactly half a loop away)."""
+    t = start + (t - start) % L
+    if snap > 0:
+        near = [k.co.x for k in fc.keyframe_points if start - 1e-4 <= k.co.x <= start + L + 1e-4]
+        if near:
+            best = min(near, key=lambda x: abs(x - t))
+            if abs(best - t) <= snap:
+                t = start if abs(best - (start + L)) < 1e-4 else best
+    times = [t] + ([start + L] if abs(t - start) < 1e-4 else [])
+    keys = [(k.co.x, k.co.y, k.interpolation) for k in fc.keyframe_points
+            if all(abs(k.co.x - tt) > 1e-3 for tt in times)]
+    keys += [(tt, v, 'BEZIER') for tt in times]
+    _write_keys(fc, keys)
+
+
+def _fmt(p, name, v):
+    sub = p.bl_rna.properties[name].subtype
+    if sub == 'ANGLE':
+        return f"{math.degrees(v):.0f}°"
+    if sub == 'DISTANCE':
+        return f"{v * 100:.1f} cm"
+    return f"{v:.3f}"
+
+
+def adjust_apply(context, ob):
+    """Work out what the hand-made changes on this frame mean. Returns a
+    list of what was changed."""
+    scene = context.scene
+    p = scene.arantools_cycle
+    action = _action(ob)
+    ref = bpy.data.actions.get(_ADJ["ref"]) if _ADJ["ref"] else None
+    if ref is None:
+        raise ValueError("Nothing to compare with: enter Adjust by Hand again.")
+    start, L = loop_range(scene)
+    f = scene.frame_current + scene.frame_subframe
+    fwd = _FORWARD[p.forward]
+    P = ob.pose.bones
+    static = _ADJ["static"]
+    done = []
+
+    def base_val(act, pb, prop, i, t):
+        fc = _find_action_fcurve(act, _bone_path(pb.name, prop), i) if act else None
+        if fc is not None and len(fc.keyframe_points):
+            return fc.evaluate(t)
+        st = static.get(pb.name)
+        if st and prop in st:
+            return st[prop][i]
+        return _DEFAULTS[prop][i]
+
+    def delta(pb, prop):
+        now = list(getattr(pb, prop))
+        return [now[i] - base_val(ref, pb, prop, i, f) for i in range(len(now))]
+
+    wanted = {}                               # setting -> [changes]
+
+    def want(name, d):
+        if abs(d) > _ADJ_EPS:
+            wanted.setdefault(name, []).append(d)
+
+    # ---- feet ----------------------------------------------------------
+    names = [n for n in (p.foot_l, p.foot_r) if n in P]
+    feet = []
+    try:
+        feet = [_FootRig(ob, n, fwd) for n in names]
+    except ValueError:
+        feet = []
+    if len(feet) == 2:
+        apply_centers(ob, p, feet, start, L)
+    air = is_air_run(p)
+    Dc = min(p.contact_frames, L * 0.8)
+    Dp = min(p.toe_off_frames, Dc * 0.6)
+    Ds = Dc - Dp
+    e = p.foot_ease
+    Dr = min(p.reach_frames * (1 + 1.5 * e), (L - Dc) * 0.45)
+    t_lift = Dc + p.lift_at * (1 - 0.5 * e) * (L - Dc - Dr)
+    t_reach = L - Dr
+    for k, fr in enumerate(feet):
+        pb = fr.pb
+        dl = Vector(delta(pb, 'location'))
+        dr = delta(pb, 'rotation_euler')
+        J = fr.Jinv.inverted()
+        dh = J @ dl
+        dth = dr[fr.pitch_index] * fr.pitch_sign
+        side_name = "Left" if k == 0 else "Right"
+        # the foot's other two turns (toes in / out, roll) are yours: keyed
+        # here, and mirrored on the other foot half a loop later
+        other = [i for i in range(3) if i != fr.pitch_index and abs(dr[i]) > _ADJ_EPS]
+        if other:
+            mpb = feet[1 - k].pb if len(feet) == 2 else None
+            flip = mirror_anim._FLIP['rotation_euler']
+            for i in other:
+                fc = _ensure_fcurve(ob, action, pb.name, 'rotation_euler', i)
+                if fc is not None:
+                    if not len(fc.keyframe_points):
+                        v0 = base_val(None, pb, 'rotation_euler', i, f)
+                        _write_keys(fc, [(start, v0, 'BEZIER'), (start + L, v0, 'BEZIER')])
+                    _insert_looping(fc, f, base_val(ref, pb, 'rotation_euler', i, f) + dr[i],
+                                    start, L)
+                if mpb is not None:
+                    fc = _ensure_fcurve(ob, action, mpb.name, 'rotation_euler', i)
+                    if fc is not None:
+                        if not len(fc.keyframe_points):
+                            v0 = base_val(None, mpb, 'rotation_euler', i, f)
+                            _write_keys(fc, [(start, v0, 'BEZIER'), (start + L, v0, 'BEZIER')])
+                        s = -1.0 if i in flip else 1.0
+                        t2 = f + L / 2
+                        _insert_looping(fc, t2, base_val(ref, mpb, 'rotation_euler', i, t2)
+                                        + s * dr[i], start, L, snap=0.75)
+            done.append(f"{side_name} foot: turn / roll keyed here, mirrored on the other foot")
+        if dh.length <= _ADJ_EPS and abs(dth) <= _ADJ_EPS:
+            continue
+        if air:
+            done.append(f"{side_name} foot: Air Run has no stride poses to adjust "
+                        "(raise Time on Ground first)")
+            continue
+        out = Vector((fr.h0.x, fr.h0.y, 0))
+        out = out - fwd * out.dot(fwd)
+        if out.length > 1e-6:
+            want("step_width", dh.dot(out.normalized()))
+        dx, dz = dh.dot(fwd), dh.z
+        tau = (f - (start + p.contact_start + k * L / 2)) % L
+        head_now = fr.h0 + J @ Vector(pb.location)
+        x_abs = (head_now - fr.h0).dot(fwd) - fr.center_shift - p.contact_offset
+        z_abs = head_now.z - fr.h0.z
+        if tau <= Dc:
+            want("contact_offset", dx)
+            if tau > Ds and Dp > 1e-6:
+                u = (tau - Ds) / Dp
+                w = u * u * (3 - 2 * u)
+                if w > 0.2:
+                    want("toe_off_angle", dth / w)
+            where = "on the ground"
+        elif abs(tau - t_lift) <= abs(tau - t_reach):
+            if is_humanoid(p):
+                want("kick_back", -dx if p.kick_back > 1e-6 else -x_abs)
+            want("lift_height", dz)
+            want("curl_angle", dth)
+            where = "at its heel kick"
+        else:
+            if is_humanoid(p):
+                want("front_reach", dx if p.front_reach > 1e-6 else x_abs)
+                want("knee_drive", dz if p.knee_drive > 1e-6 else z_abs)
+            want("reach_angle", -dth)
+            where = "at its front pose"
+        done.append(f"{side_name} foot read {where}")
+
+    # ---- hips: height is planned, the rest is yours ---------------------
+    hip = P.get(p.hip_bone)
+    if hip is not None:
+        dl = Vector(delta(hip, 'location'))
+        if dl.length > _ADJ_EPS:
+            Jh = (hip.matrix @ hip.matrix_basis.inverted_safe()).to_3x3()
+            want("hip_height", (Jh @ dl).z)
+
+    for name, ds in wanted.items():
+        old = getattr(p, name)
+        setattr(p, name, old + sum(ds) / len(ds))
+        new = getattr(p, name)
+        if abs(new - old) > 1e-6:
+            label = (_HUMAN_LABELS.get(name) if is_humanoid(p) else None)                 or p.bl_rna.properties[name].name
+            done.append(f"{label} {_fmt(p, name, old)} > "
+                        f"{_fmt(p, name, new)}")
+
+    # ---- everything else: keyed into the original, mirrored half a loop on
+    planned = _planned_bones(ob, p)
+    targets = [backup_of(action)]
+    for key in (_LOOPBASE_KEY, _SNAPBASE_KEY):
+        a = action.get(key)
+        if isinstance(a, bpy.types.Action):
+            targets.append(a)
+    targets = [t for t in targets if t is not None]
+    n_bones = 0
+    for pb in _pose_candidates(ob, ref):
+        if pb.name in planned:
+            continue
+        props = [_rot_prop(pb)] + ([] if pb.name == p.hip_bone else ['location'])
+        hit = False
+        for prop in props:
+            d = delta(pb, prop)
+            if not any(abs(x) > _ADJ_EPS for x in d):
+                continue
+            hit = True
+            mname = mirror_anim._mirror_name(pb.name)
+            mpb = P.get(mname) if mname else pb
+            flip = mirror_anim._FLIP.get(prop, ())
+            for tgt in targets:
+                for i, di in enumerate(d):
+                    for bone, t, dv, snap in ((pb, f, di, 0.0),
+                                              (mpb, f + L / 2, -di if i in flip else di, 0.75)):
+                        if bone is None:
+                            continue
+                        path = _bone_path(bone.name, prop)
+                        fc = _find_action_fcurve(tgt, path, i)
+                        if fc is None or not len(fc.keyframe_points):
+                            fc = fc or _fcurve_in(tgt, path, i, bone.name)
+                            if fc is None:
+                                continue
+                            v0 = base_val(None, bone, prop, i, t)
+                            _write_keys(fc, [(start, v0, 'BEZIER'), (start + L, v0, 'BEZIER')])
+                        _insert_looping(fc, t, fc.evaluate(start + (t - start) % L) + dv,
+                                        start, L, snap)
+        n_bones += hit
+    if n_bones:
+        if _CHAIN_BASE_KEY in action.keys():
+            del action[_CHAIN_BASE_KEY]
+        if targets:
+            done.append(f"{n_bones} other bone(s) keyed into the original here, mirrored "
+                        "half a loop later")
+        else:
+            done.append(f"{n_bones} other bone(s) changed but there is no original to key")
+    return done
+
+
+class ARANTOOLS_OT_CycleAdjust(Operator):
+    """Adjust by Hand. Enter, go to any frame and move things on the
+character, then Apply: the tool compares with what it had keyed there.
+Feet: the frame decides what changes (heel kick: Kick Back / Kick Height /
+Foot Angle Behind; front pose: Front Reach / Knee Drive / Foot Angle in
+Front; on the ground: Feet Forward / Back, Heel Rise Angle; sideways: Step
+Width; turning the toes in or out or rolling the foot is keyed as is).
+Hips up / down: Base Height. Any other bone: keyed into the original at that
+frame, and mirrored half a loop later"""
+    bl_idname = "arantools.cycle_adjust"
+    bl_label = "Adjust by Hand"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    action: EnumProperty(items=[('ENTER', "Enter", ""), ('APPLY', "Apply", ""),
+                                ('CANCEL', "Cancel", "")])
+
+    @classmethod
+    def poll(cls, context):
+        ob = _rig(context)
+        return (ob is not None and is_humanoid(context.scene.arantools_cycle)
+                and backup_of(_action(ob)) is not None)
+
+    def execute(self, context):
+        ob = _rig(context)
+        p = context.scene.arantools_cycle
+        if self.action == 'ENTER':
+            adjust_enter(context, ob)
+            self.report({'INFO'}, "Adjust by Hand: go to a frame, move things, then Apply.")
+        elif self.action == 'CANCEL':
+            ref = bpy.data.actions.get(_ADJ["ref"]) if _ADJ["ref"] else None
+            if ref is not None:                 # auto-keyed changes: undo them
+                act = _action(ob)
+                for fc in _iter_action_fcurves(ref):
+                    dst = _find_action_fcurve(act, fc.data_path, fc.array_index)
+                    if dst is not None:
+                        mirror_anim._copy_curve(fc, dst, False)
+            _adjust_end(context)
+            context.scene.frame_set(context.scene.frame_current)
+            refresh(context)
+        else:
+            try:
+                with suspended():
+                    done = adjust_apply(context, ob)
+            except ValueError as e:
+                _adjust_end(context)
+                self.report({'ERROR'}, str(e))
+                return {'CANCELLED'}
+            _adjust_end(context)
+            context.scene.frame_set(context.scene.frame_current)
+            refresh(context)
+            msg = "; ".join(done) if done else "nothing was moved on this frame"
+            APPLY_MSG[context.scene.name] = ('INFO', "Adjusted: " + msg)
+            self.report({'INFO'}, "Adjust by Hand: " + msg)
+        _tag_redraw(context)
+        return {'FINISHED'}
+
+
 # ============================================================================
 # Check / Fix / Clean
 # ============================================================================
@@ -4621,6 +4933,7 @@ classes = [
     ARANTOOLS_OT_CycleCapturePose,
     ARANTOOLS_OT_CycleShowPose,
     ARANTOOLS_OT_CycleBuildPoses,
+    ARANTOOLS_OT_CycleAdjust,
     ARANTOOLS_OT_CycleCheck,
     ARANTOOLS_OT_CycleFix,
     ARANTOOLS_OT_CycleClean,

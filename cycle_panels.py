@@ -136,6 +136,19 @@ def draw_top(layout, context):
     r.operator("arantools.cycle_restore", icon='LOOP_BACK')
     if ct.is_humanoid(p):
         col.operator("arantools.cycle_store_original", icon='FILE_TICK')
+        if p.adjusting:
+            box = layout.box()
+            t = box.column(align=True)
+            t.scale_y = 0.8
+            t.label(text="Adjusting by hand", icon='VIEW_PAN')
+            t.label(text="Go to a frame, move the feet, hips")
+            t.label(text="or anything else, then Apply.")
+            r = box.row(align=True)
+            r.scale_y = 1.4
+            r.operator("arantools.cycle_adjust", text="Apply", icon='CHECKMARK').action = 'APPLY'
+            r.operator("arantools.cycle_adjust", text="Cancel", icon='X').action = 'CANCEL'
+        else:
+            col.operator("arantools.cycle_adjust", icon='VIEW_PAN').action = 'ENTER'
 
     info = layout.column(align=True)
     info.scale_y = 0.8

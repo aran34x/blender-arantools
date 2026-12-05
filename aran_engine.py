@@ -323,6 +323,24 @@ def export_rig(context, armature, meshes, path):
     return path
 
 
+# Copies animation tools keep beside an action (the Cycle Tool's backup and compare versions,
+# pose bases): they are in the file to work with, not animations of the game.
+_WORKING_ACTION_ENDS = ("_before_cycle", "_cycle", "_pose_base")
+
+
+def working_action_names():
+    """Names of the actions the engine must not turn into Animations."""
+    names = []
+    for action in bpy.data.actions:
+        base = action.name
+        head, dot, tail = base.rpartition(".")
+        if dot and tail.isdigit():
+            base = head
+        if base.endswith(_WORKING_ACTION_ENDS):
+            names.append(action.name)
+    return names
+
+
 def write_rig_files(context, folder):
     """Exports every rigged character of the scene into `folder`. Returns (rigs, skip):
     `rigs` for the engine ({name, uid, file, meshes, armature}) and `skip`, the names of the
@@ -348,6 +366,7 @@ def write_rig_files(context, folder):
             "file": path,
             "armature": armature.name,
             "meshes": [m.name for m in meshes],
+            "skipActions": working_action_names(),
         })
         skip.update(m.name for m in meshes)
     return rigs, sorted(skip)
