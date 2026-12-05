@@ -325,8 +325,8 @@ def export_rig(context, armature, meshes, path):
 
 
 # Copies animation tools keep beside an action (the Cycle Tool's backups, compare versions and
-# bases: <name>_before_cycle, <name>_cycle, <name>_loop_base ...): they are in the file to work with, not animations of the game.
-_WORKING_ACTION = re.compile(r"(_cycle|_adjust_ref|_before_[a-z]+|_[a-z]+_base)$")
+# bases: <name>_before_cycle, <name>_cycle, <name>_loop_base, the Physics Pass <name>_before_physics, <name>_physics ...): they are in the file to work with, not animations of the game.
+_WORKING_ACTION = re.compile(r"(_cycle|_physics|_physics_old|_adjust_ref|_before_[a-z]+|_[a-z]+_base)$")
 
 
 def working_action_names():

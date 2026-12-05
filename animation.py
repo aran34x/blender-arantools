@@ -309,8 +309,8 @@ class ARANTOOLS_AnimOrg_Props(bpy.types.PropertyGroup):
     )
     action_index: bpy.props.IntProperty(default=0)
     show_cycle_backups: bpy.props.BoolProperty(
-        name="Cycle Tool Backups",
-        description="Show the copies the Cycle Tool keeps: the action as it "
+        name="Tool Backups",
+        description="Show the copies the Cycle Tool and Physics Pass keep: the action as it "
                     "was before the tool changed it (<name>_before_cycle) and "
                     "the tool's version left by Restore Original (<name>_cycle)",
         default=False,
@@ -399,9 +399,16 @@ _CYCLE_IS_VERSION_KEY = "arantools_cycle_is_version"  # on <name>_cycle
 _CYCLE_NO_BACKUP_KEY = "arantools_cycle_no_backup"    # backups were removed: make no new one
 
 
+_PHYSICS_BACKUP_KEY = "arantools_physics_backup"          # see physics_pass
+_PHYSICS_EXTRA_KEYS = ("arantools_physics_is_backup", "arantools_physics_is_version")
+
+
 def is_cycle_extra(action):
-    """True for the copies the Cycle Tool keeps beside the artist's actions."""
+    """True for the copies the Cycle Tool and the Physics Pass keep beside the
+    artist's actions (backups and compare versions)."""
     if action.get(_CYCLE_IS_BACKUP_KEY) or action.get(_CYCLE_IS_VERSION_KEY):
+        return True
+    if any(action.get(k) for k in _PHYSICS_EXTRA_KEYS):
         return True
     # A <name>_cycle left by Restore Original before it was tagged.
     return action.name.endswith("_cycle") and _CYCLE_BACKUP_KEY in action.keys()
@@ -493,7 +500,7 @@ def draw_action_list(layout, context, rows=8):
     if n:
         row = layout.row(align=True)
         row.prop(props, "show_cycle_backups", toggle=True, icon='RECOVER_LAST',
-                 text=f"Cycle Tool Backups ({n})")
+                 text=f"Tool Backups ({n})")
         row.operator("arantools.animorg_remove_cycle_backups", text="", icon='TRASH')
 
 
@@ -728,9 +735,9 @@ class ARANTOOLS_OT_AnimOrg_Delete(Operator):
 
 
 class ARANTOOLS_OT_AnimOrg_RemoveCycleBackups(Operator):
-    """Delete every copy the Cycle Tool keeps (<name>_before_cycle and <name>_cycle). Your own actions are not touched and no new backups are made for them; Restore Original stops working for them. A copy that is the active action of an object is kept"""
+    """Delete every copy the Cycle Tool and Physics Pass keep (<name>_before_cycle, <name>_cycle, <name>_before_physics, <name>_physics). Your own actions are not touched. Cycle Tool: no new backups are made for them and Restore Original stops working; Physics Pass: the next press keeps the current animation as the new original. A copy that is the active action of an object is kept"""
     bl_idname = "arantools.animorg_remove_cycle_backups"
-    bl_label = "Remove Cycle Tool Backups"
+    bl_label = "Remove Tool Backups"
     bl_options = {'REGISTER', 'UNDO'}
 
     def invoke(self, context, event):
@@ -743,15 +750,19 @@ class ARANTOOLS_OT_AnimOrg_RemoveCycleBackups(Operator):
                   if is_cycle_extra(a) and a not in in_use]
         gone = set(remove)
         for a in bpy.data.actions:
-            if a in gone or _CYCLE_BACKUP_KEY not in a.keys():
+            if a in gone:
                 continue
             if a.get(_CYCLE_BACKUP_KEY) in gone:
                 del a[_CYCLE_BACKUP_KEY]
                 a[_CYCLE_NO_BACKUP_KEY] = True
+            # Physics Pass: its next press keeps the current animation as
+            # the new original.
+            if a.get(_PHYSICS_BACKUP_KEY) in gone:
+                del a[_PHYSICS_BACKUP_KEY]
         for a in remove:
             bpy.data.actions.remove(a)
         kept = sum(1 for a in bpy.data.actions if is_cycle_extra(a))
-        self.report({'INFO'}, f"Removed {len(remove)} Cycle Tool backup(s)"
+        self.report({'INFO'}, f"Removed {len(remove)} tool backup(s)"
                     + (f", kept {kept} that is in use." if kept else "."))
         return {'FINISHED'}
 

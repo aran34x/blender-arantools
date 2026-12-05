@@ -18,6 +18,9 @@ from . import inertia
 from . import jiggle_wave
 from . import mirror_anim
 from . import cycle_tool
+from . import ballistic
+from . import ground_pass
+from . import physics_pass
 from . import naming
 from . import weight_tools
 from . import organization
@@ -142,6 +145,7 @@ _TOOL_REGISTRY = [
     ('bone_renamer',   'Bone Renamer',           'Rename bones using a custom token-based format string with auto-counters',        'SCENE',       'SORTALPHA',          '_draw_t_bone_renamer',   False),
     ('anim_org',       'Animation Organization', 'Manage an armature\'s actions: list, create (with Fake User), and auto-set the timeline from a "_NNN" duration suffix', 'ANIMATION', 'ACTION',           '_draw_t_anim_org',       False),
     ('cycle_tool',     'Cycle Tool',             'Build looping run/walk cycles from a few settings: feet, hips, spine, neck, tail and toes, written as minimal keys. Yellow dots mark settings that make the motion jerky (hover them)', 'ANIMATION', 'CON_FLOOR', '_draw_t_cycle_tool', False),
+    ('ballistic',      'Physics Pass',           'Make a rough keyed animation physical. In the air: the centre of mass follows a gravity parabola and the spin keeps constant angular momentum. On the ground: the hips shift so the balance point stays over the feet and the body never falls faster than gravity. One button; the original is kept and can be restored. ARP biped defaults', 'ANIMATION', 'PHYSICS', '_draw_t_ballistic', False),
     ('spring_smooth',  'Spring Smooth Curves',   'Damped-spring resample of selected pose bones\' transform curves. Smooths motion between keyframes while preserving stop points', 'ANIMATION', 'IPO_BOUNCE',     '_draw_t_spring_smooth',  False),
     ('inertia_fix',    'Inertia Fix',            'Weighted inertia that moves your existing keys and re-aims handles instead of baking samples. Loop-aware', 'ANIMATION', 'FORCE_DRAG', '_draw_t_inertia_fix', False),
     ('jiggle_bake',    'Jiggle Bake (Loop)',     'Simulate jiggle physics on chosen bones over the scene frame range and bake a seamless loop. Every run restarts from the original animation', 'ANIMATION', 'FORCE_HARMONIC', '_draw_t_jiggle_bake', False),
@@ -227,7 +231,7 @@ _NPANEL_TOOLS = {
     'EXPORT': ['arp_export', 'export_sets'],
     'BAKING': ['normal_bake', 'multires_setup', 'decal_projector'],
     'NAMING': ['seq_namer', 'bone_renamer'],
-    'ANIMATION': ['anim_org', 'cycle_tool', 'spring_smooth', 'inertia_fix', 'jiggle_bake', 'wave_bake', 'mirror_anim', 'noise_bones', 'anim_loop'],
+    'ANIMATION': ['anim_org', 'cycle_tool', 'ballistic', 'spring_smooth', 'inertia_fix', 'jiggle_bake', 'wave_bake', 'mirror_anim', 'noise_bones', 'anim_loop'],
     'EXTRAS': ['tree_rings', 'primitive_buildings', 'tree_retopo'],
     'HAIRCARDS': ['feather_cards'],
     'DATABAKE': ['vcol_flow'],
@@ -2080,6 +2084,9 @@ class _ToolDraws:
         col.operator("arantools.decimate_smooth_curves",
                      text="Decimate Only", icon='SHARPCURVE')
 
+    def _draw_t_ballistic(self, layout, context):
+        physics_pass.draw_inline(layout, context)
+
     def _draw_t_inertia_fix(self, layout, context):
         col = layout.column(align=True)
         col.label(text='Select bones (Pose) or objects.', icon='INFO')
@@ -2495,6 +2502,8 @@ def register():
     jiggle_wave.register()
     mirror_anim.register()
     cycle_tool.register()
+    ballistic.register()
+    physics_pass.register()
     naming.register()
     weight_tools.register()
     organization.register()
@@ -2588,6 +2597,8 @@ def unregister():
     for _mod in (
         scene_rescale,
         aran_engine,
+        physics_pass,
+        ballistic,
         cycle_tool,
         mirror_anim,
         jiggle_wave,
