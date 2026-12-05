@@ -478,7 +478,7 @@ class ARANTOOLS_PG_Ballistic(PropertyGroup):
                ('KEEP_HEIGHT', "Keep Height",
                 "Keep the keyed jump height; the airtime is retimed to match "
                 "Gravity (keys after the landing shift, the scene end moves)")],
-        default='KEEP_BOTH')
+        default='KEEP_HEIGHT')
     fix_spin: BoolProperty(
         name="Spin", default=True,
         description="Constant angular momentum in the air (a body can't start "
@@ -533,10 +533,16 @@ def _prepare(context, ob, op):
     if st.root_bone not in ob.pose.bones:
         op.report({'ERROR'}, f"Root control '{st.root_bone}' not found.")
         return None
-    contacts = [n for n in _names(st.contact_bones) if n in ob.pose.bones]
-    if not contacts:
+    ctrls = [n for n in _names(st.contact_bones) if n in ob.pose.bones]
+    if not ctrls:
         op.report({'ERROR'}, "None of the Contact Bones exist on this rig.")
         return None
+    # Contacts are read from the real (deform) feet on the controls' sides:
+    # an IK target can sit on the floor while the leg can't reach it yet.
+    sides = {_side(n) for n in ctrls}
+    contacts = [b.name for b in ob.data.bones
+                if b.use_deform and _category(b.name) == 'FOOT'
+                and _side(b.name) in sides] or ctrls
     mass = mass_model(ob)
     if not mass:
         op.report({'ERROR'}, "The armature has no deform bones (mass model).")
@@ -605,6 +611,19 @@ def run_air(context, ob, P):
     s = _sample(context, ob, P['frames'], P['mass'], P['contacts'], driven)
     flights, edge = _flights(_contact_mask(s, P['tol']))
 
+    # How much of the body's correction each IK foot / hand takes: none while
+    # it is near its lowest point (on the floor: it leaves and lands on the
+    # keyed frames, no pop), all of it once lifted Limb Clearance above.
+    # Carried rigidly they popped off / onto the floor; blended by time they
+    # followed the keyed hang instead of the new arc.
+    mw = ob.matrix_world
+    clear = max(1e-6, _LIMB_CLEARANCE * _character_height(ob))
+    limb_w = {}
+    for name in driven:
+        z = np.array([(mw @ pm).translation.z for pm, *_r in s.drv[name]])
+        u = np.clip((z - z.min()) / clear, 0.0, 1.0)
+        limb_w[name] = u * u * (3.0 - 2.0 * u)
+
     worst_spin = 0.0
     for a, b in flights:
         g = P['g']
@@ -618,19 +637,16 @@ def run_air(context, ob, P):
             thetas = _spin_correction(s, a, b, P['dt'], st.strength)
         else:
             thetas = [np.zeros(3)] * (b - a + 1)
-        Gs = []
-        for k, i in enumerate(range(a, b + 1)):
-            c = Vector(s.com[i])
-            th = thetas[k]
-            ang = float(np.linalg.norm(th))
-            worst_spin = max(worst_spin, ang)
-            R = (Matrix.Rotation(ang, 4, Vector(th / ang)) if ang > 1e-9
-                 else Matrix.Identity(4))
-            Gs.append(Matrix.Translation(c + Vector(dcs[k])) @ R
-                      @ Matrix.Translation(-c))
+        for k in range(b - a + 1):
+            worst_spin = max(worst_spin, float(np.linalg.norm(thetas[k])))
         for name in driven:
             pb = ob.pose.bones[name]
-            rows = _rows_for(ob, pb, s.drv[name], a, b, s.frames, Gs)
+            G_list = []
+            for k, i in enumerate(range(a, b + 1)):
+                w = 1.0 if name == st.root_bone else limb_w[name][i]
+                G_list.append(_rigid(Vector(s.com[i]), Vector(dcs[k]),
+                                     thetas[k], w))
+            rows = _rows_for(ob, pb, s.drv[name], a, b, s.frames, G_list)
             _write_bone(ob, action, name, rows, s.frames[a], s.frames[b])
 
     scene.frame_set(scene.frame_current)
@@ -640,6 +656,17 @@ def run_air(context, ob, P):
         notes.append(f"{edge} airborne part(s) at the range ends skipped.")
     print("[Physics] moved with the body in the air:", ", ".join(driven))
     return notes
+
+
+_LIMB_CLEARANCE = 0.1  # x character height: an IK foot / hand this far up moves with the body
+
+
+def _rigid(c, d, theta, w):
+    """Rotate by w*theta about the COM c, then move by w*d (world 4x4)."""
+    ang = float(np.linalg.norm(theta)) * w
+    R = (Matrix.Rotation(ang, 4, Vector(theta / np.linalg.norm(theta)))
+         if ang > 1e-9 else Matrix.Identity(4))
+    return Matrix.Translation(c + d * w) @ R @ Matrix.Translation(-c)
 
 
 def _key_empty(context, name, frames, pts, display, ob=None):

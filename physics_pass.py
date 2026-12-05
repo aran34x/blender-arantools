@@ -23,7 +23,8 @@ from .animation import _assign_action, _iter_action_fcurves
 BACKUP_KEY = "arantools_physics_backup"        # on the action: its backup
 IS_BACKUP_KEY = "arantools_physics_is_backup"  # on the backup
 IS_VERSION_KEY = "arantools_physics_is_version"  # <name>_physics (Restore)
-SHIFT_KEY = "arantools_physics_end_shift"      # frames Keep Height added
+SHIFT_KEY = "arantools_physics_end_shift"      # old files: frames Keep Height added
+RANGE_KEY = "arantools_physics_frame_range"    # on the backup: the clip's range
 
 
 def backup_of(action):
@@ -31,7 +32,7 @@ def backup_of(action):
     return b if isinstance(b, bpy.types.Action) else None
 
 
-def _make_backup(action):
+def _make_backup(context, action):
     if not any(True for _ in _iter_action_fcurves(action)):
         return None
     b = action.copy()
@@ -41,6 +42,8 @@ def _make_backup(action):
         if k in b.keys():
             del b[k]
     b[IS_BACKUP_KEY] = True
+    sc = context.scene
+    b[RANGE_KEY] = (sc.frame_start, sc.frame_end)
     action[BACKUP_KEY] = b
     return b
 
@@ -48,14 +51,20 @@ def _make_backup(action):
 def _from_backup(context, ob, action, keep_as=None):
     """Replace `action` (on `ob`) by a fresh copy of its backup. The old one
     is kept as `keep_as` (tagged, hidden) or removed when nothing else uses
-    it. Undoes the frames a Keep Height retime added."""
+    it. Puts back the clip's frame range (a Keep Height retime changes it)."""
     b = backup_of(action)
     name = action.name
-    shift = int(action.get(SHIFT_KEY, 0))
-    if shift:
-        context.scene.frame_end -= shift
+    sc = context.scene
+    rng = b.get(RANGE_KEY)
+    if rng is not None:
+        sc.frame_start, sc.frame_end = int(rng[0]), int(rng[1])
+    else:                                   # backup from an older version
+        sc.frame_end -= int(action.get(SHIFT_KEY, 0))
+        b[RANGE_KEY] = (sc.frame_start, sc.frame_end)
     new = b.copy()
-    del new[IS_BACKUP_KEY]
+    for k in (IS_BACKUP_KEY, RANGE_KEY):
+        if k in new.keys():
+            del new[k]
     new[BACKUP_KEY] = b
     new.use_fake_user = True
     action.name = keep_as or (name + "_physics_old")
@@ -108,10 +117,9 @@ gravity arc with constant spin. The first press keeps the original
             return {'CANCELLED'}
 
         if backup_of(action) is None:
-            _make_backup(action)
+            _make_backup(context, action)
         elif st.from_original:
             action = _from_backup(context, ob, action)
-        end0 = context.scene.frame_end
 
         P = B._prepare(context, ob, self)
         gs0, s0, _ = G.check(context, ob, P)
@@ -122,9 +130,6 @@ gravity arc with constant spin. The first press keeps the original
             moved = G.run_ground(context, ob, P)
         air = B.run_air(context, ob, P) if st.do_air else []
 
-        shift = context.scene.frame_end - end0
-        if shift:
-            action[SHIFT_KEY] = int(action.get(SHIFT_KEY, 0)) + shift
         P = B._prepare(context, ob, self)
         gs1, s1, _ = G.check(context, ob, P)
         after = G.describe(gs1, s1, P)
