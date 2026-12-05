@@ -399,16 +399,18 @@ _CYCLE_IS_VERSION_KEY = "arantools_cycle_is_version"  # on <name>_cycle
 _CYCLE_NO_BACKUP_KEY = "arantools_cycle_no_backup"    # backups were removed: make no new one
 
 
-_PHYSICS_BACKUP_KEY = "arantools_physics_backup"          # see physics_pass
-_PHYSICS_EXTRA_KEYS = ("arantools_physics_is_backup", "arantools_physics_is_version")
+# Other one-button tools (anim_backup.py): arantools_<tag>_backup on the action,
+# arantools_<tag>_is_backup / _is_version on their hidden copies.
+_TOOL_EXTRA = re.compile(r"^arantools_[a-z]+_is_(backup|version)$")
+_TOOL_BACKUP = re.compile(r"^arantools_[a-z]+_backup$")
 
 
 def is_cycle_extra(action):
-    """True for the copies the Cycle Tool and the Physics Pass keep beside the
+    """True for the copies the Cycle Tool, Physics Pass and Cartoonize keep beside the
     artist's actions (backups and compare versions)."""
     if action.get(_CYCLE_IS_BACKUP_KEY) or action.get(_CYCLE_IS_VERSION_KEY):
         return True
-    if any(action.get(k) for k in _PHYSICS_EXTRA_KEYS):
+    if any(_TOOL_EXTRA.match(k) and action.get(k) for k in action.keys()):
         return True
     # A <name>_cycle left by Restore Original before it was tagged.
     return action.name.endswith("_cycle") and _CYCLE_BACKUP_KEY in action.keys()
@@ -735,7 +737,7 @@ class ARANTOOLS_OT_AnimOrg_Delete(Operator):
 
 
 class ARANTOOLS_OT_AnimOrg_RemoveCycleBackups(Operator):
-    """Delete every copy the Cycle Tool and Physics Pass keep (<name>_before_cycle, <name>_cycle, <name>_before_physics, <name>_physics). Your own actions are not touched. Cycle Tool: no new backups are made for them and Restore Original stops working; Physics Pass: the next press keeps the current animation as the new original. A copy that is the active action of an object is kept"""
+    """Delete every copy the Cycle Tool, Physics Pass and Cartoonize keep (<name>_before_cycle, <name>_cycle, <name>_before_physics, <name>_before_cartoon ...). Your own actions are not touched. Cycle Tool: no new backups are made for them and Restore Original stops working; Physics Pass / Cartoonize: the next press keeps the current animation as the new original. A copy that is the active action of an object is kept"""
     bl_idname = "arantools.animorg_remove_cycle_backups"
     bl_label = "Remove Tool Backups"
     bl_options = {'REGISTER', 'UNDO'}
@@ -755,10 +757,12 @@ class ARANTOOLS_OT_AnimOrg_RemoveCycleBackups(Operator):
             if a.get(_CYCLE_BACKUP_KEY) in gone:
                 del a[_CYCLE_BACKUP_KEY]
                 a[_CYCLE_NO_BACKUP_KEY] = True
-            # Physics Pass: its next press keeps the current animation as
-            # the new original.
-            if a.get(_PHYSICS_BACKUP_KEY) in gone:
-                del a[_PHYSICS_BACKUP_KEY]
+            # Physics Pass, Cartoonize ...: the next press keeps the current
+            # animation as the new original.
+            for k in [k for k in a.keys() if _TOOL_BACKUP.match(k)
+                      and k != _CYCLE_BACKUP_KEY]:
+                if a.get(k) in gone:
+                    del a[k]
         for a in remove:
             bpy.data.actions.remove(a)
         kept = sum(1 for a in bpy.data.actions if is_cycle_extra(a))

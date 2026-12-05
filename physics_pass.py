@@ -18,74 +18,17 @@ from bpy.types import Operator
 
 from . import ballistic as B
 from . import ground_pass as G
-from .animation import _assign_action, _iter_action_fcurves
+from . import anim_backup as AB
 
-BACKUP_KEY = "arantools_physics_backup"        # on the action: its backup
-IS_BACKUP_KEY = "arantools_physics_is_backup"  # on the backup
-IS_VERSION_KEY = "arantools_physics_is_version"  # <name>_physics (Restore)
-SHIFT_KEY = "arantools_physics_end_shift"      # old files: frames Keep Height added
-RANGE_KEY = "arantools_physics_frame_range"    # on the backup: the clip's range
+TAG = "physics"     # anim_backup keys: arantools_physics_backup / _is_backup ...
 
 
 def backup_of(action):
-    b = action.get(BACKUP_KEY) if action is not None else None
-    return b if isinstance(b, bpy.types.Action) else None
-
-
-def _make_backup(context, action):
-    if not any(True for _ in _iter_action_fcurves(action)):
-        return None
-    b = action.copy()
-    b.name = action.name + "_before_physics"
-    b.use_fake_user = True
-    for k in (BACKUP_KEY, SHIFT_KEY):
-        if k in b.keys():
-            del b[k]
-    b[IS_BACKUP_KEY] = True
-    sc = context.scene
-    b[RANGE_KEY] = (sc.frame_start, sc.frame_end)
-    action[BACKUP_KEY] = b
-    return b
-
-
-def _from_backup(context, ob, action, keep_as=None):
-    """Replace `action` (on `ob`) by a fresh copy of its backup. The old one
-    is kept as `keep_as` (tagged, hidden) or removed when nothing else uses
-    it. Puts back the clip's frame range (a Keep Height retime changes it)."""
-    b = backup_of(action)
-    name = action.name
-    sc = context.scene
-    rng = b.get(RANGE_KEY)
-    if rng is not None:
-        sc.frame_start, sc.frame_end = int(rng[0]), int(rng[1])
-    else:                                   # backup from an older version
-        sc.frame_end -= int(action.get(SHIFT_KEY, 0))
-        b[RANGE_KEY] = (sc.frame_start, sc.frame_end)
-    new = b.copy()
-    for k in (IS_BACKUP_KEY, RANGE_KEY):
-        if k in new.keys():
-            del new[k]
-    new[BACKUP_KEY] = b
-    new.use_fake_user = True
-    action.name = keep_as or (name + "_physics_old")
-    new.name = name
-    _assign_action(ob, new)
-    if keep_as:
-        action.use_fake_user = True
-        action[IS_VERSION_KEY] = True
-        if BACKUP_KEY in action.keys():
-            del action[BACKUP_KEY]
-    elif action.users - int(action.use_fake_user) <= 0:
-        bpy.data.actions.remove(action)
-    else:                                  # still used elsewhere (NLA ...)
-        action[IS_VERSION_KEY] = True
-    context.view_layer.update()
-    return new
+    return AB.backup_of(action, TAG)
 
 
 def _action(ob):
-    ad = ob.animation_data if ob is not None else None
-    return ad.action if ad else None
+    return AB.action_of(ob)
 
 
 class ARANTOOLS_OT_PhysicsPass(Operator):
@@ -106,7 +49,7 @@ gravity arc with constant spin. The first press keeps the original
         ob = context.active_object
         st = context.scene.arantools_ballistic
         action = _action(ob)
-        if action.get(IS_BACKUP_KEY):
+        if AB.is_backup(action, TAG):
             self.report({'ERROR'}, f"'{action.name}' is a Physics Pass backup. "
                                    "Make the animation itself active.")
             return {'CANCELLED'}
@@ -116,10 +59,7 @@ gravity arc with constant spin. The first press keeps the original
         if B._prepare(context, ob, self) is None:
             return {'CANCELLED'}
 
-        if backup_of(action) is None:
-            _make_backup(context, action)
-        elif st.from_original:
-            action = _from_backup(context, ob, action)
+        AB.prepare(context, ob, TAG, st.from_original)
 
         P = B._prepare(context, ob, self)
         gs0, s0, _ = G.check(context, ob, P)
@@ -170,13 +110,7 @@ physics version is kept as <name>_physics (hidden with the backups) to compare""
                 and backup_of(_action(ob)) is not None)
 
     def execute(self, context):
-        ob = context.active_object
-        action = _action(ob)
-        name = action.name
-        old = bpy.data.actions.get(name + "_physics")
-        if old is not None and old.get(IS_VERSION_KEY) and old.users <= 1:
-            bpy.data.actions.remove(old)
-        _from_backup(context, ob, action, keep_as=name + "_physics")
+        name = AB.restore(context, context.active_object, TAG)
         context.scene.arantools_ballistic.report = ""
         self.report({'INFO'}, f"Restored '{name}'. The physics version is "
                               f"'{name}_physics'.")
