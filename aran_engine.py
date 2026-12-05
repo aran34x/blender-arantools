@@ -26,6 +26,7 @@ in. The file itself is not saved or changed.
 import hashlib
 import json
 import os
+import re
 import shutil
 import tempfile
 import threading
@@ -323,9 +324,9 @@ def export_rig(context, armature, meshes, path):
     return path
 
 
-# Copies animation tools keep beside an action (the Cycle Tool's backup and compare versions,
-# pose bases): they are in the file to work with, not animations of the game.
-_WORKING_ACTION_ENDS = ("_before_cycle", "_cycle", "_pose_base")
+# Copies animation tools keep beside an action (the Cycle Tool's backups, compare versions and
+# bases: <name>_before_cycle, <name>_cycle, <name>_loop_base ...): they are in the file to work with, not animations of the game.
+_WORKING_ACTION = re.compile(r"(_cycle|_adjust_ref|_before_[a-z]+|_[a-z]+_base)$")
 
 
 def working_action_names():
@@ -336,7 +337,7 @@ def working_action_names():
         head, dot, tail = base.rpartition(".")
         if dot and tail.isdigit():
             base = head
-        if base.endswith(_WORKING_ACTION_ENDS):
+        if _WORKING_ACTION.search(base):
             names.append(action.name)
     return names
 
