@@ -16,6 +16,7 @@ from . import auto_weights
 from . import animation
 from . import inertia
 from . import jiggle_wave
+from . import serpentine
 from . import mirror_anim
 from . import cycle_tool
 from . import ballistic
@@ -155,7 +156,7 @@ _TOOL_REGISTRY = [
     ('spring_smooth',  'Spring Smooth Curves',   'Damped-spring resample of selected pose bones\' transform curves. Smooths motion between keyframes while preserving stop points', 'ANIMATION', 'IPO_BOUNCE',     '_draw_t_spring_smooth',  False),
     ('inertia_fix',    'Inertia Fix',            'Weighted inertia that moves your existing keys and re-aims handles instead of baking samples. Loop-aware', 'ANIMATION', 'FORCE_DRAG', '_draw_t_inertia_fix', False),
     ('jiggle_bake',    'Jiggle Bake (Loop)',     'Simulate jiggle physics on chosen bones over the scene frame range and bake a seamless loop. Every run restarts from the original animation', 'ANIMATION', 'FORCE_HARMONIC', '_draw_t_jiggle_bake', False),
-    ('wave_bake',      'Wave Bake (Chain)',      'Bake a looping travelling wave along the selected bone chain. Every run restarts from the original animation', 'ANIMATION', 'MOD_WAVE', '_draw_t_wave_bake', False),
+    ('wave_bake',      'Serpentine Wave (Chain)', 'Looping wave travelling along a bone chain, head to tail (up-down, side-to-side, twist). Reads an existing serpentine into settings; New Version makes editable variants', 'ANIMATION', 'MOD_WAVE', '_draw_t_wave_bake', False),
     ('mirror_anim',    'Mirror Animation',       'Copy the keys of the selected bones onto their mirror bones (.L/.R, _l/_r). Keys and handles are copied, not resampled', 'ANIMATION', 'MOD_MIRROR', '_draw_t_mirror_anim', False),
     ('noise_bones',    'Noise on Bones',         'Add procedural noise FCurve modifiers to pose bones for organic motion',          'ANIMATION',    'FORCE_TURBULENCE',   '_draw_t_noise_bones',    False),
     ('anim_loop',      'Animation Loop Tools',   'Tools for looping animations', 'ANIMATION', 'FILE_REFRESH', '_draw_t_anim_loop', False),
@@ -2182,60 +2183,7 @@ class _ToolDraws:
         row.operator('arantools.mirror_anim', text='Mirror to Other Side', icon='MOD_MIRROR')
 
     def _draw_t_wave_bake(self, layout, context):
-        scene = context.scene
-        p = scene.arantools_wave
-        col = layout.column(align=True)
-        col.label(text=f"Loop: {scene.frame_start}-{scene.frame_end}, "
-                       f"{scene.frame_end - scene.frame_start + 1} frames", icon='TIME')
-        col.label(text="Selected bones = chain (root to tip).", icon='INFO')
-        col.prop(p, "cycles", text="Frequency (x)")
-        col.prop(p, "phase_mode", text="Shape")
-        if p.phase_mode == 'WAVES':
-            col.prop(p, "chain_waves", text="Waves Along Chain")
-        else:
-            col.prop(p, "phase", text="Delay / Bone")
-        col.prop(p, "amplitude")
-        col.prop(p, "tip_scale")
-        col.prop(p, "z_offset")
-        col.prop(p, "key_mode")
-        if p.key_mode == 'STEPS':
-            col.prop(p, "key_step")
-        else:
-            col.prop(p, "snap_keys")
-        row = col.row(align=True)
-        row.prop(p, "reverse", toggle=True)
-        row.prop(p, "additive", toggle=True)
-        col.prop(p, "from_current", text="Use Start Pose", toggle=True, icon='TIME')
-        if p.from_current:
-            ob = context.active_object
-            raw = ob.get("arantools_wave_start") if ob else None
-            box = col.box()
-            if raw:
-                import json as _json
-                try:
-                    d = _json.loads(raw)
-                    box.label(text=f"Stored: frame {d['frame']}, {len(d['bones'])} bone(s)",
-                              icon='PINNED')
-                except ValueError:
-                    box.label(text="Stored pose unreadable", icon='ERROR')
-            else:
-                box.label(text="Nothing stored: uses current pose", icon='INFO')
-            r = box.row(align=True)
-            r.operator("arantools.wave_store_start", text="Store", icon='PINNED')
-            r.operator("arantools.wave_recall_start", text="Recall", icon='LOOP_BACK')
-            r.operator("arantools.wave_clear_start", text="", icon='X')
-        col.separator()
-        col.prop(p, "auto_rebake", toggle=True, icon='FILE_REFRESH')
-        if p.auto_rebake and jiggle_wave._auto_state.get('msg'):
-            col.label(text=jiggle_wave._auto_state['msg'], icon='INFO')
-        r = col.row()
-        r.scale_y = 1.4
-        r.operator("arantools.wave_bake", icon='MOD_WAVE')
-        row = col.row(align=True)
-        o = row.operator("arantools.rot_bake_restore", text="Restore Original", icon='LOOP_BACK')
-        o.kind = 'WAVE'
-        o = row.operator("arantools.rot_bake_commit", text="Keep Result", icon='CHECKMARK')
-        o.kind = 'WAVE'
+        serpentine.draw_inline(layout, context)
 
     def _draw_t_noise_bones(self, layout, context):
         scene = context.scene
@@ -2512,6 +2460,7 @@ def register():
     animation.register()
     inertia.register()
     jiggle_wave.register()
+    serpentine.register()
     mirror_anim.register()
     cycle_tool.register()
     ballistic.register()
@@ -2621,6 +2570,7 @@ def unregister():
         ballistic,
         cycle_tool,
         mirror_anim,
+        serpentine,
         jiggle_wave,
         inertia,
         feather_normals,

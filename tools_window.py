@@ -75,7 +75,6 @@ _TOOL_PROPS = {
     'tree': ('arantools_tree_branch', 'arantools_tree_lod'),
     'anim_org': ('arantools_anim_org',),
     'spring_smooth': ('arantools_curve_smooth',),
-    'wave_bake': ('arantools_wave',),
     'auto_weights': ('arantools_auto_weights',),
     'normal_bake': ('arantools_normal_bake',),
     'decal_projector': ('arantools_decal_projector',),

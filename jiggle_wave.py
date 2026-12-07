@@ -4,11 +4,9 @@
   run restarts from the ORIGINAL animation (a backup of the bones' rotation
   curves is kept in the action), so runs never accumulate. The simulation is
   pre-rolled until it is periodic, so the baked result loops seamlessly.
-* Wave Bake - a travelling sine wave along the selected bones (root -> tip),
-  periodic over the frame range, added on top of the original animation. Also
-  non-cumulative.
+(The old Wave Bake was replaced by the Serpentine tool, serpentine.py.)
 
-Both write per-frame rotation keys to the bones' rotation channels. Use
+It writes per-frame rotation keys to the bones' rotation channels. Use
 "Restore Original" to go back, "Keep Result" to drop the backup and accept.
 """
 
@@ -272,77 +270,6 @@ class ARANTOOLS_JiggleGroup(PropertyGroup):
     bone_index: IntProperty(default=0)
     settings: PointerProperty(type=ARANTOOLS_Jiggle_Props)
 
-class ARANTOOLS_Wave_Props(PropertyGroup):
-    amplitude: FloatVectorProperty(
-        name="Amplitude", size=3, subtype='XYZ', default=(15.0, 0.0, 0.0),
-        description="Wave rotation in degrees around each bone's local X / Y / "
-                    "Z (Y is the bone's length axis = twist)")
-    cycles: IntProperty(
-        name="Frequency",
-        description="Multiplies the sine input: how many full waves fit in the frame range (whole number so it loops). 1 = one slow wave, 4 = four times faster. Per-bone delay is multiplied too, so the wave shape stays the same",
-        default=1, min=1, soft_max=8)
-    phase_mode: EnumProperty(
-        name="Shape By",
-        description="How the wave is laid out along the chain",
-        items=[('WAVES', "Waves Along Chain",
-                "Set how many full S-curves you see along the chain at once"),
-               ('DEGREES', "Delay / Bone",
-                "Set the delay of each bone in degrees (advanced)")],
-        default='WAVES')
-    chain_waves: FloatProperty(
-        name="Waves Along Chain",
-        description="How many full waves (S-curves) are visible along the chain "
-                    "at any moment. 0.5 = a single C bend, 1 = one S, 2 = two S "
-                    "shapes... Independent from Frequency (which is how fast it moves)",
-        default=1.5, min=0.0, soft_max=6.0)
-    phase: FloatProperty(
-        name="Delay / Bone", description="How late each bone follows its parent, in degrees of the BASE wave (0 = whole chain moves together, 30 = gentle ripple)",
-        default=30.0, soft_min=-180.0, soft_max=180.0)
-    tip_scale: FloatProperty(
-        name="Tip Scale",
-        description="Amplitude multiplier at the tip relative to the root "
-                    "(0 = fade out, 1 = uniform, >1 = grow)",
-        default=1.0, min=0.0, soft_max=4.0)
-    z_offset: FloatProperty(
-        name="Z Phase Offset",
-        description="Extra phase for the Z axis. 90 with X and Z both set gives "
-                    "a circular motion",
-        default=90.0, soft_min=-180.0, soft_max=180.0)
-    reverse: BoolProperty(
-        name="Reverse", description="Wave travels tip -> root", default=False)
-    additive: BoolProperty(
-        name="Additive",
-        description="Add the wave to the existing animation (otherwise replace it)",
-        default=True)
-    auto_rebake: BoolProperty(
-        name="Auto Rebake",
-        description="Re-bake the keys automatically every time a wave setting changes "
-                    "(always restarts from the original animation / stored start pose)",
-        default=False)
-    from_current: BoolProperty(
-        name="From Current Frame",
-        description="Treat the pose at the current frame as the neutral pose: the wave "
-                    "starts from it (zero offset) at this frame and the pose is held "
-                    "for the whole range. Straighten the chain first, then bake. "
-                    "Overrides Additive",
-        default=True)
-    key_mode: EnumProperty(
-        name="Keys",
-        description="Which keys the wave creates",
-        items=[('EXTREMES', "Peaks & Valleys",
-                "Only key the peak and valley of the wave (plus the loop ends); "
-                "handles follow the true sine curve"),
-               ('STEPS', "Every N Frames", "Bake a key every N frames")],
-        default='EXTREMES')
-    snap_keys: BoolProperty(
-        name="Whole Frames",
-        description="Snap peak/valley keys to whole frames (otherwise they sit on "
-                    "the exact, possibly fractional, frame)",
-        default=True)
-    key_step: IntProperty(
-        name="Key Every", description="Frames between baked keys",
-        default=1, min=1, soft_max=4)
-
 
 # ---------------------------------------------------------------------------
 # Jiggle simulation
@@ -544,189 +471,6 @@ def bake_jiggle(context, obj, entries):
     scene.frame_set(scene.frame_current)
     return len(bones)
 
-_START_KEY = "arantools_wave_start"
-
-
-def _get_start_pose(obj):
-    """Stored wave start pose: {"frame": int, "bones": {name: {"prop", "vals"}}} or None."""
-    raw = obj.get(_START_KEY)
-    if not raw:
-        return None
-    try:
-        return json.loads(raw)
-    except ValueError:
-        return None
-
-
-# ---------------------------------------------------------------------------
-# Wave bake
-# ---------------------------------------------------------------------------
-
-def bake_wave(context, obj, names, p):
-    scene = context.scene
-    # Loop wraps right after frame_end: f1 = frame_end + 1 is the start again.
-    f0, f1 = scene.frame_start, scene.frame_end + 1
-    N = f1 - f0
-    if N < 2:
-        raise ValueError("Frame range is too short.")
-    sel = {n for n in names if n in obj.pose.bones}
-    bones = [obj.pose.bones[n] for n in sel]
-    if not bones:
-        raise ValueError("Select the bones of the chain first.")
-
-    # Wave index = number of selected ancestors (branches stay in sync).
-    def index_of(pb):
-        i, q = 0, pb.parent
-        while q is not None:
-            if q.name in sel:
-                i += 1
-            q = q.parent
-        return i
-
-    idx = {pb.name: index_of(pb) for pb in bones}
-    max_idx = max(idx.values()) or 1
-    bones.sort(key=_bone_depth)
-
-    bnames = [b.name for b in bones]
-    # "From Current Frame": the pose you see right now is the neutral pose
-    # (wave offset 0 there) and is held for the whole range. Must be read
-    # BEFORE the restore below, which would put the old pose back.
-    from_cur = p.from_current
-    stored = _get_start_pose(obj) if from_cur else None
-    if stored:
-        f_ref = min(max(int(stored["frame"]), f0), f1)
-    else:
-        f_ref = min(max(scene.frame_current, f0), f1) if from_cur else f0
-    live = {}
-    if from_cur:
-        for pb in bones:
-            ent = stored["bones"].get(pb.name) if stored else None
-            if ent is not None and ent["prop"] == _rot_prop(pb)[0]:
-                vals = tuple(ent["vals"])
-            else:
-                vals = tuple(getattr(pb, _rot_prop(pb)[0]))
-            live[pb.name] = _quat_from_vals(pb.rotation_mode, vals)
-    _backup_bones(obj, 'WAVE', bnames)
-    _restore_bones(obj, 'WAVE', set(bnames))
-    action = obj.animation_data.action
-
-    frames_step = list(range(f0, f1 + 1, p.key_step))
-    if frames_step[-1] != f1:
-        frames_step.append(f1)
-    amp = [math.radians(a) for a in p.amplitude]
-    sgn = -1.0 if p.reverse else 1.0
-    axis_ph = (0.0, math.pi * 0.5, math.radians(p.z_offset))
-    two_pi = 2.0 * math.pi
-    # Per-bone phase step in radians of the *final* sine argument (not scaled by Frequency).
-    if p.phase_mode == 'WAVES':
-        step_rad = two_pi * p.chain_waves / max_idx
-    else:
-        step_rad = math.radians(p.phase) * p.cycles
-
-    def extreme_frames(i):
-        """Frames where any active axis of this bone's wave peaks/bottoms out."""
-        out = []
-        shift = sgn * step_rad * i
-        for a in range(3):
-            if abs(amp[a]) < 1e-9:
-                continue
-            base = (math.pi * 0.5 - axis_ph[a] + shift) / p.cycles
-            step = math.pi / p.cycles
-            n0 = int(math.floor((-base) / step)) - 1
-            n1 = int(math.ceil((two_pi - base) / step)) + 1
-            for n in range(n0, n1 + 1):
-                f = f_ref + N / two_pi * (base + n * step)
-                if f0 - 1e-6 <= f <= f1 + 1e-6:
-                    out.append(min(max(f, f0), f1))
-        return out
-
-    def wave_quat(i, env, f):
-        theta = p.cycles * two_pi * (f - f_ref) / N - sgn * step_rad * i
-        return Euler((amp[0] * env * math.sin(theta + axis_ph[0]),
-                      amp[1] * env * math.sin(theta + axis_ph[1]),
-                      amp[2] * env * math.sin(theta + axis_ph[2])),
-                     'XYZ').to_quaternion()
-
-    for pb in bones:
-        i = idx[pb.name]
-        t = i / max_idx
-        env = 1.0 + (p.tip_scale - 1.0) * t
-        mode = pb.rotation_mode
-
-        def vals_at(f, prev):
-            if from_cur:
-                base = live[pb.name]
-            elif p.additive:
-                base = _quat_from_vals(mode, _eval_rot_vals(action, pb, f))
-            else:
-                base = Quaternion()
-            return _vals_from_quat(mode, base @ wave_quat(i, env, f), prev)
-
-        if p.key_mode == 'STEPS':
-            frames = frames_step
-        else:
-            fs = [float(f0), float(f1)] + extreme_frames(i)
-            if p.additive and not from_cur:
-                # Keep the keys the original animation already had.
-                prop, ncomp = _rot_prop(pb)
-                for c in range(ncomp):
-                    fc0 = _find_fc(action, _dp(pb, prop), c)
-                    if fc0 is not None:
-                        fs += [k.co[0] for k in fc0.keyframe_points if f0 <= k.co[0] <= f1]
-            if p.snap_keys:
-                fs = [float(round(f)) for f in fs]
-            fs.sort()
-            frames = []
-            for f in fs:
-                if not frames or f - frames[-1] > 1e-3:
-                    frames.append(f)
-            if len(frames) < 2:
-                frames = [float(f0), float(f1)]
-
-        prev, samples = None, []
-        for f in frames:
-            prev = vals_at(f, prev)
-            samples.append((f, prev))
-
-        if p.key_mode == 'STEPS':
-            _write_rot_samples(obj, pb, samples)
-            continue
-
-        # Peaks & valleys: key those frames only, with handles taken from the
-        # true curve slope (flat at peaks/valleys, correct at the loop ends),
-        # so a few keys still reproduce the smooth sine.
-        eps = 0.01
-        ncomp = len(samples[0][1])
-        slopes = []
-        for f, v in samples:
-            a = vals_at(f - eps, v)
-            b = vals_at(f + eps, v)
-            slopes.append([(b[c] - a[c]) / (2.0 * eps) for c in range(ncomp)])
-        prop, _n = _rot_prop(pb)
-        dp = _dp(pb, prop)
-        for c in range(ncomp):
-            fc = _find_fc(action, dp, c)
-            if fc is None:
-                pb.keyframe_insert(prop, index=c, frame=frames[0], group=pb.name)
-                fc = _find_fc(action, dp, c)
-            if fc is None:
-                continue
-            _clear_keys(fc)
-            fc.keyframe_points.add(len(samples))
-            for k, (kp, (f, v)) in enumerate(zip(fc.keyframe_points, samples)):
-                gl = (f - samples[k - 1][0]) if k > 0 else (samples[1][0] - f)
-                gr = (samples[k + 1][0] - f) if k < len(samples) - 1 else gl
-                kp.co = (f, v[c])
-                kp.interpolation = 'BEZIER'
-                kp.handle_left_type = 'FREE'
-                kp.handle_right_type = 'FREE'
-                s = slopes[k][c]
-                kp.handle_left = (f - gl / 3.0, v[c] - s * gl / 3.0)
-                kp.handle_right = (f + gr / 3.0, v[c] + s * gr / 3.0)
-            fc.update()
-    return len(bones)
-
-
 # ---------------------------------------------------------------------------
 # Operators
 # ---------------------------------------------------------------------------
@@ -911,102 +655,6 @@ as a seamless loop. Always restarts from the original animation (no accumulation
                               f"{context.scene.frame_start}-{context.scene.frame_end}.")
         return {'FINISHED'}
 
-class ARANTOOLS_OT_WaveBake(Operator):
-    """Bake a looping travelling wave onto the selected bones (root to tip) over
-the scene frame range. Restarts from the original animation on every run"""
-    bl_idname = "arantools.wave_bake"
-    bl_label = "Bake Wave"
-    bl_options = {'REGISTER', 'UNDO'}
-
-    @classmethod
-    def poll(cls, context):
-        return _pose_poll(context)
-
-    def execute(self, context):
-        ob = context.active_object
-        names = [pb.name for pb in (context.selected_pose_bones or [])]
-        try:
-            n = bake_wave(context, ob, names, context.scene.arantools_wave)
-        except ValueError as e:
-            self.report({'ERROR'}, str(e))
-            return {'CANCELLED'}
-        self.report({'INFO'}, f"Wave baked on {n} bone(s).")
-        return {'FINISHED'}
-
-
-class ARANTOOLS_OT_WaveStoreStart(Operator):
-    """Store the current pose of the selected bones (and the current frame) as the
-wave's start pose. Every bake from then on uses it, until you store a new one"""
-    bl_idname = "arantools.wave_store_start"
-    bl_label = "Store Start Pose"
-    bl_options = {'REGISTER', 'UNDO'}
-
-    @classmethod
-    def poll(cls, context):
-        ob = context.active_object
-        return context.mode == 'POSE' and ob is not None and ob.type == 'ARMATURE'
-
-    def execute(self, context):
-        ob = context.active_object
-        sel = context.selected_pose_bones or []
-        if not sel:
-            self.report({'WARNING'}, "Select the bones to store.")
-            return {'CANCELLED'}
-        data = _get_start_pose(ob) or {"frame": context.scene.frame_current, "bones": {}}
-        data["frame"] = context.scene.frame_current
-        for pb in sel:
-            prop, _n = _rot_prop(pb)
-            data["bones"][pb.name] = {"prop": prop, "vals": list(getattr(pb, prop))}
-        ob[_START_KEY] = json.dumps(data)
-        self.report({'INFO'}, f"Stored start pose: {len(sel)} bone(s) at frame "
-                              f"{data['frame']} ({len(data['bones'])} total).")
-        return {'FINISHED'}
-
-
-class ARANTOOLS_OT_WaveRecallStart(Operator):
-    """Jump to the stored start frame and put the stored start pose back on the bones"""
-    bl_idname = "arantools.wave_recall_start"
-    bl_label = "Recall Start Pose"
-    bl_options = {'REGISTER', 'UNDO'}
-
-    @classmethod
-    def poll(cls, context):
-        ob = context.active_object
-        return (context.mode == 'POSE' and ob is not None and ob.type == 'ARMATURE'
-                and _get_start_pose(ob) is not None)
-
-    def execute(self, context):
-        ob = context.active_object
-        data = _get_start_pose(ob)
-        context.scene.frame_set(int(data["frame"]))
-        n = 0
-        for name, ent in data["bones"].items():
-            pb = ob.pose.bones.get(name)
-            if pb is None or ent["prop"] != _rot_prop(pb)[0]:
-                continue
-            setattr(pb, ent["prop"], ent["vals"])
-            n += 1
-        context.view_layer.update()
-        self.report({'INFO'}, f"Recalled start pose on {n} bone(s).")
-        return {'FINISHED'}
-
-
-class ARANTOOLS_OT_WaveClearStart(Operator):
-    """Forget the stored wave start pose (bakes use the current pose again)"""
-    bl_idname = "arantools.wave_clear_start"
-    bl_label = "Clear Start Pose"
-    bl_options = {'REGISTER', 'UNDO'}
-
-    @classmethod
-    def poll(cls, context):
-        ob = context.active_object
-        return ob is not None and _START_KEY in ob
-
-    def execute(self, context):
-        del context.active_object[_START_KEY]
-        return {'FINISHED'}
-
-
 class ARANTOOLS_OT_RotBakeRestore(Operator):
     """Restore the original rotation animation from before the bake"""
     bl_idname = "arantools.rot_bake_restore"
@@ -1057,7 +705,6 @@ classes = [
     ARANTOOLS_JiggleBone,
     ARANTOOLS_Jiggle_Props,
     ARANTOOLS_JiggleGroup,
-    ARANTOOLS_Wave_Props,
     ARANTOOLS_UL_JiggleGroups,
     ARANTOOLS_UL_JiggleBones,
     ARANTOOLS_OT_JiggleAddGroup,
@@ -1066,10 +713,7 @@ classes = [
     ARANTOOLS_OT_JiggleRemoveBones,
     ARANTOOLS_OT_JiggleSelectBones,
     ARANTOOLS_OT_JiggleBake,
-    ARANTOOLS_OT_WaveBake,
-    ARANTOOLS_OT_WaveStoreStart,
-    ARANTOOLS_OT_WaveRecallStart,
-    ARANTOOLS_OT_WaveClearStart,    ARANTOOLS_OT_RotBakeRestore,
+    ARANTOOLS_OT_RotBakeRestore,
     ARANTOOLS_OT_RotBakeCommit,
 ]
 
@@ -1100,23 +744,6 @@ def _props_sig(pg):
             pass
         out.append(v)
     return tuple(out)
-
-
-def _ensure_wave_start_stored(obj, pbs):
-    """Before the first auto bake: remember the pose of bones that were never
-    baked, so repeated auto bakes always start from it (no accumulation)."""
-    action = obj.animation_data.action
-    baked = json.loads(action.get(_BACKUP_KEYS['WAVE'], "{}"))
-    data = _get_start_pose(obj) or {"frame": bpy.context.scene.frame_current, "bones": {}}
-    changed = False
-    for pb in pbs:
-        if pb.name in data["bones"] or pb.name in baked:
-            continue
-        prop, _n = _rot_prop(pb)
-        data["bones"][pb.name] = {"prop": prop, "vals": list(getattr(pb, prop))}
-        changed = True
-    if changed:
-        obj[_START_KEY] = json.dumps(data)
 
 
 def _selected_pbs(context, ob):
@@ -1152,37 +779,6 @@ def _auto_target(ctx):
     return ob
 
 
-def _auto_wave(self, context):
-    """Update callback of every wave setting: rebake right away."""
-    if _auto_busy[0]:
-        return
-    wp = context.scene.arantools_wave
-    if not wp.auto_rebake:
-        return
-    ob = _auto_target(context)
-    if ob is None:
-        _auto_state['msg'] = "Auto Rebake: need an armature in Pose Mode with an action"
-        return
-    pbs = _selected_pbs(context, ob)
-    if not pbs:
-        _auto_state['msg'] = "Auto Rebake: select the chain's bones"
-        return
-    _auto_busy[0] = True
-    try:
-        if wp.from_current:
-            _ensure_wave_start_stored(ob, pbs)
-        n = bake_wave(context, ob, [pb.name for pb in pbs], wp)
-        _auto_state['msg'] = f"Auto-rebaked wave on {n} bone(s)"
-    except ValueError as e:
-        _auto_state['msg'] = f"Auto Rebake: {e}"
-    except Exception as e:
-        import traceback
-        traceback.print_exc()
-        _auto_state['msg'] = f"Auto Rebake error: {e}"
-    finally:
-        _auto_busy[0] = False
-
-
 def _auto_jiggle(self, context):
     """Update callback of every jiggle setting / time scale: rebake right away."""
     if _auto_busy[0]:
@@ -1214,8 +810,7 @@ def _auto_jiggle(self, context):
 def _hook_updates():
     """Attach the auto-rebake update callback to every property of the wave
     and jiggle settings (must run before the classes are registered)."""
-    for cls, cb in ((ARANTOOLS_Wave_Props, _auto_wave),
-                    (ARANTOOLS_Jiggle_Props, _auto_jiggle)):
+    for cls, cb in ((ARANTOOLS_Jiggle_Props, _auto_jiggle),):
         for key, deferred in getattr(cls, '__annotations__', {}).items():
             kw = getattr(deferred, 'keywords', None)
             if kw is not None:
@@ -1225,7 +820,6 @@ def register():
     _hook_updates()
     for c in classes:
         bpy.utils.register_class(c)
-    bpy.types.Scene.arantools_wave = PointerProperty(type=ARANTOOLS_Wave_Props)
     bpy.types.Scene.arantools_jiggle_auto = BoolProperty(
         name="Auto Rebake",
         description="Re-bake the jiggle automatically every time a setting, group "
@@ -1236,8 +830,7 @@ def register():
 
 
 def unregister():
-    for attr, owner in (('arantools_wave', bpy.types.Scene),
-                        ('arantools_jiggle_auto', bpy.types.Scene),
+    for attr, owner in (('arantools_jiggle_auto', bpy.types.Scene),
                         ('arantools_jiggle_groups', bpy.types.Object),
                         ('arantools_jiggle_group_index', bpy.types.Object)):
         if hasattr(owner, attr):
