@@ -88,10 +88,10 @@ def _spread(prop):
 # Talking to the editor
 # ---------------------------------------------------------------------------
 
-def _call(method, route, body=None, timeout=2.0):
+def _request(method, path, body=None, timeout=2.0):
     data = None if body is None else json.dumps(body).encode("utf-8")
     request = urllib.request.Request(
-        "http://127.0.0.1:%d/__project/%s" % (PORT, route),
+        "http://127.0.0.1:%d%s" % (PORT, path),
         data=data,
         method=method,
         headers={"x-aran-project": "1", "Content-Type": "application/json"},
@@ -100,12 +100,39 @@ def _call(method, route, body=None, timeout=2.0):
         return json.loads(response.read().decode("utf-8"))
 
 
+# Which open project the add-on talks to. Each project has its own address on the editor's server
+# (the first one /__project, the others /__project@<id>); the add-on sends to the project whose
+# editor window is connected, the one opened last when several are.
+_target = {"route": "/__project", "name": "", "at": 0.0}
+
+
+def _project_route():
+    if time.monotonic() - _target["at"] < 3.0:
+        return _target["route"]
+    route, name = "/__project", ""
+    try:
+        projects = _request('GET', "/__projects").get("projects") or []
+        connected = [p for p in projects if p.get("connected") and p.get("route")]
+        if connected:
+            chosen = max(connected, key=lambda p: p.get("openedAt") or 0)
+            route, name = chosen["route"], chosen.get("name") or ""
+    except Exception:
+        pass  # An older engine without a projects list: the first project, as before.
+    _target.update(route=route, name=name, at=time.monotonic())
+    return route
+
+
+def _call(method, route, body=None, timeout=2.0, base=None):
+    return _request(method, "%s/%s" % (base or _project_route(), route), body, timeout)
+
+
 def _run_job(ops, timeout):
     """Submits operations to the open editor and waits for its answer."""
-    job = _call('POST', "live/submit", {"ops": ops})["id"]
+    base = _project_route()
+    job = _call('POST', "live/submit", {"ops": ops}, base=base)["id"]
     end = time.monotonic() + timeout
     while time.monotonic() < end:
-        answer = _call('GET', "live/result/" + job)
+        answer = _call('GET', "live/result/" + job, base=base)
         if answer.get("done"):
             result = answer.get("result") or {}
             if not result.get("ok"):
@@ -974,6 +1001,8 @@ def draw_level(layout, context):
         col.label(text="Looking for Aran Engine…", icon='TIME')
     elif connected:
         col.label(text="Aran Engine is running", icon='CHECKMARK')
+        if _target["name"]:
+            col.label(text="Project: " + _target["name"], icon='FILE_FOLDER')
     else:
         col.label(text="Aran Engine is not running", icon='ERROR')
     level = _state["level"].get(path, "")
