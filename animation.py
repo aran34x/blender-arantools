@@ -429,10 +429,14 @@ set-active button, delete button."""
                      and arm.animation_data is not None
                      and arm.animation_data.action == action)
 
+        # The row button and the right-click menu (Mirror ...) read this.
+        layout.context_pointer_set("arantools_list_action", action)
         row = layout.row(align=True)
         row.label(text="", icon='RADIOBUT_ON' if is_active
                   else 'RECOVER_LAST' if is_cycle_extra(action) else 'RADIOBUT_OFF')
         row.prop(action, "name", text="", emboss=False)
+        from .mirror_anim import draw_mirror_status
+        draw_mirror_status(row, action)
         # Always protected (see _protect_all_actions) — shown, not toggleable.
         row.label(text="", icon='FAKE_USER_ON')
         op = row.operator("arantools.animorg_set_active", text="", icon='PLAY')
