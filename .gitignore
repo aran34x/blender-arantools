@@ -190,3 +190,6 @@ cython_debug/
 # Personal reference dumps
 /References/
 
+
+# Native build leftovers
+/native/*.old.dll

@@ -40,6 +40,7 @@ from mathutils import Matrix, Vector
 
 from .animation import _iter_action_fcurves
 from .cycle_tool import _ensure_fcurve
+from .physics_corrector import drain, part as _part
 
 
 # ---------------------------------------------------------------------------
@@ -134,10 +135,19 @@ class _Samples:
 
 
 def _sample(context, ob, frames, mass, contact_names, driven, extra=()):
-    """Evaluate every frame. World-space mass points (F, 2B, 3), contact bone
-    heads (F, C, 3); for driven bones per frame: pose matrix, its base (pose
-    matrix with the basis removed), euler and quaternion channel values.
-    `extra` bones: heads and tails (F, E, 2, 3) in s.extra."""
+    return drain(_sample_steps(context, ob, frames, mass, contact_names,
+                               driven, extra))
+
+
+
+def _sample_steps(context, ob, frames, mass, contact_names, driven, extra=(),
+                  also=None):
+    """Evaluate every frame (a step generator, one step per frame).
+    World-space mass points (F, 2B, 3), contact bone heads (F, C, 3); for
+    driven bones per frame: pose matrix, its base (pose matrix with the
+    basis removed), euler and quaternion channel values.
+    `extra` bones: heads and tails (F, E, 2, 3) in s.extra. also(i): called
+    on every frame once it is read (another reader sharing the frames)."""
     scene = context.scene
     keep = scene.frame_current
     pose = ob.pose
@@ -167,6 +177,9 @@ def _sample(context, ob, frames, mass, contact_names, driven, extra=()):
             base = pm @ pb.matrix_basis.inverted_safe()
             drv[n].append((pm, base, pb.rotation_euler.copy(),
                            pb.rotation_quaternion.copy()))
+        if also is not None:
+            also(i)
+        yield ("Reading the keys", (i + 1) / F)
     scene.frame_set(keep)
 
     mw = np.array(ob.matrix_world)
@@ -305,7 +318,11 @@ def _com_targets(s, a, b, dt, g, strength):
 # ---------------------------------------------------------------------------
 
 def _driven_bones(context, ob, action, root):
-    """Root + the keyed controls that do NOT already follow it (ARP: IK feet,
+    return drain(_driven_bones_steps(context, ob, action, root))
+
+
+def _driven_bones_steps(context, ob, action, root):
+    """A step generator (a step per tested control). Root + the keyed controls that do NOT already follow it (ARP: IK feet,
     IK hands, leg poles) - they get the rigid correction too.
 
     Following is tested, not read from the hierarchy: ARP links controls with
@@ -335,20 +352,28 @@ def _driven_bones(context, ob, action, root):
         base = (pb.matrix @ pb.matrix_basis.inverted_safe()).to_3x3()
         return base.inverted_safe() @ nudge
 
-    out = [root]
-    for pb in cand:
-        deltas = [(pose.bones[n], local_delta(pose.bones[n])) for n in out]
-        before = pb.head.copy()
+    def moved_by(names):
+        """How far every candidate moves when names are nudged together."""
+        deltas = [(pose.bones[n], local_delta(pose.bones[n])) for n in names]
+        before = {pb.name: pb.head.copy() for pb in cand}
         for q, d in deltas:
             q.location += d
         vl.update()
-        moved = (pb.head - before).length
+        moved = {pb.name: (pb.head - before[pb.name]).length for pb in cand}
         for q, d in deltas:
             q.location -= d
         vl.update()
-        if moved < 0.5 * step:
-            out.append(pb.name)
-    return out
+        return moved
+
+    # all at once (two rig evaluations, not two per control): with the root
+    # alone, what moves follows it; then the root and every other control
+    # together - one that moves more than its own nudge follows another
+    yield ("Finding the controls", 0.0)
+    m1 = moved_by([root])
+    rest = [pb.name for pb in cand if m1[pb.name] < 0.5 * step]
+    yield ("Finding the controls", 0.5)
+    m2 = moved_by([root] + rest)
+    return [root] + [n for n in rest if m2[n] < 1.5 * step]
 
 
 def _write_bone(ob, action, name, rows, f_a, f_b):
@@ -426,6 +451,7 @@ def _retime(action, f_a, f_b, new_len):
                 kp.handle_left.x += d
                 kp.handle_right.x += d
         fc.update()
+    return mx
 
 
 # ---------------------------------------------------------------------------
@@ -433,6 +459,20 @@ def _retime(action, f_a, f_b, new_len):
 # ---------------------------------------------------------------------------
 
 class ARANTOOLS_PG_Ballistic(PropertyGroup):
+    method: EnumProperty(
+        name="Method",
+        items=[('MUSCLE', "Muscle Sim",
+                "The keyed animation played by a body with muscles: masses, "
+                "muscles pulling to the keys (Stiffness, Wobble, per body "
+                "part), feet on the floor, gravity. Loose parts lag and "
+                "wobble, landings load the legs, jumps fly on their own "
+                "momentum. Every part of the body changes. Auto-Rig Pro "
+                "bipeds", 'FORCE_HARMONIC', 0),
+               ('QUICK', "Quick",
+                "Only the hips are corrected: balance point over the feet, "
+                "no falling faster than gravity, jumps on a gravity arc with "
+                "constant spin. The limbs keep their keys", 'PHYSICS', 1)],
+        default='MUSCLE')
     root_bone: StringProperty(
         name="Root Control", default="c_root_master.x",
         description="Control that moves the whole body (ARP: c_root_master.x). "
@@ -450,8 +490,9 @@ class ARANTOOLS_PG_Ballistic(PropertyGroup):
                     "counts as planted (fraction of the character's height)")
     gravity: FloatProperty(
         name="Gravity", default=9.81, min=0.0, soft_max=30.0, unit='ACCELERATION',
-        description="m/s^2, for Keep Timing / Keep Height. Lower = moon jump, "
-                    "higher = snappier. Scene unit scale is respected")
+        description="m/s^2, for Keep Timing / Keep Height and the Muscle "
+                    "Sim body. Lower = moon jump, higher = snappier. Scene "
+                    "unit scale is respected")
     strength: FloatProperty(
         name="Strength", default=1.0, min=0.0, max=1.0, subtype='FACTOR',
         description="Blend between the keyed (0) and physical (1) motion")
@@ -507,8 +548,9 @@ class ARANTOOLS_PG_Ballistic(PropertyGroup):
     friction: FloatProperty(
         name="Grip", default=0.8, min=0.0, soft_max=2.0,
         description="Friction coefficient between feet and ground (0.8 = shoe "
-                    "on dry ground, 0.1 = ice). Above it the report warns that "
-                    "the feet would slip (not fixed)")
+                    "on dry ground, 0.1 = ice). Muscle Sim: the feet really slide "
+                    "above it. Quick: the report warns that they would slip "
+                    "(not fixed)")
     accel_smoothing: FloatProperty(
         name="Smoothing", default=1.0, min=0.0, soft_max=4.0,
         description="Frames of smoothing on accelerations, so a single sharp "
@@ -524,8 +566,20 @@ class ARANTOOLS_PG_Ballistic(PropertyGroup):
         description="What the last Physics Pass found and changed")
 
 
+def settings(context, ob=None):
+    """The Physics Pass settings: the active armature's animation keeps its
+    own (each animation is tuned on its own); the scene's when there is
+    no animation."""
+    ob = ob if ob is not None else context.active_object
+    ad = getattr(ob, "animation_data", None)
+    a = ad.action if ad else None
+    if a is not None and hasattr(a, "arantools_ballistic"):
+        return a.arantools_ballistic
+    return context.scene.arantools_ballistic
+
+
 def _prepare(context, ob, op):
-    st = context.scene.arantools_ballistic
+    st = settings(context, ob)
     action = ob.animation_data.action if ob.animation_data else None
     if action is None:
         op.report({'ERROR'}, "The armature has no action.")
@@ -579,18 +633,46 @@ def _describe(s, flights, P):
 
 
 def run_air(context, ob, P):
+    return drain(run_air_steps(context, ob, P))
+
+
+def _hovered(flights, s, hover):
+    """Flights that overlap no hover range (frames something else holds the
+    body up: no gravity arc there, no retiming), and how many were left."""
+    keep = [(a, b) for a, b in flights
+            if not any(s.frames[a] <= e and s.frames[b] >= h for h, e in hover)]
+    return keep, len(flights) - len(keep)
+
+
+def run_air_steps(context, ob, P):
     """Jumps: COM on a parabola + constant spin, written on the root and the
-    controls that don't follow it. Returns report lines."""
+    controls that don't follow it. Returns report lines (a step generator).
+
+    P['hover']: [[start, end]] frames held up by something else: flights
+    touching them are left as keyed. Every retime moves those ranges along;
+    the frame maps are appended to P['maps'] (functions, in order).
+    P['also'] goes to the first sampling (see _sample_steps); P['changed'] is
+    set once the action is changed."""
     st = P['st']
     action = P['action']
     scene = context.scene
-    s = _sample(context, ob, P['frames'], P['mass'], P['contacts'], [])
+    timing = P.get('timing') or st.timing
+    hover = P.setdefault('hover', [])
+    maps = P.setdefault('maps', [])
+    s = yield from _part(_sample_steps(context, ob, P['frames'], P['mass'],
+                                       P['contacts'], [], also=P.get('also')),
+                         0.0, 0.35)
     flights, edge = _flights(_contact_mask(s, P['tol']))
+    flights, held = _hovered(flights, s, hover)
+    if held:
+        P['held'] = held
     if not flights:
-        return ["Jumps: none found (no frames with every contact lifted)."]
+        return [("Jumps: none outside the hover frames." if held else
+                 "Jumps: none found (no frames with every contact lifted).")]
+    P['changed'] = True          # retimed and / or arcs written below
     notes = _describe(s, flights, P)
 
-    if st.timing == 'KEEP_HEIGHT' and P['g'] > 0:
+    if timing == 'KEEP_HEIGHT' and P['g'] > 0:
         shift = 0
         for a, b in reversed(flights):
             h = _apex(s, a, b)
@@ -598,7 +680,10 @@ def run_air(context, ob, P):
                 continue
             new_len = max(2, round(math.sqrt(8.0 * h / P['g']) * P['fps']))
             if new_len != b - a:
-                _retime(action, s.frames[a], s.frames[b], new_len)
+                mx = _retime(action, s.frames[a], s.frames[b], new_len)
+                maps.append(mx)
+                for r in hover:
+                    r[0], r[1] = mx(r[0]), mx(r[1])
                 shift += new_len - (b - a)
         if shift:
             if scene.frame_end >= s.frames[flights[-1][1]]:
@@ -607,9 +692,12 @@ def run_air(context, ob, P):
             P['frames'] = list(range(f0, f1 + 1))
             notes.append(f"Retimed: the clip is {shift:+d} frames.")
 
-    driven = _driven_bones(context, ob, action, st.root_bone)
-    s = _sample(context, ob, P['frames'], P['mass'], P['contacts'], driven)
+    driven = yield from _part(
+        _driven_bones_steps(context, ob, action, st.root_bone), 0.35, 0.4)
+    s = yield from _part(_sample_steps(context, ob, P['frames'], P['mass'],
+                                       P['contacts'], driven), 0.4, 0.8)
     flights, edge = _flights(_contact_mask(s, P['tol']))
+    flights, _held = _hovered(flights, s, hover)
 
     # How much of the body's correction each IK foot / hand takes: none while
     # it is near its lowest point (on the floor: it leaves and lands on the
@@ -625,9 +713,10 @@ def run_air(context, ob, P):
         limb_w[name] = u * u * (3.0 - 2.0 * u)
 
     worst_spin = 0.0
-    for a, b in flights:
+    for n_fl, (a, b) in enumerate(flights):
+        yield ("Jump arcs", 0.8 + 0.2 * n_fl / len(flights))
         g = P['g']
-        if st.timing == 'KEEP_BOTH':
+        if timing == 'KEEP_BOTH':
             h = _apex(s, a, b)
             T = (b - a) * P['dt']
             if h > 1e-6:
@@ -695,9 +784,16 @@ def register():
         bpy.utils.register_class(c)
     bpy.types.Scene.arantools_ballistic = PointerProperty(
         type=ARANTOOLS_PG_Ballistic)
+    bpy.types.Action.arantools_ballistic = PointerProperty(
+        type=ARANTOOLS_PG_Ballistic)
+    from .anim_backup import CARRY
+    if "arantools_ballistic" not in CARRY:
+        CARRY.append("arantools_ballistic")
 
 
 def unregister():
+    if hasattr(bpy.types.Action, 'arantools_ballistic'):
+        del bpy.types.Action.arantools_ballistic
     if hasattr(bpy.types.Scene, 'arantools_ballistic'):
         del bpy.types.Scene.arantools_ballistic
     for c in reversed(classes):

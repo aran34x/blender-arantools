@@ -88,7 +88,7 @@ def _pose_speed(context, ob, frames, cyclic):
     """Per frame: weighted mean speed of the body's mass points (world space,
     steady horizontal travel removed). Also the jumps [(takeoff, landing)]
     as sample indices: their timing is physics and is kept."""
-    st = context.scene.arantools_ballistic
+    st = B.settings(context)
     mass = B.mass_model(ob)
     if not mass:
         mass = [(b.name, 1.0) for b in ob.data.bones if b.length > 1e-6]
@@ -247,7 +247,7 @@ def _anticipate(context, ob, action, f0, f1, gain, cyclic, air=(), root=None):
     log -= g * log.sum()                      # sums to 0: holds stay put
     kern = gain * sigma * sigma * log
 
-    st = context.scene.arantools_ballistic
+    st = B.settings(context)
     skip = set(B._names(st.contact_bones))
     frames = np.arange(f0, f1 + 1)
     hold = np.zeros(len(frames))           # 1: root keeps its keyed value
@@ -365,7 +365,7 @@ anticipation and overshoot. The first press keeps the original
         frames = list(range(f0, f1 + 1))
         lines = []
 
-        root = context.scene.arantools_ballistic.root_bone
+        root = B.settings(context).root_bone
         root_path = f'pose.bones["{root}"].'
         speed, flights = _pose_speed(context, ob, frames, cyclic)
         air = [(frames[a], frames[b]) for a, b in flights]
