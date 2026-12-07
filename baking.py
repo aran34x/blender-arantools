@@ -379,6 +379,118 @@ def _apply_part_offsets(obj, part_id, offsets):
     me.update()
 
 
+class _BakeVisibility:
+    """Temporarily make objects bakeable — un-exclude / unhide the collections
+    that hold them and clear their own viewport / render / select / eye
+    hides — then put every flag back exactly as it was with restore().
+    Cycles bake refuses hidden, render-disabled or unselectable objects."""
+
+    def __init__(self, context):
+        self.view_layer = context.view_layer
+        self._seen = set()
+        self._lc = []        # (layer_collection, exclude, hide_viewport)
+        self._coll = []      # (collection, hide_viewport, hide_render, hide_select)
+        self._obj = []       # (object, hide_viewport, hide_render, hide_select)
+        self._eye = []       # objects that were hidden with hide_set (H)
+        self._lc_seen = set()
+        self._coll_seen = set()
+        self.changed = 0
+
+    @staticmethod
+    def _paths(lc, obj, path, out):
+        path = path + [lc]
+        if obj.name in lc.collection.objects:
+            out.append(path)
+        for ch in lc.children:
+            _BakeVisibility._paths(ch, obj, path, out)
+
+    @staticmethod
+    def _cost(path):
+        n = 0
+        for lc in path:
+            c = lc.collection
+            n += lc.exclude + lc.hide_viewport + c.hide_viewport \
+                + c.hide_render + c.hide_select
+        return n
+
+    def _open(self, lc, is_root):
+        key = lc.as_pointer()
+        if key not in self._lc_seen:
+            self._lc_seen.add(key)
+            if (not is_root and lc.exclude) or lc.hide_viewport:
+                self._lc.append((lc, lc.exclude, lc.hide_viewport))
+                if not is_root:
+                    lc.exclude = False
+                lc.hide_viewport = False
+                self.changed += 1
+        c = lc.collection
+        key = c.as_pointer()
+        if key not in self._coll_seen:
+            self._coll_seen.add(key)
+            if c.hide_viewport or c.hide_render or c.hide_select:
+                self._coll.append((c, c.hide_viewport, c.hide_render,
+                                   c.hide_select))
+                c.hide_viewport = c.hide_render = c.hide_select = False
+                self.changed += 1
+
+    def show(self, objs):
+        new = []
+        for obj in objs:
+            if obj is None or obj.as_pointer() in self._seen:
+                continue
+            self._seen.add(obj.as_pointer())
+            new.append(obj)
+            paths = []
+            self._paths(self.view_layer.layer_collection, obj, [], paths)
+            if paths:
+                for i, lc in enumerate(min(paths, key=self._cost)):
+                    self._open(lc, i == 0)
+            if obj.hide_viewport or obj.hide_render or obj.hide_select:
+                self._obj.append((obj, obj.hide_viewport, obj.hide_render,
+                                  obj.hide_select))
+                obj.hide_viewport = obj.hide_render = obj.hide_select = False
+                self.changed += 1
+        self.view_layer.update()       # bases exist again after un-exclude
+        for obj in new:
+            try:
+                if obj.hide_get(view_layer=self.view_layer):
+                    self._eye.append(obj)
+                    obj.hide_set(False, view_layer=self.view_layer)
+                    self.changed += 1
+            except RuntimeError:
+                pass
+
+    def restore(self):
+        for obj in self._eye:
+            try:
+                obj.hide_set(True, view_layer=self.view_layer)
+            except (RuntimeError, ReferenceError):
+                pass
+        for obj, hv, hr, hs in self._obj:
+            try:
+                obj.hide_viewport, obj.hide_render, obj.hide_select = hv, hr, hs
+            except ReferenceError:
+                pass
+        for c, hv, hr, hs in reversed(self._coll):
+            try:
+                c.hide_viewport, c.hide_render, c.hide_select = hv, hr, hs
+            except ReferenceError:
+                pass
+        for lc, ex, hv in reversed(self._lc):
+            try:
+                lc.hide_viewport = hv
+                if ex:
+                    lc.exclude = True
+            except (ReferenceError, AttributeError, TypeError):
+                pass
+        self._eye.clear(); self._obj.clear()
+        self._coll.clear(); self._lc.clear()
+        try:
+            self.view_layer.update()
+        except ReferenceError:
+            pass
+
+
 def _duplicate_to_world(context, src, name, temp_objects, align_delta=None):
     """Duplicate `src`, bake its world transform into the mesh (so the copy has
     an identity matrix and local==world coords), optionally shifted by
@@ -390,6 +502,7 @@ def _duplicate_to_world(context, src, name, temp_objects, align_delta=None):
     obj.data = me
     obj.name = name
     obj.parent = None
+    obj.hide_viewport = obj.hide_render = obj.hide_select = False
     context.scene.collection.objects.link(obj)
     temp_objects.append(obj)
 
@@ -1000,11 +1113,16 @@ then restore the scene."""
         # ── Record everything we are about to change ──────────────────────
         view_layer = context.view_layer
         prev_active = view_layer.objects.active
-        prev_selected = [o for o in scene.objects if o.select_get()]
+        prev_selected = [o for o in view_layer.objects if o.select_get()]
         prev_mode = prev_active.mode if prev_active else 'OBJECT'
 
         if prev_active and prev_active.mode != 'OBJECT':
             bpy.ops.object.mode_set(mode='OBJECT')
+
+        # Unhide whatever the bake needs (hidden objects, excluded / hidden
+        # collections); restored in the finally below.
+        vis = _BakeVisibility(context)
+        vis.show([o for _n, mem in jobs for m in mem for o in m])
 
         prev_engine = scene.render.engine
         bake = scene.render.bake
@@ -1121,7 +1239,7 @@ then restore the scene."""
                 scene.cycles.device = prev_device
             scene.render.engine = prev_engine
 
-            for o in scene.objects:
+            for o in view_layer.objects:
                 o.select_set(o in prev_selected)
             view_layer.objects.active = prev_active
             if prev_active and prev_mode != 'OBJECT':
@@ -1129,6 +1247,7 @@ then restore the scene."""
                     bpy.ops.object.mode_set(mode=prev_mode)
                 except RuntimeError:
                     pass
+            vis.restore()
 
         # ── Remember what we produced (for the "Open Baked Texture" UI) ────
         props.last_baked.clear()
@@ -1278,7 +1397,7 @@ then restore the scene."""
 
         self._setup_bake_target(low, img, temp_mats, restore_indices)
 
-        for o in scene.objects:
+        for o in view_layer.objects:
             o.select_set(False)
         high.select_set(True)
         low.select_set(True)
@@ -1416,7 +1535,7 @@ then restore the scene."""
         _apply_part_offsets(high_exp, high_pid, high_off)
         self._setup_iso_bake_target(low_exp, img, temp_mats)
 
-        for o in scene.objects:
+        for o in view_layer.objects:
             o.select_set(False)
         high_exp.select_set(True)
         low_exp.select_set(True)
@@ -1452,7 +1571,7 @@ then restore the scene."""
 
         self._setup_bake_target(low, img, temp_mats, restore_indices)
 
-        for o in scene.objects:
+        for o in view_layer.objects:
             o.select_set(False)
         low.select_set(True)
         view_layer.objects.active = low
@@ -1569,13 +1688,15 @@ a multires modifier ready for a 'From Multires' bake."""
             return {'CANCELLED'}
 
         prev_active = view_layer.objects.active
-        prev_selected = [o for o in scene.objects if o.select_get()]
+        prev_selected = [o for o in view_layer.objects if o.select_get()]
         prev_mode = prev_active.mode if prev_active else 'OBJECT'
         if prev_active and prev_active.mode != 'OBJECT':
             bpy.ops.object.mode_set(mode='OBJECT')
 
+        vis = _BakeVisibility(context)
         done, failed = [], []
         try:
+            vis.show([o for p in pairs for o in p[:2]])
             for low, high, _cage in pairs:
                 try:
                     self._build(context, low, high, props)
@@ -1585,7 +1706,7 @@ a multires modifier ready for a 'From Multires' bake."""
                     print(f"[AranTools] Multires setup failed for "
                           f"'{low.name}': {e}")
         finally:
-            for o in scene.objects:
+            for o in view_layer.objects:
                 o.select_set(o in prev_selected)
             view_layer.objects.active = prev_active
             if prev_active and prev_mode != 'OBJECT':
@@ -1593,6 +1714,7 @@ a multires modifier ready for a 'From Multires' bake."""
                     bpy.ops.object.mode_set(mode=prev_mode)
                 except RuntimeError:
                     pass
+            vis.restore()
 
         if failed and not done:
             self.report({'ERROR'},
@@ -1607,7 +1729,7 @@ a multires modifier ready for a 'From Multires' bake."""
     def _build(self, context, low, high, props):
         view_layer = context.view_layer
 
-        for o in context.scene.objects:
+        for o in view_layer.objects:
             o.select_set(False)
         low.select_set(True)
         view_layer.objects.active = low
@@ -1767,7 +1889,7 @@ class ARANTOOLS_OT_BakeGroup_Select(Operator):
         if not (0 <= self.index < len(props.bake_groups)):
             return {'CANCELLED'}
         group = props.bake_groups[self.index]
-        for o in context.scene.objects:
+        for o in context.view_layer.objects:
             o.select_set(False)
         last = None
         for entry in group.members:
@@ -2103,8 +2225,10 @@ class ARANTOOLS_OT_DecalProjector(Operator):
         
         orig_selected = context.selected_objects
         orig_active = context.active_object
-        
+        vis = _BakeVisibility(context)
+
         try:
+            vis.show(receivers)
             for obj in receivers:
                 # Store original UV state
                 me = obj.data
@@ -2257,10 +2381,14 @@ class ARANTOOLS_OT_DecalProjector(Operator):
                 bpy.data.materials.remove(mat)
             
             # Restore selection
-            for obj in receivers:
-                obj.select_set(True)
-            active.select_set(True)
-            bpy.context.view_layer.objects.active = active
+            try:
+                for obj in receivers:
+                    obj.select_set(True)
+                active.select_set(True)
+                bpy.context.view_layer.objects.active = active
+            except RuntimeError:
+                pass
+            vis.restore()
 
         return {'FINISHED'}
 
