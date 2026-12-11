@@ -1679,9 +1679,10 @@ def regenerate_feather_object(guide_obj, force_full_rebuild=False, coords_only_h
 
         obj_cache["topo_sig"] = topo_sig
         # A full rebuild wipes vertex weights: re-weight from the rig settings
-        from . import feather_rig, feather_normals  # late import: they import this module
+        from . import feather_rig, feather_normals, feather_body_uv  # late import: they import this module
         feather_rig.reapply_after_regenerate(guide_obj)
         feather_normals.reapply_after_regenerate(guide_obj)
+        feather_body_uv.reapply_after_regenerate(guide_obj)
         return out_obj
     finally:
         _IS_GENERATING = False
@@ -2534,6 +2535,7 @@ class ARANTOOLS_PG_FeatherSceneUI(PropertyGroup):
             ('ADVANCED', "Advanced", "Surface projection, baking, mirror, and scene setup settings"),
             ('RIG', "Rig", "Weight the feathers to a rig: bone chains or the body mesh"),
             ('NORMALS', "Normals", "Feather normals transferred from a mesh, per feather (base / middle / tip)"),
+            ('BODY_UV', "Body UV", "Transfer the body mesh's UV map onto a second UV channel on the feathers"),
         ],
         default='CONTROLS',
     )
@@ -6356,6 +6358,10 @@ def draw_feather_cards_ui(layout, context):
     elif ui.panel_tab == 'NORMALS':
         from . import feather_normals  # late import: feather_normals imports this module
         feather_normals.draw_normals_ui(layout, context, guide_obj)
+
+    elif ui.panel_tab == 'BODY_UV':
+        from . import feather_body_uv  # late import: feather_body_uv imports this module
+        feather_body_uv.draw_body_uv_ui(layout, context, guide_obj)
 
     # ========================================================================
     # TAB B: ADVANCED (Surface Projection, Baking, Mirror & Scene Setup)

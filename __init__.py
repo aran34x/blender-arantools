@@ -1,7 +1,7 @@
 bl_info = {
     "name": "Aran Tools",
     "author": "Aran",
-    "version": (0, 2, 8),
+    "version": (0, 2, 9),
     "blender": (3, 0, 0),
     "location": "View3D > Sidebar > Aran Tools",
     "description": "A collection of rigging, weight, organization, animation, and naming tools.",
@@ -50,6 +50,9 @@ from . import edge_lining
 from . import modeling_pie
 from . import aran_engine
 from . import scene_rescale
+from . import texture_paint
+from . import volume_paint
+from . import skin_simulator
 from . import tools_window
 import importlib as _importlib
 from . import feather_cards
@@ -60,6 +63,8 @@ from . import feather_rig
 _importlib.reload(feather_rig)
 from . import feather_normals
 _importlib.reload(feather_normals)
+from . import feather_body_uv
+_importlib.reload(feather_body_uv)
 
 
 _PANEL_SPACE = 'VIEW_3D'
@@ -160,11 +165,15 @@ _TOOL_REGISTRY = [
     ('mirror_anim',    'Mirror Animation',       'Copy the keys of the selected bones onto their mirror bones (.L/.R, _l/_r). Keys and handles are copied, not resampled', 'ANIMATION', 'MOD_MIRROR', '_draw_t_mirror_anim', False),
     ('noise_bones',    'Noise on Bones',         'Add procedural noise FCurve modifiers to pose bones for organic motion',          'ANIMATION',    'FORCE_TURBULENCE',   '_draw_t_noise_bones',    False),
     ('anim_loop',      'Animation Loop Tools',   'Tools for looping animations', 'ANIMATION', 'FILE_REFRESH', '_draw_t_anim_loop', False),
-    ('decal_projector', 'Decal Projector',       'Project the active texture from an active plane onto selected meshes, and bake it into a new image.', 'BAKING', 'IMAGE_PLANE', '_draw_t_decal_projector', False),
+    ('decal_projector', 'Texture Projector',     'Project one or more textures from a projector plane onto receiver meshes and bake them into target images.', 'BAKING', 'IMAGE_PLANE', '_draw_t_decal_projector', False),
     ('tree_rings',     'Wood Ring Spiral',       'Generate a randomizable growth-ring spiral between an inner and an outer shape. The spiral winds from inner to outer and never crosses the outer boundary, even when rings overlap. Great for wood-grain texture sources', 'TREE', 'FORCE_VORTEX', '_draw_t_tree_rings', False),
     ('primitive_buildings', 'Primitive Buildings Tool', 'Takes selected meshes, duplicates, joins, Smart UV projects, rotates islands to align wood grain to longest 3D bounding box edge, and separates UVs into quadrants by material', 'MODELING', 'MESH_CUBE', '_draw_t_primitive_buildings', False),
     ('tree_retopo',    'Branch Retopo (Sweep)',  'Auto-retopologise an organic branch/tree sculpt into clean quad cylinders with cylinder UVs. Detect an editable centerline skeleton (finds the cylinders / branch splits), then generate surface-fitted rings with smooth junctions. SpeedTree-style clean cage; fine bark detail goes to the Normal Map Baker', 'TREE', 'MESH_CYLINDER', '_draw_t_tree_retopo', False),
     ('feather_cards',  'Feather Object Generator', 'Author feathers as an edge-only mesh with per-edge mesh selection & direction and per-vertex radius, tilt, and smoothing metadata — generated in pure Python without Geometry Nodes', 'HAIRCARDS', 'STRANDS', '_draw_t_feather_cards', False),
+    ('body_uv',        'Body UV Transfer',         'Transfer a Body Mesh UV map onto a second UV channel on any selected feather/fur/card mesh(es), keeping exact geometry, vertex weights, and UV0 untouched', 'HAIRCARDS', 'UV', '_draw_t_body_uv', False),
+    ('texture_paint',  'Texture Paint',            'Paint multiple textures, enter/exit Texture Paint mode with a temporary Base Color preview that never affects renders, and export edited textures to a folder', 'TEXPAINT', 'TPAINT_HLT', '_draw_t_texture_paint', False),
+    ('volume_paint',   'Volume Paint',             'Paint mask values or colors onto a texture and UVMap using 3D volume objects (cubes, spheres, or any closed mesh) with a smooth falloff slider', 'TEXPAINT', 'CUBE', '_draw_t_volume_paint', False),
+    ('skin_simulator', 'Skin Simulator',           'Simulate bird skins by swapping all shader Image Texture nodes marked with a node name/label like SKIN in one click', 'SKINS', 'SHADING_RENDERED', '_draw_t_skin_simulator', False),
     ('vcol_flow',      'Vertex Color Flow',      'Bake the tangents of a drawn curve (one or many splines) into a vertex color on a mesh, as a flow direction. Smoothable, with a moving-arrow debug view that reads the vertex color', 'BAKING', 'GROUP_VCOL', '_draw_t_vcol_flow', False),
 ]
 
@@ -195,6 +204,8 @@ _SECTIONS = [
     ('ANIMATION', 'Animation',     'ANIM',               'COLORSET_05_VEC', 6),
     ('TREE',      'Trees',         'OUTLINER_OB_CURVES', 'COLORSET_04_VEC', 7),
     ('BAKING',    'Bake',          'NORMALS_FACE',       'COLORSET_09_VEC', 4),
+    ('TEXPAINT',  'Texture Paint', 'TPAINT_HLT',         'COLORSET_15_VEC', 15),
+    ('SKINS',     'Skins',         'SHADING_RENDERED',   'COLORSET_02_VEC', 16),
     ('EXPORT',    'Export',        'EXPORT',             'COLORSET_12_VEC', 3),
     ('SCENE',     'Scene',         'SCENE_DATA',         'COLORSET_14_VEC', 13),
     ('ENGINE',    'Aran Engine',   'WORLD',              'COLORSET_03_VEC', 14),
@@ -215,6 +226,8 @@ _NPANEL_TABS = [
     ('ORGANIZATION', 'Organization',         'OUTLINER',           'COLORSET_06_VEC', 2),
     ('EXPORT',       'Export',               'EXPORT',             'COLORSET_12_VEC', 3),
     ('BAKING',       'Baking',               'NORMALS_FACE',       'COLORSET_09_VEC', 4),
+    ('TEXPAINT',     'Texture Paint',        'TPAINT_HLT',         'COLORSET_15_VEC', 14),
+    ('SKINS',        'Skins',                'SHADING_RENDERED',   'COLORSET_02_VEC', 15),
     ('NAMING',       'Naming',               'SORTALPHA',          'COLORSET_03_VEC', 5),
     ('ANIMATION',    'Animation',            'ANIM',               'COLORSET_05_VEC', 6),
     ('TREE',         'Tree Tools',           'OUTLINER_OB_CURVES', 'COLORSET_04_VEC', 7),
@@ -236,11 +249,13 @@ _NPANEL_TOOLS = {
     'ORGANIZATION': ['batch_rig', 'coll_baker', 'mod_sync', 'match_bounds'],
     'TREE': ['tree'],
     'EXPORT': ['arp_export', 'export_sets'],
-    'BAKING': ['normal_bake', 'multires_setup', 'decal_projector'],
+    'BAKING': ['normal_bake', 'multires_setup', 'decal_projector', 'body_uv'],
+    'TEXPAINT': ['texture_paint', 'volume_paint'],
+    'SKINS': ['skin_simulator'],
     'NAMING': ['seq_namer', 'bone_renamer'],
     'ANIMATION': ['anim_org', 'cycle_tool', 'ballistic', 'pose_walk', 'cartoonize', 'spring_smooth', 'inertia_fix', 'jiggle_bake', 'wave_bake', 'mirror_anim', 'noise_bones', 'anim_loop'],
     'EXTRAS': ['tree_rings', 'primitive_buildings', 'tree_retopo'],
-    'HAIRCARDS': ['feather_cards'],
+    'HAIRCARDS': ['feather_cards', 'body_uv'],
     'DATABAKE': ['vcol_flow'],
 }
 _NPANEL_TAB_OF = {tid: tab for tab, ids in _NPANEL_TOOLS.items() for tid in ids}
@@ -1373,15 +1388,50 @@ class _ToolDraws:
             
         col.operator("arantools.decal_proj_add", text="Add Receiver", icon='PLUS')
         col.separator()
-        col.prop(props, "source_image")
+
+        # ── Source Images (single or multi-image batch) ───────────────────
+        col.label(text="Source Images:")
+        if len(props.source_images) == 0:
+            srow = col.row(align=True)
+            srow.prop(props, "source_image", text="")
+            bop = srow.operator("arantools.decal_proj_browse_image", text="", icon='FILE_FOLDER')
+            bop.index = -1
+        else:
+            for i, slot in enumerate(props.source_images):
+                sbox = col.box()
+                r1 = sbox.row(align=True)
+                r1.prop(slot, "enabled", text="")
+                r1.prop(slot, "image", text="")
+                bop = r1.operator("arantools.decal_proj_browse_image", text="", icon='FILE_FOLDER')
+                bop.index = i
+                resolved = baking._decal_resolve_output_name(props, slot) if slot.image else ""
+                if resolved and bpy.data.images.get(resolved) is not None:
+                    iop = r1.operator("arantools.decal_proj_open_image", text="", icon='IMAGE_DATA')
+                    iop.image_name = resolved
+                rop = r1.operator("arantools.decal_proj_remove_image", text="", icon='X', emboss=False)
+                rop.index = i
+                r2 = sbox.row(align=True)
+                r2.prop(slot, "output_name", text="Out")
+                if not slot.output_name.strip() and resolved:
+                    hint = sbox.row()
+                    hint.enabled = False
+                    hint.label(text=f"→ {resolved}", icon='FORWARD')
+
+        col.operator("arantools.decal_proj_add_image", text="Add Source Image", icon='PLUS')
         col.separator()
+
         first_obj = next((item.obj for item in props.receivers if item.obj and item.obj.type == 'MESH'), None)
         if first_obj:
             col.prop_search(props, "target_uv_name", first_obj.data, "uv_layers", text="Target UV Map")
         else:
             col.prop(props, "target_uv_name", text="Target UV Map (Need Receiver)")
         col.prop(props, "resolution")
-        col.prop(props, "output_name")
+        col.prop(
+            props,
+            "output_name",
+            text="Output Prefix" if len(props.source_images) > 0 else "Output Name",
+        )
+        col.prop(props, "export_folder", text="Export Folder")
         col.prop(props, "clip_texture")
         
         box = col.box()
@@ -1395,12 +1445,23 @@ class _ToolDraws:
             box.prop(props, "clear_image")
             
         col.separator()
+        enabled_count = (
+            sum(1 for s in props.source_images if s.enabled and s.image is not None)
+            if len(props.source_images) > 0
+            else (1 if props.source_image is not None else 0)
+        )
+        bake_lbl = (
+            f"Bake {enabled_count} Textures"
+            if len(props.source_images) > 0 and enabled_count != 1
+            else "Bake Texture"
+        )
         row = col.row()
         row.scale_y = 1.5
-        row.operator("arantools.decal_projector", text="Bake Decal", icon='RENDER_STILL')
+        row.operator("arantools.decal_projector", text=bake_lbl, icon='RENDER_STILL')
         
-        col.separator()
-        col.operator("arantools.decal_proj_open_image", icon='IMAGE_DATA')
+        if len(props.source_images) == 0:
+            col.separator()
+            col.operator("arantools.decal_proj_open_image", text="Inspect Baked Texture", icon='IMAGE_DATA')
 
     def _draw_t_multires_setup(self, layout, context):
         from . import baking as _baking
@@ -2295,6 +2356,18 @@ class _ToolDraws:
     def _draw_t_feather_cards(self, layout, context):
         feather_cards.draw_feather_cards_ui(layout, context)
 
+    def _draw_t_body_uv(self, layout, context):
+        feather_body_uv.draw_standalone_body_uv_ui(layout, context)
+
+    def _draw_t_texture_paint(self, layout, context):
+        texture_paint.draw_texpaint_ui(layout, context)
+
+    def _draw_t_volume_paint(self, layout, context):
+        volume_paint.draw_volpaint_ui(layout, context)
+
+    def _draw_t_skin_simulator(self, layout, context):
+        skin_simulator.draw_skins_ui(layout, context)
+
 
 _TOOL_DRAWS = _ToolDraws()
 
@@ -2490,11 +2563,15 @@ def register():
     modeling_pie.register()
     aran_engine.register()
     scene_rescale.register()
+    texture_paint.register()
+    volume_paint.register()
+    skin_simulator.register()
     tree_retopo.register()
     feather_cards.register()
     feather_overlaps.register()
     feather_rig.register()
     feather_normals.register()
+    feather_body_uv.register()
 
     bpy.types.Scene.arantools_active_tab = bpy.props.EnumProperty(
         items=[(sid, "", label, icon, num)
@@ -2523,7 +2600,7 @@ def register():
     for tool_id in _OPEN_TOOL_IDS:
         setattr(bpy.types.Scene, f'arantools_open_{tool_id}',
                 bpy.props.BoolProperty(
-                    default=(tool_id == 'feather_cards'),
+                    default=(tool_id in ('feather_cards', 'body_uv', 'texture_paint', 'volume_paint', 'skin_simulator')),
                     description=_tool_desc_map[tool_id],
                 ))
 
@@ -2561,6 +2638,9 @@ def unregister():
             pass
     for _mod in (
         scene_rescale,
+        skin_simulator,
+        volume_paint,
+        texture_paint,
         aran_engine,
         pose_walk,
         physics_preview,
@@ -2573,6 +2653,7 @@ def unregister():
         serpentine,
         jiggle_wave,
         inertia,
+        feather_body_uv,
         feather_normals,
         feather_rig,
         feather_overlaps,

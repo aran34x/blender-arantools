@@ -2047,6 +2047,30 @@ class ARANTOOLS_OT_BakePreviewBake(Operator):
         return bpy.ops.arantools.normal_bake()
 
 
+class ARANTOOLS_PG_DecalSourceImage(bpy.types.PropertyGroup):
+    enabled: bpy.props.BoolProperty(
+        name="Bake",
+        description="Include this image when baking",
+        default=True,
+    )
+    image: bpy.props.PointerProperty(
+        type=bpy.types.Image,
+        name="Source Image",
+        description="Image texture to project from the projector plane",
+    )
+    output_name: bpy.props.StringProperty(
+        name="Output Name",
+        description="Name of the baked image (leave blank to auto-name from Output Prefix + image name)",
+        default="",
+    )
+    output_file: bpy.props.StringProperty(
+        name="Save File",
+        description="Optional file path (or folder) to automatically save this baked texture to disk",
+        subtype='FILE_PATH',
+        default="",
+    )
+
+
 class ARANTOOLS_PG_DecalProjector(bpy.types.PropertyGroup):
     projector_obj: bpy.props.PointerProperty(
         type=bpy.types.Object,
@@ -2061,7 +2085,12 @@ class ARANTOOLS_PG_DecalProjector(bpy.types.PropertyGroup):
     source_image: bpy.props.PointerProperty(
         type=bpy.types.Image,
         name="Source Image",
-        description="The image texture to project",
+        description="The image texture to project (used when the Source Images list is empty)",
+    )
+    source_images: bpy.props.CollectionProperty(
+        type=ARANTOOLS_PG_DecalSourceImage,
+        name="Source Images",
+        description="Multiple images to project and bake in one batch",
     )
     target_uv_name: bpy.props.StringProperty(
         name="Target UV Map",
@@ -2083,6 +2112,12 @@ class ARANTOOLS_PG_DecalProjector(bpy.types.PropertyGroup):
         name="Output Name",
         description="Name of the new image to bake into",
         default="ProjectedDecal",
+    )
+    export_folder: bpy.props.StringProperty(
+        name="Export Folder",
+        description="Optional folder where all baked textures are automatically saved as PNGs",
+        subtype='DIR_PATH',
+        default="",
     )
     clip_texture: bpy.props.BoolProperty(
         name="Clip Texture",
@@ -2131,10 +2166,103 @@ class ARANTOOLS_OT_DecalProjector_RemoveReceiver(Operator):
         return {'FINISHED'}
 
 
+class ARANTOOLS_OT_DecalProjector_AddImage(Operator):
+    bl_idname = "arantools.decal_proj_add_image"
+    bl_label = "Add Source Image"
+    bl_description = "Add an image to project and bake from the projector plane"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        props = context.scene.arantools_decal_projector
+        # If migrating from the single source_image field, carry it over as the first item.
+        if len(props.source_images) == 0 and props.source_image is not None:
+            first = props.source_images.add()
+            first.image = props.source_image
+            first.output_name = props.output_name
+        props.source_images.add()
+        return {'FINISHED'}
+
+
+class ARANTOOLS_OT_DecalProjector_BrowseImage(Operator):
+    bl_idname = "arantools.decal_proj_browse_image"
+    bl_label = "Load Source Image"
+    bl_description = "Pick an image file from disk for this projection slot"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    index: bpy.props.IntProperty(default=-1)
+    filepath: bpy.props.StringProperty(subtype='FILE_PATH')
+    filter_glob: bpy.props.StringProperty(
+        default="*.png;*.jpg;*.jpeg;*.tga;*.exr;*.tif;*.tiff;*.bmp;*.webp",
+        options={'HIDDEN'},
+    )
+
+    def invoke(self, context, event):
+        context.window_manager.fileselect_add(self)
+        return {'RUNNING_MODAL'}
+
+    def execute(self, context):
+        if not self.filepath:
+            return {'CANCELLED'}
+        try:
+            img = bpy.data.images.load(self.filepath, check_existing=True)
+        except Exception as exc:
+            self.report({'ERROR'}, f"Could not load image: {exc}")
+            return {'CANCELLED'}
+
+        props = context.scene.arantools_decal_projector
+        if 0 <= self.index < len(props.source_images):
+            props.source_images[self.index].image = img
+        else:
+            props.source_image = img
+        self.report({'INFO'}, f"Loaded '{img.name}'")
+        return {'FINISHED'}
+
+
+def _decal_save_baked_image(img, out_name, export_dir):
+    """Save `img` as `<export_dir>/<out_name>.png`."""
+    raw = (export_dir or "").strip()
+    if not raw:
+        return ""
+    folder = bpy.path.abspath(raw)
+    os.makedirs(folder, exist_ok=True)
+    stem = os.path.splitext(out_name)[0] if out_name.lower().endswith(".png") else out_name
+    path = os.path.join(folder, f"{stem}.png")
+    img.filepath_raw = path
+    img.file_format = 'PNG'
+    img.save()
+    return path
+
+
+class ARANTOOLS_OT_DecalProjector_RemoveImage(Operator):
+    bl_idname = "arantools.decal_proj_remove_image"
+    bl_label = "Remove Source Image"
+    bl_description = "Remove this source image from the projection list"
+    bl_options = {'REGISTER', 'UNDO'}
+    index: bpy.props.IntProperty()
+
+    def execute(self, context):
+        props = context.scene.arantools_decal_projector
+        if 0 <= self.index < len(props.source_images):
+            props.source_images.remove(self.index)
+        return {'FINISHED'}
+
+
+def _decal_resolve_output_name(props, slot):
+    """Resolve the baked output image name for a multi-image slot."""
+    if slot.output_name.strip():
+        return slot.output_name.strip()
+    src_name = slot.image.name if slot.image else "Decal"
+    stem = os.path.splitext(src_name)[0]
+    prefix = props.output_name.strip()
+    if prefix:
+        return f"{prefix}_{stem}"
+    return f"{stem}_Baked"
+
+
 class ARANTOOLS_OT_DecalProjector(Operator):
-    """Project a texture from an active plane onto selected meshes"""
+    """Project one or more textures from a projector plane onto receiver meshes"""
     bl_idname = "arantools.decal_projector"
-    bl_label = "Bake Decal Projection"
+    bl_label = "Bake Texture Projection"
     bl_options = {'REGISTER', 'UNDO'}
 
     @classmethod
@@ -2155,22 +2283,36 @@ class ARANTOOLS_OT_DecalProjector(Operator):
             self.report({'ERROR'}, "No valid receiver meshes found in the selected collection.")
             return {'CANCELLED'}
         
-        source_image = props.source_image
-        if not source_image:
-            self.report({'ERROR'}, "Please select a Source Image to project.")
-            return {'CANCELLED'}
-        
-        # 2. Create target image
-        res = int(props.resolution)
-        img = bpy.data.images.get(props.output_name)
-        if img:
-            if tuple(img.size) != (res, res):
-                try:
-                    img.scale(res, res)
-                except RuntimeError:
-                    pass
+        # Collect projection jobs: [(source_image, output_name), ...]
+        jobs = []
+        if len(props.source_images) > 0:
+            for slot in props.source_images:
+                if slot.enabled and slot.image is not None:
+                    jobs.append((slot.image, _decal_resolve_output_name(props, slot)))
+            if not jobs:
+                self.report({'ERROR'}, "Enable at least one Source Image with an image assigned.")
+                return {'CANCELLED'}
         else:
-            img = bpy.data.images.new(props.output_name, width=res, height=res, alpha=True, float_buffer=False)
+            source_image = props.source_image
+            if not source_image:
+                self.report({'ERROR'}, "Please select a Source Image to project.")
+                return {'CANCELLED'}
+            jobs.append((source_image, props.output_name.strip() or "ProjectedDecal"))
+
+        # 2. Create/prepare target images for all jobs
+        res = int(props.resolution)
+        prepared_jobs = []
+        for src_img, out_name in jobs:
+            img = bpy.data.images.get(out_name)
+            if img:
+                if tuple(img.size) != (res, res):
+                    try:
+                        img.scale(res, res)
+                    except RuntimeError:
+                        pass
+            else:
+                img = bpy.data.images.new(out_name, width=res, height=res, alpha=True, float_buffer=False)
+            prepared_jobs.append((src_img, out_name, img))
             
         # 3. Calculate Projector World Space Tangents
         proj_me = active.data
@@ -2220,6 +2362,7 @@ class ARANTOOLS_OT_DecalProjector(Operator):
 
         # 4. Setup receivers
         temp_materials = []
+        mat_node_pairs = []  # [(tex_image_node, bake_target_node), ...]
         original_materials = {}
         original_uvs = {}
         
@@ -2302,16 +2445,17 @@ class ARANTOOLS_OT_DecalProjector(Operator):
                 links.new(add_v.outputs['Value'], comb.inputs[1])
                 
                 tex_image = nodes.new('ShaderNodeTexImage')
-                tex_image.image = source_image
+                tex_image.image = prepared_jobs[0][0]
                 tex_image.extension = 'CLIP' if props.clip_texture else 'EXTEND'
                 
                 emission = nodes.new('ShaderNodeEmission')
                 output = nodes.new('ShaderNodeOutputMaterial')
                 
                 bake_target = nodes.new('ShaderNodeTexImage')
-                bake_target.image = img
+                bake_target.image = prepared_jobs[0][2]
                 bake_target.select = True
                 nt.nodes.active = bake_target
+                mat_node_pairs.append((tex_image, bake_target))
                 
                 links.new(comb.outputs['Vector'], tex_image.inputs['Vector'])
                 links.new(tex_image.outputs['Color'], emission.inputs['Color'])
@@ -2349,7 +2493,21 @@ class ARANTOOLS_OT_DecalProjector(Operator):
             bake_settings.use_clear = props.clear_image
             bake_settings.use_selected_to_active = False
             
-            bpy.ops.object.bake(type='EMIT', save_mode='INTERNAL')
+            baked_names = []
+            saved_count = 0
+            export_dir = props.export_folder.strip()
+            for src_img, out_name, out_img in prepared_jobs:
+                for tex_node, target_node in mat_node_pairs:
+                    tex_node.image = src_img
+                    target_node.image = out_img
+                bpy.ops.object.bake(type='EMIT', save_mode='INTERNAL')
+                if export_dir:
+                    try:
+                        _decal_save_baked_image(out_img, out_name, export_dir)
+                        saved_count += 1
+                    except Exception as exc:
+                        self.report({'WARNING'}, f"Baked '{out_name}', but failed to save: {exc}")
+                baked_names.append(out_name)
             
             context.scene.render.engine = orig_engine
             context.scene.cycles.samples = orig_samples
@@ -2357,7 +2515,11 @@ class ARANTOOLS_OT_DecalProjector(Operator):
             bake_settings.use_clear = orig_clear
             bake_settings.use_selected_to_active = orig_s2a
             
-            self.report({'INFO'}, f"Baked to image '{props.output_name}'")
+            saved_suffix = f" ({saved_count} saved to disk)" if saved_count else ""
+            if len(baked_names) == 1:
+                self.report({'INFO'}, f"Baked to image '{baked_names[0]}'{saved_suffix}")
+            else:
+                self.report({'INFO'}, f"Baked {len(baked_names)} images{saved_suffix}: {', '.join(baked_names)}")
             
         finally:
             # 6. Restore
@@ -2395,14 +2557,17 @@ class ARANTOOLS_OT_DecalProjector(Operator):
 
 class ARANTOOLS_OT_DecalProjector_OpenImage(Operator):
     bl_idname = "arantools.decal_proj_open_image"
-    bl_label = "Inspect Baked Decal"
+    bl_label = "Inspect Baked Texture"
     bl_options = {'REGISTER'}
+
+    image_name: bpy.props.StringProperty(default="")
 
     def execute(self, context):
         props = context.scene.arantools_decal_projector
-        img = bpy.data.images.get(props.output_name)
+        name = self.image_name.strip() or props.output_name
+        img = bpy.data.images.get(name)
         if not img:
-            self.report({'ERROR'}, f"Image '{props.output_name}' not found. Bake it first.")
+            self.report({'ERROR'}, f"Image '{name}' not found. Bake it first.")
             return {'CANCELLED'}
 
         for area in context.screen.areas:
@@ -2444,9 +2609,13 @@ classes = [
     ARANTOOLS_OT_BakePreviewEnter,
     ARANTOOLS_OT_BakePreviewExit,
     ARANTOOLS_OT_BakePreviewBake,
+    ARANTOOLS_PG_DecalSourceImage,
     ARANTOOLS_PG_DecalProjector,
     ARANTOOLS_OT_DecalProjector_AddReceiver,
     ARANTOOLS_OT_DecalProjector_RemoveReceiver,
+    ARANTOOLS_OT_DecalProjector_AddImage,
+    ARANTOOLS_OT_DecalProjector_BrowseImage,
+    ARANTOOLS_OT_DecalProjector_RemoveImage,
     ARANTOOLS_OT_DecalProjector,
     ARANTOOLS_OT_DecalProjector_OpenImage,
 ]

@@ -16,6 +16,12 @@ until the Physics Pass button is pressed:
            area, red outside - the body would topple there (Balance in the
            panel keeps it inside).
 
+Preview Only: the character's meshes are hidden and the ghost is drawn
+solid in their place, also with the viewport's overlays off - the result
+plays as it would look applied. The meshes come back when it, the ghost or
+the preview is turned off, when another object becomes active, before the
+file is saved and when the addon is turned off (_solo_sync).
+
 Live: after every edit of the keys or the settings the preview solves again
 (once the edit is done: not while dragging, not during playback).
 
@@ -75,10 +81,12 @@ def _on_show(self, context):
     _ST.pop('failed', None)
     _ST['since'] = 0.0
     _ensure_timer()
+    _solo_now()
     _tag_redraw()
 
 
 def _on_look(self, context):
+    _solo_now()
     _tag_redraw()
 
 
@@ -107,6 +115,13 @@ class ARANTOOLS_PG_PhysicsPreview(PropertyGroup):
         description="The planted sole points, the support area and the "
                     "balance point (where the floor's push acts): green "
                     "inside the support area, red outside")
+    solo: BoolProperty(
+        name="Preview Only", default=False, update=_on_look,
+        description="Show just the preview: the character is hidden and the "
+                    "corrected body is drawn solid in its place (also with "
+                    "overlays off), so it plays as it would look applied. "
+                    "The character comes back when this or the preview is "
+                    "turned off")
     opacity: FloatProperty(
         name="Opacity", default=0.5, min=0.05, max=1.0, subtype='FACTOR',
         update=_on_look, description="How solid the ghost is")
@@ -440,6 +455,9 @@ def frame_index(R, frame):
 # Ghost: the character's meshes, skinned onto the solved segments
 # ---------------------------------------------------------------------------
 
+_SOLO = "arantools_preview_hidden"      # on a mesh Preview Only has hidden
+
+
 def _meshes(ob):
     out = []
     for o in bpy.data.objects:
@@ -447,11 +465,12 @@ def _meshes(ob):
             continue
         if any(m.type == 'ARMATURE' and m.object is ob and m.show_viewport
                for m in o.modifiers):
-            try:
-                if not o.visible_get():
-                    continue
-            except Exception:
-                pass
+            if not o.get(_SOLO):         # hidden by Preview Only: still ours
+                try:
+                    if not o.visible_get():
+                        continue
+                except Exception:
+                    pass
             out.append(o)
     return out
 
@@ -624,7 +643,7 @@ def result_for(ob):
 
 def _tick():
     try:
-        return _step()
+        wait = _step()
     except Exception as e:
         traceback.print_exc()
         _ST.pop('job', None)
@@ -634,7 +653,86 @@ def _tick():
             _tag_redraw()
         except Exception:
             pass
-        return 1.0
+        wait = 1.0
+    _solo_now()
+    return wait
+
+
+# ---------------------------------------------------------------------------
+# Preview Only: the character's meshes hidden while the ghost stands in
+# ---------------------------------------------------------------------------
+
+def solo_on(scene, ob):
+    """Preview Only is showing `ob`'s ghost in place of its meshes."""
+    pv = settings(scene)
+    return (pv is not None and pv.show and pv.solo and pv.ghost
+            and _ST.get('skin') is not None
+            and _ST.get('shader', True) is not False
+            and result_for(ob) is not None)
+
+
+def _solo_sync(scene, view_layer, ob):
+    """Hide the meshes the ghost is made of while Preview Only shows it, and
+    show them again as soon as it does not. Only meshes hidden here carry
+    _SOLO; one the artist hid stays hidden."""
+    names = _ST.get('solo')
+    if names is None:                # first look: left hidden in this file?
+        names = _ST['solo'] = {o.name for o in bpy.data.objects
+                               if o.get(_SOLO)}
+    want = set()
+    if scene is not None and solo_on(scene, ob):
+        want = {t[0] for t in (_ST.get('skin_key') or ())[1:]}
+    changed = False
+    for name in names - want:
+        o = bpy.data.objects.get(name)
+        if o is None or not o.get(_SOLO):
+            continue
+        del o[_SOLO]
+        for vl in ([view_layer] if view_layer is not None else
+                   [v for sc in bpy.data.scenes for v in sc.view_layers]):
+            try:
+                o.hide_set(False, view_layer=vl)
+            except RuntimeError:
+                pass                 # not in this view layer
+        changed = True
+    names &= want
+    for name in want:
+        o = bpy.data.objects.get(name)
+        if o is None:
+            continue
+        try:
+            if not o.hide_get(view_layer=view_layer):
+                o.hide_set(True, view_layer=view_layer)
+                o[_SOLO] = True
+                changed = True
+        except RuntimeError:
+            continue
+        if o.get(_SOLO):
+            names.add(name)
+    if changed:
+        _tag_redraw()
+    return changed
+
+
+def _solo_now():
+    try:
+        wm = bpy.context.window_manager
+        if not wm.windows:
+            return
+        win = wm.windows[0]
+        _solo_sync(win.scene, win.view_layer, win.view_layer.objects.active)
+    except Exception:
+        if not _ST.get('solo_failed'):
+            _ST['solo_failed'] = True
+            traceback.print_exc()
+
+
+def _solo_off():
+    """Every mesh Preview Only has hidden is shown again."""
+    try:
+        _solo_sync(None, None, None)
+    except Exception:
+        traceback.print_exc()
 
 
 def _finish(job, Q, ob, sig):
@@ -743,6 +841,7 @@ _TIMER_KEY = "arantools_physics_preview_timer"
 _DRAW_KEY = "arantools_physics_preview_draw"
 _LOAD_KEY = "arantools_physics_preview_load"
 _DEPS_KEY = "arantools_physics_preview_deps"
+_SAVE_KEY = "arantools_physics_preview_save"
 
 
 def _ensure_timer():
@@ -793,7 +892,8 @@ void main()
   float f = abs(dot(n, e));
   float rim = (1.0 - f) * (1.0 - f);
   vec3 c = color.rgb * (0.45 + 0.55 * f) + vec3(0.35 * rim);
-  float a = color.a * (0.55 + 0.45 * rim);
+  /* solid (Preview Only): the overlay is laid over the scene by its alpha */
+  float a = mix(color.a * (0.55 + 0.45 * rim), 1.0, solid);
   /* the picked colour is a display colour; the viewport wants linear */
   fragColor = vec4(pow(c, vec3(2.2)), a);
 }
@@ -812,6 +912,7 @@ def _ghost_shader():
         info.push_constant('MAT4', "projMat")
         info.push_constant('VEC4', "color")
         info.push_constant('FLOAT', "ortho")
+        info.push_constant('FLOAT', "solid")
         info.vertex_in(0, 'VEC3', "pos")
         iface = gpu.types.GPUStageInterfaceInfo("arantools_ghost_iface")
         iface.smooth('VEC3', "vpos")
@@ -920,15 +1021,22 @@ def _draw_all():
     if pv is None or not pv.show:
         return
     sd = context.space_data
-    if sd is None or not sd.overlay.show_overlays:
+    if sd is None:
         return
     ob = context.view_layer.objects.active
+    solo = solo_on(scene, ob)        # the ghost alone, also without overlays
+    over = sd.overlay.show_overlays
+    if not (over or solo):
+        return
     R = result_for(ob)
     if R is None:
         return
     rv3d = context.region_data
     region = context.region
     k, off = frame_index(R, scene.frame_current)
+    if k is None and solo:           # outside the clip: its first / last pose
+        k = 0 if scene.frame_current < R['f0'] else len(R['frames']) - 1
+        off = np.zeros(3, np.float32)
     H = R['height']
     vi = rv3d.view_matrix.inverted()
     right = tuple(vi.col[0][:3])
@@ -937,7 +1045,8 @@ def _draw_all():
     floor = R['floor'] + 0.002 * H
 
     # ----- ghost -----
-    if pv.ghost and k is not None and not same_as_animation(R, ob, k, off):
+    if pv.ghost and k is not None and (solo or not same_as_animation(
+            R, ob, k, off)):
         skin = _ST.get('skin')
         sh = _ghost_shader() if skin is not None else False
         col = (*pv.color, pv.opacity * fade)
@@ -948,15 +1057,20 @@ def _draw_all():
             sh.uniform_float("projMat", rv3d.window_matrix)
             sh.uniform_float("color", col)
             sh.uniform_float("ortho", 0.0 if rv3d.is_perspective else 1.0)
+            sh.uniform_float("solid", 1.0 if solo else 0.0)
             gpu.state.depth_test_set('LESS_EQUAL')
             gpu.state.depth_mask_set(True)
             gpu.state.blend_set('NONE')
-            gpu.state.color_mask_set(False, False, False, False)
-            batch.draw(sh)                       # depth only: one clean layer
-            gpu.state.color_mask_set(True, True, True, True)
-            gpu.state.depth_mask_set(False)
-            gpu.state.blend_set('ALPHA')
-            batch.draw(sh)
+            if solo:                             # in the character's place
+                batch.draw(sh)
+                gpu.state.depth_mask_set(False)
+            else:
+                gpu.state.color_mask_set(False, False, False, False)
+                batch.draw(sh)                   # depth only: one clean layer
+                gpu.state.color_mask_set(True, True, True, True)
+                gpu.state.depth_mask_set(False)
+                gpu.state.blend_set('ALPHA')
+                batch.draw(sh)
         else:
             # no mesh on this rig: a stick figure
             geo = _Geo()
@@ -972,7 +1086,7 @@ def _draw_all():
     gpu.state.depth_mask_set(False)
 
     # ----- feet: pins, support area, balance point -----
-    if pv.feet:
+    if pv.feet and over:
         geo = _Geo()
         fx, fy = (1.0, 0.0, 0.0), (0.0, 1.0, 0.0)
         seen = set()
@@ -1015,7 +1129,7 @@ def _draw_all():
             _flush(geo, 2.0, region)
 
     # ----- centre of mass paths -----
-    if pv.path:
+    if pv.path and over:
         n = len(R['frames'])
         for depth, dim in (('ALWAYS', 0.3), ('LESS_EQUAL', 1.0)):
             geo = _Geo()
@@ -1087,7 +1201,13 @@ def draw_panel(layout, context, muscle):
     row.prop(pv, "path", toggle=True)
     row.prop(pv, "feet", toggle=True)
     row = box.row(align=True)
-    row.prop(pv, "opacity", slider=True)
+    row.active = pv.ghost
+    row.prop(pv, "solo", toggle=True,
+             icon='SOLO_ON' if pv.solo else 'SOLO_OFF')
+    row = box.row(align=True)
+    sub = row.row(align=True)
+    sub.active = not (pv.solo and pv.ghost)      # Preview Only is solid
+    sub.prop(pv, "opacity", slider=True)
     row.prop(pv, "color", text="")
     text, icon = status(scene)
     box.label(text=text, icon=icon)
@@ -1117,6 +1237,12 @@ def draw_panel(layout, context, muscle):
 @persistent
 def _on_load(_dummy):
     _ST.clear()
+
+
+@persistent
+def _on_save(_dummy):
+    _solo_off()          # the file keeps the character visible; the next
+                         # tick hides it again
 
 
 @persistent
@@ -1153,6 +1279,11 @@ def register():
         bpy.app.handlers.depsgraph_update_post.remove(old)
     bpy.app.handlers.depsgraph_update_post.append(_on_depsgraph)
     ns[_DEPS_KEY] = _on_depsgraph
+    old = ns.get(_SAVE_KEY)
+    if old in bpy.app.handlers.save_pre:
+        bpy.app.handlers.save_pre.remove(old)
+    bpy.app.handlers.save_pre.append(_on_save)
+    ns[_SAVE_KEY] = _on_save
     _ensure_timer()
 
 
@@ -1173,6 +1304,10 @@ def unregister():
     old = ns.pop(_DEPS_KEY, None)
     if old in bpy.app.handlers.depsgraph_update_post:
         bpy.app.handlers.depsgraph_update_post.remove(old)
+    old = ns.pop(_SAVE_KEY, None)
+    if old in bpy.app.handlers.save_pre:
+        bpy.app.handlers.save_pre.remove(old)
+    _solo_off()
     _ST.clear()
     if hasattr(bpy.types.Scene, "arantools_physics_preview"):
         del bpy.types.Scene.arantools_physics_preview
