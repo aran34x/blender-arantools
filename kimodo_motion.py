@@ -45,12 +45,16 @@ import time
 import urllib.error
 import urllib.request
 
+import atexit
+
 import bpy
-from bpy.props import (BoolProperty, FloatProperty, IntProperty,
+from bpy.props import (BoolProperty, EnumProperty, IntProperty,
                        PointerProperty, StringProperty)
 from bpy.types import Operator, PropertyGroup
 from bpy_extras.io_utils import ImportHelper
 from mathutils import Matrix, Quaternion, Vector
+
+from . import kimodo_setup
 
 _SERVER_SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                               "kimodo_backend", "kimodo_server.py")
@@ -130,9 +134,8 @@ class ARANTOOLS_PG_KimodoPrefs(PropertyGroup):
     """Machine settings, kept in the add-on preferences."""
     python_exe: StringProperty(
         name="Kimodo Python", subtype='FILE_PATH',
-        description="python.exe of the environment where Kimodo is installed "
-                    "(e.g. C:/Users/you/miniconda3/envs/kimodo/python.exe). "
-                    "Used by Start Server")
+        description="Only if you installed Kimodo yourself: the python.exe of that "
+                    "environment. Empty = the one Install Kimodo made")
     server_url: StringProperty(
         name="Server", default="http://127.0.0.1:9560",
         description="Address of the Kimodo server (kimodo_server.py)")
@@ -140,11 +143,14 @@ class ARANTOOLS_PG_KimodoPrefs(PropertyGroup):
         name="Model", default="kimodo-soma-rp",
         description="Kimodo model name. SOMA models only (they export BVH): "
                     "kimodo-soma-rp (best, 700 h of mocap) or kimodo-soma-seed")
-    text_encoder_cpu: BoolProperty(
-        name="Text Encoder on CPU", default=False,
-        description="Run the Llama-3 text encoder on the CPU (TEXT_ENCODER_DEVICE=cpu). "
-                    "Needed on GPUs with less than ~17 GB of VRAM: drops VRAM use "
-                    "to under 3 GB, slightly slower")
+    text_encoder: EnumProperty(
+        name="Text Encoder", default='AUTO',
+        items=(('AUTO', "Auto", "Graphics card if it has 17 GB of memory or more, "
+                                "otherwise the processor (checked by Install Kimodo)"),
+               ('GPU', "Graphics Card", "Fastest, needs ~17 GB of graphics memory"),
+               ('CPU', "Processor", "Runs the Llama 3 text encoder on the processor: "
+                                    "graphics memory use drops under 3 GB, a bit slower")),
+        description="Where the Llama 3 text encoder runs (TEXT_ENCODER_DEVICE)")
 
 
 class ARANTOOLS_PG_Kimodo(PropertyGroup):
@@ -183,6 +189,7 @@ class ARANTOOLS_PG_Kimodo(PropertyGroup):
     keep_source: BoolProperty(
         name="Keep Kimodo Skeleton", default=False,
         description="Keep the imported SOMA skeleton (hidden) to compare with the rig")
+    show_advanced: BoolProperty(name="More", default=False)
 
 
 def prefs(context=None):
@@ -267,9 +274,79 @@ def _poll_until_ready():
     if h and h.get("state") in ("ready", "error"):
         return None
     if proc is not None and proc.poll() is not None:
-        _state["health_err"] = f"server exited (code {proc.returncode}), see its console"
+        _state["health_err"] = f"stopped with an error (code {proc.returncode}), see the server log"
         return None
     return 2.0
+
+
+def python_exe(p):
+    """The Kimodo Python to use: the one set by hand, else the installed one."""
+    if p is not None and p.python_exe:
+        exe = bpy.path.abspath(p.python_exe)
+        if os.path.isfile(exe):
+            return exe
+    ready = kimodo_setup.read_ready()
+    if ready and os.path.isfile(ready.get("python", "")):
+        return ready["python"]
+    return ""
+
+
+def encoder_on_cpu(p):
+    if p.text_encoder != 'AUTO':
+        return p.text_encoder == 'CPU'
+    ready = kimodo_setup.read_ready() or {}
+    if "text_encoder_cpu" in ready:
+        return bool(ready["text_encoder_cpu"])
+    return False
+
+
+def server_running():
+    proc = bpy.app.driver_namespace.get(_NS_PROC)
+    return proc is not None and proc.poll() is None
+
+
+def start_server(p):
+    """Start kimodo_server.py hidden, output in server_log.txt. Returns an
+    error message or ''."""
+    if server_running():
+        return ""
+    exe = python_exe(p)
+    if not exe:
+        return "Kimodo isn't installed yet: press Install Kimodo"
+    port = p.server_url.rsplit(":", 1)[-1].strip("/")
+    env = dict(os.environ)
+    if encoder_on_cpu(p):
+        env["TEXT_ENCODER_DEVICE"] = "cpu"
+    env["PYTHONUNBUFFERED"] = "1"
+    args = [exe, _SERVER_SCRIPT, "--model", p.model or "kimodo-soma-rp"]
+    if port.isdigit():
+        args += ["--port", port]
+    kw = {}
+    if sys.platform == "win32":
+        kw["creationflags"] = subprocess.CREATE_NO_WINDOW
+    try:
+        os.makedirs(kimodo_setup.install_dir(), exist_ok=True)
+        log = open(kimodo_setup.server_log_path(), "w", encoding="utf-8")
+        proc = subprocess.Popen(args, env=env, stdout=log, stderr=subprocess.STDOUT, **kw)
+    except OSError as exc:
+        return f"Could not start the Kimodo server: {exc}"
+    bpy.app.driver_namespace[_NS_PROC] = proc
+    _state["health"] = None
+    _state["health_err"] = "starting..."
+    if not bpy.app.timers.is_registered(_poll_until_ready):
+        bpy.app.timers.register(_poll_until_ready, first_interval=2.0)
+    return ""
+
+
+@atexit.register
+def _stop_server_at_exit():
+    # Blender closing: don't leave the model sitting in GPU memory
+    try:
+        proc = bpy.app.driver_namespace.get(_NS_PROC)
+        if proc is not None and proc.poll() is None:
+            proc.terminate()
+    except Exception:
+        pass
 
 
 # ============================================================================
@@ -640,15 +717,50 @@ class ARANTOOLS_OT_KimodoGenerate(Operator):
             "diffusion_steps": st.diffusion_steps,
             "postprocess": st.postprocess,
         }
+        base = p.server_url.rstrip("/")
+        h = _state["health"]
+        ready = bool(h and h.get("state") == "ready")
+        if not ready:
+            try:  # maybe it was started by hand and is up already
+                h = _http_json(base + "/health", timeout=2.0)
+                _state["health"] = h
+                ready = h.get("state") == "ready"
+            except Exception:
+                h = None
+        if not ready and h is None:
+            err = start_server(p)  # seamless: start it now, the worker waits
+            if err:
+                self.report({'ERROR'}, err)
+                _state["status"] = err
+                return {'CANCELLED'}
         job = {"done": False, "result": None, "error": "", "cancel": False,
-               "t0": time.monotonic(), "target": _target(context).name}
+               "t0": time.monotonic(), "target": _target(context).name,
+               "phase": "Generating" if ready else "Starting Kimodo (about a minute)"}
         _state["job"] = job
-        _state["status"] = "Generating..."
-        url = p.server_url.rstrip("/") + "/generate"
+        _state["status"] = job["phase"] + "..."
 
         def work():
             try:
-                job["result"] = _http_json(url, payload, timeout=1800.0)
+                if not ready:
+                    deadline = time.monotonic() + 30 * 60
+                    while True:
+                        if job["cancel"]:
+                            return
+                        try:
+                            hh = _http_json(base + "/health", timeout=3.0)
+                        except Exception:
+                            hh = None
+                        if hh and hh.get("state") == "ready":
+                            _state["health"] = hh
+                            break
+                        if hh and hh.get("state") == "error":
+                            raise RuntimeError("Kimodo couldn't start: " + hh.get("error", ""))
+                        if time.monotonic() > deadline:
+                            raise RuntimeError("Kimodo took too long to start, see the server log")
+                        time.sleep(2.0)
+                job["phase"] = "Generating"
+                job["t0"] = time.monotonic()
+                job["result"] = _http_json(base + "/generate", payload, timeout=1800.0)
             except Exception as exc:
                 reason = getattr(exc, "reason", None)
                 job["error"] = (f"Kimodo server not reachable at {p.server_url} ({reason})"
@@ -664,6 +776,7 @@ class ARANTOOLS_OT_KimodoGenerate(Operator):
     def modal(self, context, event):
         job = _state["job"]
         if event.type == 'ESC' and event.value == 'PRESS':
+            job["cancel"] = True
             self._finish(context)
             _state["status"] = "Cancelled (the server may still finish this one)"
             self.report({'WARNING'}, "Kimodo generation cancelled")
@@ -671,7 +784,7 @@ class ARANTOOLS_OT_KimodoGenerate(Operator):
         if event.type != 'TIMER':
             return {'PASS_THROUGH'}
         if not job["done"]:
-            _state["status"] = f"Generating... {time.monotonic() - job['t0']:.0f} s"
+            _state["status"] = f"{job['phase']}... {time.monotonic() - job['t0']:.0f} s"
             _redraw()
             return {'PASS_THROUGH'}
         self._finish(context)
@@ -762,40 +875,47 @@ class ARANTOOLS_OT_KimodoRetargetFile(Operator, ImportHelper):
 
 
 class ARANTOOLS_OT_KimodoStartServer(Operator):
-    """Start the Kimodo server with the Kimodo Python set below, in its own console window (the first start downloads the models and takes a while)"""
+    """Start Kimodo in the background now, so the first Generate doesn't wait for it (Generate also starts it by itself)"""
     bl_idname = "arantools.kimodo_start_server"
-    bl_label = "Start Server"
+    bl_label = "Start Kimodo"
+
+    def execute(self, context):
+        err = start_server(prefs(context))
+        if err:
+            self.report({'ERROR'}, err)
+            return {'CANCELLED'}
+        return {'FINISHED'}
+
+
+class ARANTOOLS_OT_KimodoInstall(Operator):
+    """Download and install everything Kimodo needs, in its own folder (nothing system-wide). Steps already done are skipped, so press it again to resume or repair"""
+    bl_idname = "arantools.kimodo_install"
+    bl_label = "Install Kimodo"
 
     def execute(self, context):
         p = prefs(context)
-        exe = bpy.path.abspath(p.python_exe) if p.python_exe else ""
-        if not exe or not os.path.isfile(exe):
-            self.report({'ERROR'}, "Set Kimodo Python to the python.exe of your Kimodo environment")
+        token = context.window_manager.arantools_kimodo_token.strip()
+        if not kimodo_setup.start(token=token, model=p.model if p else "kimodo-soma-rp"):
             return {'CANCELLED'}
-        proc = bpy.app.driver_namespace.get(_NS_PROC)
-        if proc is not None and proc.poll() is None:
-            self.report({'INFO'}, "The Kimodo server is already running")
-            return {'FINISHED'}
-        port = p.server_url.rsplit(":", 1)[-1].strip("/")
-        env = dict(os.environ)
-        if p.text_encoder_cpu:
-            env["TEXT_ENCODER_DEVICE"] = "cpu"
-        args = [exe, _SERVER_SCRIPT, "--model", p.model or "kimodo-soma-rp"]
-        if port.isdigit():
-            args += ["--port", port]
-        kw = {}
-        if sys.platform == "win32":
-            kw["creationflags"] = subprocess.CREATE_NEW_CONSOLE
-        try:
-            proc = subprocess.Popen(args, env=env, **kw)
-        except OSError as exc:
-            self.report({'ERROR'}, f"Could not start the server: {exc}")
-            return {'CANCELLED'}
-        bpy.app.driver_namespace[_NS_PROC] = proc
-        _state["health"] = None
-        _state["health_err"] = "starting..."
-        bpy.app.timers.register(_poll_until_ready, first_interval=2.0)
+        context.window_manager.arantools_kimodo_token = ""  # saved by the installer, not in the file
+        if not bpy.app.timers.is_registered(_install_tick):
+            bpy.app.timers.register(_install_tick, first_interval=0.5)
         return {'FINISHED'}
+
+
+class ARANTOOLS_OT_KimodoInstallCancel(Operator):
+    """Stop the install (it continues where it stopped next time)"""
+    bl_idname = "arantools.kimodo_install_cancel"
+    bl_label = "Stop"
+
+    def execute(self, context):
+        kimodo_setup.cancel()
+        return {'FINISHED'}
+
+
+def _install_tick():
+    _redraw()
+    return 0.5 if kimodo_setup.state["running"] else None
 
 
 class ARANTOOLS_OT_KimodoStopServer(Operator):
@@ -838,41 +958,117 @@ def draw_prefs(layout, p):
     col.prop(p, "python_exe")
     col.prop(p, "server_url")
     col.prop(p, "model")
-    col.prop(p, "text_encoder_cpu")
+    col.prop(p, "text_encoder")
 
 
-def _server_line(layout):
+def _progress(layout, factor, text):
+    if hasattr(layout, "progress"):  # Blender 4.0+
+        layout.progress(factor=factor, type='BAR', text=text)
+    else:
+        layout.label(text=f"{text} ({factor * 100:.0f}%)")
+
+
+def _wrap(layout, text, width=48, icon='NONE'):
+    """Labels can't wrap: split a sentence over a few lines."""
+    words, line, first = text.split(), "", True
+    col = layout.column(align=True)
+    for w in words:
+        if len(line) + len(w) + 1 > width:
+            col.label(text=line, icon=icon if first else 'BLANK1')
+            line, first = w, False
+        else:
+            line = (line + " " + w).strip()
+    if line:
+        col.label(text=line, icon=icon if first else 'BLANK1')
+
+
+def _draw_hf_steps(layout, context, need):
+    box = layout.box()
+    box.label(text="Hugging Face (free, one time)", icon='USER')
+    _wrap(box, "Kimodo reads your prompt with Meta's Llama 3, which is free but "
+               "asks you to accept its license with your own account.")
+    col = box.column(align=True)
+    col.operator("wm.url_open", text="1. Make a free account (or log in)",
+                 icon='URL').url = kimodo_setup.URL_HF_JOIN
+    col.operator("wm.url_open", text="2. Open Llama 3, fill the form, press Agree",
+                 icon='URL').url = kimodo_setup.URL_LLAMA
+    col.operator("wm.url_open", text="3. Create a token (Read), copy it",
+                 icon='URL').url = kimodo_setup.URL_TOKEN
+    box.prop(context.window_manager, "arantools_kimodo_token", text="4. Paste it")
+    if need == 'access':
+        _wrap(box, "Step 2 is waiting for Meta's approval email (minutes to a few "
+                   "hours). Then press Install Kimodo again.", icon='TIME')
+    elif kimodo_setup.saved_token():
+        box.label(text="A token is already saved on this computer.", icon='CHECKMARK')
+
+
+def _draw_install(layout, context):
+    """Shown until Kimodo is installed."""
+    ist = kimodo_setup.state
+    box = layout.box()
+    box.label(text="Kimodo isn't installed yet", icon='IMPORT')
+    if ist["running"]:
+        step = next((lbl for sid, lbl, _w in kimodo_setup.STEPS if sid == ist["step"]), "")
+        _progress(box, ist["fraction"], step or "Working...")
+        if ist["detail"]:
+            box.label(text=ist["detail"][:70])
+        row = box.row()
+        row.operator(ARANTOOLS_OT_KimodoInstallCancel.bl_idname, icon='CANCEL')
+        _wrap(box, "You can keep working in Blender. The big downloads can take "
+                   "from 20 minutes to a few hours.", icon='INFO')
+        _draw_hf_steps(layout, context, ist["need"])
+        return
+    _wrap(box, "One button downloads and sets up everything (about 25 GB). "
+               "It all goes in its own folder; Blender and your files aren't touched.")
+    if ist["error"]:
+        _wrap(box, ist["error"], icon='ERROR')
+    elif ist["need"] == 'gpu':
+        _wrap(box, ist["detail"], icon='ERROR')
+    elif ist["need"] in ('token', 'access'):
+        _wrap(box, ist["detail"], icon='INFO')
+    row = box.row()
+    row.scale_y = 1.6
+    row.operator(ARANTOOLS_OT_KimodoInstall.bl_idname, icon='IMPORT',
+                 text="Continue Install" if ist["done"] else "Install Kimodo")
+    if os.path.isfile(kimodo_setup.log_path()):
+        box.operator("wm.path_open", text="Open Install Log",
+                     icon='TEXT').filepath = kimodo_setup.log_path()
+    _draw_hf_steps(layout, context, ist["need"])
+
+
+def _server_line(layout, p):
     h = _state["health"]
     row = layout.row(align=True)
-    if h is None:
-        err = _state["health_err"]
-        row.label(text="Server: offline" + (f" ({err})" if err else ""), icon='CANCEL')
-    elif h.get("state") == "ready":
-        dev = " (CPU! slow)" if h.get("device") == "cpu" else ""
-        row.label(text=f"Server: ready, {h.get('model', '')}{dev}", icon='CHECKMARK')
-    elif h.get("state") == "loading":
-        row.label(text="Server: loading the model...", icon='TIME')
+    job = _state["job"]
+    if h is not None and h.get("state") == "ready":
+        dev = " (no GPU, slow)" if h.get("device") == "cpu" else ""
+        row.label(text="Kimodo: ready" + dev, icon='CHECKMARK')
+    elif h is not None and h.get("state") == "loading":
+        row.label(text="Kimodo: starting...", icon='TIME')
+    elif h is not None:
+        row.label(text="Kimodo error: " + h.get("error", "")[:60], icon='ERROR')
+    elif server_running() or (job and job.get("phase", "").startswith("Starting")):
+        row.label(text="Kimodo: starting...", icon='TIME')
     else:
-        row.label(text="Server error: " + h.get("error", ""), icon='ERROR')
+        row.label(text="Kimodo: off (Generate starts it)", icon='RADIOBUT_OFF')
+    if server_running():
+        row.operator(ARANTOOLS_OT_KimodoStopServer.bl_idname, text="", icon='PAUSE')
+    else:
+        row.operator(ARANTOOLS_OT_KimodoStartServer.bl_idname, text="", icon='PLAY')
     row.operator(ARANTOOLS_OT_KimodoCheckServer.bl_idname, text="", icon='FILE_REFRESH')
 
 
 def draw_inline(layout, context):
     st = context.scene.arantools_kimodo
     p = prefs(context)
+    if p is None:
+        layout.label(text="Add-on preferences missing", icon='ERROR')
+        return
+    if not python_exe(p):
+        _draw_install(layout, context)
+        return
 
-    box = layout.box()
-    _server_line(box)
-    if p is not None:
-        col = box.column(align=True)
-        col.prop(p, "python_exe", text="Python")
-        col.prop(p, "server_url")
-        row = box.row(align=True)
-        row.prop(p, "text_encoder_cpu", text="Encoder on CPU")
-        row = box.row(align=True)
-        row.operator(ARANTOOLS_OT_KimodoStartServer.bl_idname, icon='PLAY')
-        row.operator(ARANTOOLS_OT_KimodoStopServer.bl_idname, icon='PAUSE', text="Stop")
-
+    _server_line(layout, p)
     col = layout.column(align=True)
     col.prop(st, "target")
     tgt = _target(context)
@@ -899,11 +1095,26 @@ def draw_inline(layout, context):
     row.scale_y = 1.5
     busy = _state["job"] is not None
     row.operator(ARANTOOLS_OT_KimodoGenerate.bl_idname, icon='PLAY',
-                 text="Generating... (Esc cancels)" if busy else "Generate Motion")
-    layout.operator(ARANTOOLS_OT_KimodoRetargetFile.bl_idname, icon='IMPORT',
-                    text="Retarget a Kimodo BVH...")
+                 text="Working... (Esc cancels)" if busy else "Generate Motion")
     if _state["status"]:
-        layout.label(text=_state["status"], icon='INFO')
+        _wrap(layout, _state["status"], icon='INFO')
+
+    adv = layout.column()
+    adv.prop(st, "show_advanced", icon='TRIA_DOWN' if st.show_advanced else 'TRIA_RIGHT',
+             emboss=False)
+    if st.show_advanced:
+        box = adv.box()
+        box.operator(ARANTOOLS_OT_KimodoRetargetFile.bl_idname, icon='IMPORT',
+                     text="Retarget a Kimodo BVH...")
+        box.prop(p, "text_encoder")
+        box.prop(p, "python_exe", text="Python")
+        box.prop(p, "server_url")
+        row = box.row(align=True)
+        row.operator(ARANTOOLS_OT_KimodoInstall.bl_idname, text="Repair Install",
+                     icon='TOOL_SETTINGS')
+        if os.path.isfile(kimodo_setup.server_log_path()):
+            row.operator("wm.path_open", text="Server Log",
+                         icon='TEXT').filepath = kimodo_setup.server_log_path()
 
 
 classes = [
@@ -914,6 +1125,8 @@ classes = [
     ARANTOOLS_OT_KimodoStartServer,
     ARANTOOLS_OT_KimodoStopServer,
     ARANTOOLS_OT_KimodoCheckServer,
+    ARANTOOLS_OT_KimodoInstall,
+    ARANTOOLS_OT_KimodoInstallCancel,
 ]
 
 
@@ -921,11 +1134,18 @@ def register():
     for c in classes:
         bpy.utils.register_class(c)
     bpy.types.Scene.arantools_kimodo = PointerProperty(type=ARANTOOLS_PG_Kimodo)
+    # not saved in the .blend: the installer writes it to Hugging Face's own token file
+    bpy.types.WindowManager.arantools_kimodo_token = StringProperty(
+        name="Hugging Face Token", subtype='PASSWORD', options={'SKIP_SAVE'},
+        description="Your Hugging Face read token (starts with hf_). Saved where "
+                    "Hugging Face keeps it on this computer, not in the .blend")
 
 
 def unregister():
-    if hasattr(bpy.types.Scene, "arantools_kimodo"):
-        del bpy.types.Scene.arantools_kimodo
+    for attr, owner in (("arantools_kimodo", bpy.types.Scene),
+                        ("arantools_kimodo_token", bpy.types.WindowManager)):
+        if hasattr(owner, attr):
+            delattr(owner, attr)
     for c in reversed(classes):
         try:
             bpy.utils.unregister_class(c)

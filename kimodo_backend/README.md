@@ -7,58 +7,74 @@ PyTorch and an NVIDIA GPU, so it runs outside Blender as a small local
 server (`kimodo_server.py`, in this folder). Blender only talks to it over
 `http://127.0.0.1:9560`.
 
-## One-time setup (Windows)
+## Setup: press Install Kimodo
 
-1. **Hugging Face access.** Kimodo's text encoder uses the gated
-   `meta-llama/Meta-Llama-3-8B-Instruct` model.
-   - Request access on <https://huggingface.co/meta-llama/Meta-Llama-3-8B-Instruct>
-     and wait for the approval mail.
-   - Make a *read* token at <https://huggingface.co/settings/tokens>.
-2. **Python environment** (Miniconda is the easiest):
-   ```bat
-   conda create -n kimodo python=3.10 -y
-   conda activate kimodo
-   pip install torch --index-url https://download.pytorch.org/whl/cu124
-   pip install git+https://github.com/nv-tlabs/kimodo.git
-   pip install --upgrade huggingface_hub
-   hf auth login
-   ```
-   Pick the PyTorch CUDA build that matches your driver at
-   <https://pytorch.org/get-started/locally/>. Check the GPU is seen:
-   `python -c "import torch; print(torch.cuda.is_available())"` must print `True`.
-3. **Find the environment's python.exe**:
-   `python -c "import sys; print(sys.executable)"` (inside the activated
-   env), e.g. `C:\Users\you\miniconda3\envs\kimodo\python.exe`.
-4. In Blender, open the tool and paste that path into **Python** (it's
-   also in Edit > Preferences > Add-ons > Aran Tools).
-5. Graphics card with **less than ~17 GB of VRAM**: tick **Encoder on CPU**
-   (runs the Llama text encoder on the CPU, GPU use drops under 3 GB).
+Open the tool. Until Kimodo is installed it shows one **Install Kimodo**
+button with a progress bar. It:
 
-The first **Start Server** downloads the Kimodo model and the text encoder
-(several GB) into the Hugging Face cache, so the first start takes a while.
-Its console window shows the progress. After that, a start takes about a
-minute and every prompt a few seconds to tens of seconds.
+1. checks the NVIDIA card (name, memory, driver) with `nvidia-smi`;
+2. checks there's ~30 GB free;
+3. downloads [uv](https://github.com/astral-sh/uv) and makes a private
+   Python 3.10 with it;
+4. installs PyTorch built for the driver's CUDA version (tries cu130,
+   cu128, cu126, cu118 from newest down until the GPU is usable);
+5. installs Kimodo from its GitHub archive (no git needed);
+6. checks the Hugging Face token and Llama 3 access;
+7. downloads the Kimodo model and the Llama 3 text encoder (~17 GB, the
+   bar follows the download);
+8. checks everything imports and the GPU is visible.
+
+Everything goes into `%LOCALAPPDATA%\AranTools\kimodo` (the models into
+the normal Hugging Face cache, `%USERPROFILE%\.cache\huggingface`).
+Nothing is installed system-wide. Steps already done are skipped, so
+pressing the button again resumes after a stop or repairs a broken step.
+The install log is in that folder (Open Install Log button).
+
+The text encoder is put on the processor automatically when the card has
+less than 17 GB of memory (Text Encoder: Auto; can be forced in More).
+
+### The one manual part: Hugging Face
+
+Kimodo reads prompts with Meta's Llama 3. It's free, but Meta wants each
+user to accept its license with their own account, so a program can't do
+it for you. The panel has a button for each step:
+
+1. Make a free Hugging Face account (or log in).
+2. Open the Llama 3 page, fill in the short form and press Agree. Meta
+   approves it by email, usually within minutes to a few hours.
+3. Create a token (type Read) and copy it.
+4. Paste it in the panel and press Install again.
+
+The token is saved where Hugging Face's own tools keep it
+(`%USERPROFILE%\.cache\huggingface\token`), never in the .blend file.
+Steps 1 to 5 above run while you wait for the approval.
 
 ## Use
 
-1. **Start Server** and wait for *Server: ready* (refresh button to re-check).
-2. Pick the Auto-Rig Pro armature in **Rig** (or make it active).
-3. Type a prompt, e.g. `A person jogs forward, stops and looks around.`
+1. Pick the Auto-Rig Pro armature in **Rig** (or make it active).
+2. Type a prompt, e.g. `A person jogs forward, stops and looks around.`
    Several sentences play one after another. **Seconds** is one length for
    all sentences or one per sentence (`3 4 2`).
-4. **Generate Motion**. Esc cancels. The result is a new action on the rig,
-   `KM_<prompt words>` (fake user, so it's kept). With **Variations** > 1
-   every take is its own action (`..._01`, `..._02`) and the first is put on
-   the rig. The rig's previous action is kept (fake user too).
+3. **Generate Motion**. If Kimodo isn't running it starts by itself in the
+   background (about a minute the first time in a session; the play button
+   next to the status starts it early). Esc cancels. The result is a new
+   action on the rig, `KM_<prompt words>` (fake user, so it's kept). With
+   **Variations** > 1 every take is its own action (`..._01`, `..._02`)
+   and the first is put on the rig. The rig's previous action is kept.
 
-**Retarget a Kimodo BVH...** does the same for a BVH you made yourself with
+Kimodo stays loaded until Blender closes or you press its pause button,
+which frees the graphics memory.
+
+**More > Retarget a Kimodo BVH...** does the same for a BVH you made with
 `kimodo_gen "prompt" --bvh --bvh_standard_tpose` or exported from Kimodo's
 web demo (`kimodo_demo`), which is the place for keyframe, path and
 end-effector constraints.
 
-You can also run the server by hand instead of **Start Server**:
+### Kimodo installed by hand instead
+
+Put that environment's python.exe in **More > Python** (also in the add-on
+preferences). Or run the server yourself:
 ```bat
-conda activate kimodo
 python "<add-on folder>\kimodo_backend\kimodo_server.py" --port 9560
 ```
 
