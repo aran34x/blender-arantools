@@ -1,13 +1,12 @@
 """One-click installer for the Kimodo backend (Prompt to Animation).
 
-Everything goes into one folder of its own (``%LOCALAPPDATA%/AranTools/kimodo``
-on Windows), nothing is installed system-wide:
+Everything goes into one folder of its own, ``<drive>:\\AranTools\\Kimodo`` on
+the drive the artist picks (nothing is installed system-wide):
 
     uv/        uv, the Python package manager (one exe, from GitHub)
     env/       Python 3.10 made by uv, with CUDA PyTorch and Kimodo
+    huggingface/  HF_HOME: model weights (~17 GB) and the token
     ready.json written at the end: GPU, VRAM, python path
-
-The model weights go to the normal Hugging Face cache, where Kimodo looks.
 
 Steps (each one is skipped when it is already done, so pressing Install
 again resumes or repairs):
@@ -92,10 +91,79 @@ state = {
 # Paths
 # ============================================================================
 
+# The artist picks only a drive; everything goes in <drive>\AranTools\Kimodo.
+# Which drive is remembered in a tiny file at a fixed place.
+
+def _location_file():
+    base = os.environ.get("APPDATA") if _WIN else None
+    base = base or os.path.join(os.path.expanduser("~"), ".config")
+    return os.path.join(base, "AranTools", "kimodo_location.json")
+
+
+def _default_root():
+    return os.path.join(os.path.expanduser("~"), "AranTools", "Kimodo") if not _WIN else ""
+
+
+def drive_root(drive):
+    """Install folder for a drive ('D:\\' -> 'D:\\AranTools\\Kimodo')."""
+    if not _WIN:
+        return _default_root()
+    return os.path.join(drive, "AranTools", "Kimodo")
+
+
+def set_drive(drive):
+    path = _location_file()
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump({"root": drive_root(drive)}, fh)
+
+
+def chosen_root():
+    """Install folder the artist chose, or '' if not chosen yet."""
+    try:
+        with open(_location_file(), encoding="utf-8") as fh:
+            return json.load(fh).get("root", "")
+    except (OSError, ValueError):
+        return ""
+
+
 def install_dir():
-    base = os.environ.get("LOCALAPPDATA") if _WIN else None
-    base = base or os.path.join(os.path.expanduser("~"), ".local", "share")
-    return os.path.join(base, "AranTools", "kimodo")
+    root = chosen_root()
+    if root:
+        return root
+    if _WIN:  # nothing chosen yet: the drive with the most free space
+        drives = list_drives()
+        return drive_root(drives[0][0] if drives else "C:\\")
+    return _default_root()
+
+
+_drive_cache = {"t": 0.0, "list": []}
+
+
+def list_drives():
+    """[(drive, free_gb, total_gb)] of writable fixed drives, most free first.
+    Cached for 10 s (the panel asks on every redraw)."""
+    if time.monotonic() - _drive_cache["t"] < 10.0:
+        return _drive_cache["list"]
+    out = []
+    if _WIN:
+        try:
+            drives = os.listdrives()  # Python 3.12+
+        except AttributeError:
+            drives = [f"{c}:\\" for c in "CDEFGHIJKLMNOPQRSTUVWXYZ"]
+        for d in drives:
+            try:
+                u = shutil.disk_usage(d)
+            except OSError:
+                continue  # empty card reader, DVD drive...
+            out.append((d, u.free / 1e9, u.total / 1e9))
+    else:
+        home = os.path.expanduser("~")
+        u = shutil.disk_usage(home)
+        out.append((home, u.free / 1e9, u.total / 1e9))
+    out.sort(key=lambda x: -x[1])
+    _drive_cache.update(t=time.monotonic(), list=out)
+    return out
 
 
 def env_python():
@@ -128,11 +196,17 @@ def read_ready():
 
 
 def hf_home():
-    return os.environ.get("HF_HOME") or os.path.join(os.path.expanduser("~"), ".cache", "huggingface")
+    """Hugging Face cache + token, inside our folder (the models go on the
+    chosen drive too). The server and the downloader get it as HF_HOME."""
+    return os.path.join(install_dir(), "huggingface")
+
+
+def hf_env():
+    return {"HF_HOME": hf_home()}
 
 
 def _token_file():
-    return os.environ.get("HF_TOKEN_PATH") or os.path.join(hf_home(), "token")
+    return os.path.join(hf_home(), "token")
 
 
 def saved_token():
@@ -357,13 +431,15 @@ def _step_disk(ctx):
     os.makedirs(install_dir(), exist_ok=True)
     os.makedirs(hf_home(), exist_ok=True)
     need = NEED_FREE_GB
+    if os.path.isfile(env_python()):
+        need -= 8.0  # Python + PyTorch + Kimodo already there
     if os.path.isdir(os.path.join(hf_home(), "hub")):
         need -= min(MODELS_GB, _dir_size(os.path.join(hf_home(), "hub")) / 1e9)
     free = shutil.disk_usage(hf_home()).free / 1e9
     if free < need:
         _fail(f"Not enough free disk space: about {need:.0f} GB is needed and "
-              f"{free:.0f} GB is free on the drive of {hf_home()}. "
-              "Free some space and press Install again.")
+              f"{free:.0f} GB is free on {os.path.splitdrive(install_dir())[0] or install_dir()}. "
+              "Free some space or pick another drive, then press Install again.")
 
 
 def _step_uv(ctx):
@@ -490,7 +566,7 @@ def _step_models(ctx):
     try:
         ok, tail = _run([env_python(), os.path.join(_BACKEND, "download_models.py"),
                          "--model", ctx.get("model") or "kimodo-soma-rp"],
-                        "models", env={"HF_HUB_DISABLE_PROGRESS_BARS": "1"})
+                        "models", env=dict(hf_env(), HF_HUB_DISABLE_PROGRESS_BARS="1"))
     finally:
         stop_watch.set()
     _log(f"hub size before: {start:.1f} GB")
@@ -553,9 +629,11 @@ def _worker(ctx):
         state["proc"] = None
 
 
-def start(token="", model="kimodo-soma-rp"):
+def start(token="", model="kimodo-soma-rp", drive=""):
     if state["running"]:
         return False
+    if drive:
+        set_drive(drive)
     state.update(running=True, cancel=False, step="", done=[], fraction=0.0,
                  detail="Starting...", error="", need="", result=None)
     threading.Thread(target=_worker, args=({"token": token, "model": model},),

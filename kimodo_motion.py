@@ -130,6 +130,22 @@ def is_arp_rig(ob):
 # Settings
 # ============================================================================
 
+_DRIVE_ITEMS = []  # keep the strings alive (Blender enum callback rule)
+
+
+def _drive_items():
+    items = []
+    for d, free, total in kimodo_setup.list_drives():
+        label = d.rstrip("\\/") or d
+        warn = "  - not enough" if free < kimodo_setup.NEED_FREE_GB else ""
+        items.append((d, f"{label}   {free:.0f} GB free{warn}",
+                      f"{label}: {free:.0f} GB free of {total:.0f} GB"))
+    if not items:
+        items = [("", "No drive found", "")]
+    _DRIVE_ITEMS[:] = items
+    return _DRIVE_ITEMS
+
+
 class ARANTOOLS_PG_KimodoPrefs(PropertyGroup):
     """Machine settings, kept in the add-on preferences."""
     python_exe: StringProperty(
@@ -143,6 +159,10 @@ class ARANTOOLS_PG_KimodoPrefs(PropertyGroup):
         name="Model", default="kimodo-soma-rp",
         description="Kimodo model name. SOMA models only (they export BVH): "
                     "kimodo-soma-rp (best, 700 h of mocap) or kimodo-soma-seed")
+    install_drive: EnumProperty(
+        name="Install On", items=lambda self, ctx: _drive_items(),
+        description="The drive Kimodo is installed on (about 30 GB). It makes its "
+                    "own folder there: AranTools\\Kimodo")
     text_encoder: EnumProperty(
         name="Text Encoder", default='AUTO',
         items=(('AUTO', "Auto", "Graphics card if it has 17 GB of memory or more, "
@@ -318,6 +338,8 @@ def start_server(p):
     if encoder_on_cpu(p):
         env["TEXT_ENCODER_DEVICE"] = "cpu"
     env["PYTHONUNBUFFERED"] = "1"
+    if not p.python_exe:  # our install: its models and token are on the chosen drive
+        env.update(kimodo_setup.hf_env())
     args = [exe, _SERVER_SCRIPT, "--model", p.model or "kimodo-soma-rp"]
     if port.isdigit():
         args += ["--port", port]
@@ -895,7 +917,18 @@ class ARANTOOLS_OT_KimodoInstall(Operator):
     def execute(self, context):
         p = prefs(context)
         token = context.window_manager.arantools_kimodo_token.strip()
-        if not kimodo_setup.start(token=token, model=p.model if p else "kimodo-soma-rp"):
+        drive = ""
+        if p is not None and kimodo_setup.list_drives():
+            try:
+                drive = p.install_drive
+            except Exception:
+                drive = ""
+            free = {d: f for d, f, _t in kimodo_setup.list_drives()}
+            if drive in free and free[drive] < 10.0 and not kimodo_setup.read_ready():
+                self.report({'ERROR'}, f"{drive} is almost full: pick another drive")
+                return {'CANCELLED'}
+        if not kimodo_setup.start(token=token, model=p.model if p else "kimodo-soma-rp",
+                                  drive=drive):
             return {'CANCELLED'}
         context.window_manager.arantools_kimodo_token = ""  # saved by the installer, not in the file
         if not bpy.app.timers.is_registered(_install_tick):
@@ -1018,8 +1051,12 @@ def _draw_install(layout, context):
                    "from 20 minutes to a few hours.", icon='INFO')
         _draw_hf_steps(layout, context, ist["need"])
         return
-    _wrap(box, "One button downloads and sets up everything (about 25 GB). "
-               "It all goes in its own folder; Blender and your files aren't touched.")
+    _wrap(box, "One button downloads and sets up everything (about 30 GB). "
+               "Pick the drive: it makes its own AranTools\\Kimodo folder there. "
+               "Blender and your files aren't touched.")
+    p = prefs(context)
+    if p is not None and sys.platform == "win32":
+        box.prop(p, "install_drive")
     if ist["error"]:
         _wrap(box, ist["error"], icon='ERROR')
     elif ist["need"] == 'gpu':
@@ -1107,6 +1144,7 @@ def draw_inline(layout, context):
         box.operator(ARANTOOLS_OT_KimodoRetargetFile.bl_idname, icon='IMPORT',
                      text="Retarget a Kimodo BVH...")
         box.prop(p, "text_encoder")
+        box.label(text="Installed in " + kimodo_setup.install_dir(), icon='FILE_FOLDER')
         box.prop(p, "python_exe", text="Python")
         box.prop(p, "server_url")
         row = box.row(align=True)

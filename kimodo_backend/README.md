@@ -9,8 +9,10 @@ server (`kimodo_server.py`, in this folder). Blender only talks to it over
 
 ## Setup: press Install Kimodo
 
-Open the tool. Until Kimodo is installed it shows one **Install Kimodo**
-button with a progress bar. It:
+Open the tool. Until Kimodo is installed it shows a drive list (with the
+free space of each) and one **Install Kimodo** button with a progress bar.
+Pick the drive; the installer makes its own `AranTools\Kimodo` folder at
+its root and puts everything there. Then it:
 
 1. checks the NVIDIA card (name, memory, driver) with `nvidia-smi`;
 2. checks there's ~30 GB free;
@@ -24,9 +26,11 @@ button with a progress bar. It:
    bar follows the download);
 8. checks everything imports and the GPU is visible.
 
-Everything goes into `%LOCALAPPDATA%\AranTools\kimodo` (the models into
-the normal Hugging Face cache, `%USERPROFILE%\.cache\huggingface`).
-Nothing is installed system-wide. Steps already done are skipped, so
+Everything goes into `<drive>:\AranTools\Kimodo`: `uv`, `python`, `env`
+(Python + PyTorch + Kimodo), `huggingface` (the models and the token),
+the logs. Nothing is installed system-wide, and deleting that folder
+removes it all. The chosen drive is remembered in
+`%APPDATA%\AranTools\kimodo_location.json`. Steps already done are skipped, so
 pressing the button again resumes after a stop or repairs a broken step.
 The install log is in that folder (Open Install Log button).
 
@@ -45,8 +49,8 @@ it for you. The panel has a button for each step:
 3. Create a token (type Read) and copy it.
 4. Paste it in the panel and press Install again.
 
-The token is saved where Hugging Face's own tools keep it
-(`%USERPROFILE%\.cache\huggingface\token`), never in the .blend file.
+The token is saved in `<drive>:\AranTools\Kimodo\huggingface\token`,
+never in the .blend file.
 Steps 1 to 5 above run while you wait for the approval.
 
 ## Use
