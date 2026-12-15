@@ -48,6 +48,7 @@ and enable it in **Preferences ▸ Add-ons**.
   - [Object Sequence Namer](#object-sequence-namer)
   - [Bone Renamer](#bone-renamer)
 - [Animation](#animation)
+  - [Prompt to Animation (Kimodo)](#prompt-to-animation-kimodo)
   - [Noise on Bones](#noise-on-bones)
 - [Tree Tools](#tree-tools)
 - [Extras](#extras)
@@ -504,6 +505,19 @@ A **live preview** below the fields shows the exact name that will be applied be
 ---
 
 ## Animation
+
+### Prompt to Animation (Kimodo)
+
+Type what the character should do ("A person jogs forward, stops and looks
+around.") and get the motion on your Auto-Rig Pro rig, on a hidden layer
+under your own keys, over the scene's frame range. Takes are kept in the
+panel to pick from; Arm / Leg Spread fit it to wide characters.
+The motion comes from NVIDIA Kimodo running as a local server in its own
+Python (NVIDIA GPU needed); it is retargeted onto the ARP FK controls
+automatically, A-pose or T-pose rigs alike. A Kimodo BVH file can be
+retargeted the same way.
+
+Setup, usage and licenses: [kimodo_backend/README.md](kimodo_backend/README.md).
 
 ### Noise on Bones
 

@@ -26,6 +26,7 @@ from . import cartoonize
 from . import muscle_sim
 from . import physics_preview
 from . import pose_walk
+from . import kimodo_motion
 from . import naming
 from . import weight_tools
 from . import organization
@@ -156,6 +157,7 @@ _TOOL_REGISTRY = [
     ('anim_org',       'Animation Organization', 'Manage an armature\'s actions: list, create (with Fake User), and auto-set the timeline from a "_NNN" duration suffix', 'ANIMATION', 'ACTION',           '_draw_t_anim_org',       False),
     ('cycle_tool',     'Cycle Tool',             'Build looping run/walk cycles from a few settings: feet, hips, spine, neck, tail and toes, written as minimal keys. Yellow dots mark settings that make the motion jerky (hover them)', 'ANIMATION', 'CON_FLOOR', '_draw_t_cycle_tool', False),
     ('ballistic',      'Physics Pass',           'Make a rough keyed animation physical. Muscle Sim (default): a body with masses and muscles performs your keys - Stiffness, Wobble, per body part; loose parts lag and wobble, landings load the legs, jumps fly on their own momentum, loops come back seamless (Auto-Rig Pro bipeds). Quick: only the hips - balance point over the feet, no falling faster than gravity, jumps on a gravity arc with constant spin. Hover Frames: frames where something else holds the body up (thrusters) keep their keys and timing. Each animation keeps its own settings. One button, runs in the background (Esc cancels); the original is kept and can be restored', 'ANIMATION', 'PHYSICS', '_draw_t_ballistic', False),
+    ('kimodo',         'Prompt to Animation (Kimodo)', 'Type what the character should do and get the motion on your Auto-Rig Pro rig as a new action. Uses NVIDIA Kimodo text-to-motion running as a local server in its own Python (needs an NVIDIA GPU); the motion is retargeted onto the ARP FK controls automatically. Can also retarget a Kimodo BVH file', 'ANIMATION', 'ARMATURE_DATA', '_draw_t_kimodo', False),
     ('pose_walk',      'Pose to Pose',           'Walk between a few key poses: key the whole character in some poses anywhere on the floor (a T pose here, an arms-up pose 6 m away, a turned pose back at the start) and this fills the frames between with steps, turns, arm swing and weight shift, then runs the Physics Pass body on it. The poses are kept and can be restored', 'ANIMATION', 'MOD_DASH', '_draw_t_pose_walk', False),
     ('cartoonize',     'Cartoonize',             'Make keyed animation snappier with one slider: poses hold longer, the moves between them get quicker, each big move leaves fast and settles slowly into the next pose (exponential ease). Optional anticipation and overshoot. The original is kept and can be restored', 'ANIMATION', 'IPO_EXPO', '_draw_t_cartoonize', False),
     ('spring_smooth',  'Spring Smooth Curves',   'Damped-spring resample of selected pose bones\' transform curves. Smooths motion between keyframes while preserving stop points', 'ANIMATION', 'IPO_BOUNCE',     '_draw_t_spring_smooth',  False),
@@ -253,7 +255,7 @@ _NPANEL_TOOLS = {
     'TEXPAINT': ['texture_paint', 'volume_paint'],
     'SKINS': ['skin_simulator'],
     'NAMING': ['seq_namer', 'bone_renamer'],
-    'ANIMATION': ['anim_org', 'cycle_tool', 'ballistic', 'pose_walk', 'cartoonize', 'spring_smooth', 'inertia_fix', 'jiggle_bake', 'wave_bake', 'mirror_anim', 'noise_bones', 'anim_loop'],
+    'ANIMATION': ['anim_org', 'kimodo', 'cycle_tool', 'ballistic', 'pose_walk', 'cartoonize', 'spring_smooth', 'inertia_fix', 'jiggle_bake', 'wave_bake', 'mirror_anim', 'noise_bones', 'anim_loop'],
     'EXTRAS': ['tree_rings', 'primitive_buildings', 'tree_retopo'],
     'HAIRCARDS': ['feather_cards', 'body_uv'],
     'DATABAKE': ['vcol_flow'],
@@ -2158,6 +2160,9 @@ class _ToolDraws:
     def _draw_t_pose_walk(self, layout, context):
         pose_walk.draw_inline(layout, context)
 
+    def _draw_t_kimodo(self, layout, context):
+        kimodo_motion.draw_inline(layout, context)
+
     def _draw_t_cartoonize(self, layout, context):
         cartoonize.draw_inline(layout, context)
 
@@ -2470,9 +2475,13 @@ class ARANTOOLS_AddonPreferences(bpy.types.AddonPreferences):
 
     # Registered by feather_cards.register(), which runs before this class is registered
     feather_look: bpy.props.PointerProperty(type=feather_cards.ARANTOOLS_PG_FeatherLook)
+    # Registered by kimodo_motion.register(), which also runs first
+    kimodo: bpy.props.PointerProperty(type=kimodo_motion.ARANTOOLS_PG_KimodoPrefs)
 
     def draw(self, context):
         feather_cards.draw_feather_look_prefs(self.layout, self.feather_look)
+        self.layout.separator()
+        kimodo_motion.draw_prefs(self.layout, self.kimodo)
 
 
 classes = [
@@ -2542,6 +2551,7 @@ def register():
     muscle_sim.register()
     physics_preview.register()
     pose_walk.register()
+    kimodo_motion.register()
     naming.register()
     weight_tools.register()
     organization.register()
@@ -2642,6 +2652,7 @@ def unregister():
         volume_paint,
         texture_paint,
         aran_engine,
+        kimodo_motion,
         pose_walk,
         physics_preview,
         muscle_sim,
