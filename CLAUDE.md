@@ -89,16 +89,38 @@ for old files). Per branch, parent first:
   (it fought the union: trimmed + capped bases poked out of the curved
   bark → necks and stray blobs). Each child keeps starting at its
   junction point inside the parent (Flare still widens it), child bases
-  are capped, and the whole wood is boolean-unioned with itself (GN Mesh
-  Boolean, EXACT + Self Intersection — MANIFOLD can't self-union) via a
-  temp object → one connected mesh. Face-corner data (all UVs, color)
-  survives. `_finish_connected` then: drops tiny loose boolean slivers
-  (< max(12 verts, 1 % of the biggest piece)); moves `branch_id` to FACE
-  (the validator reads `branch_base_z_face`); runs **Weld Smoothing** as
-  TAUBIN passes (λ 0.5 / μ -0.53, so tubes don't shrink — plain
-  Laplacian smoothing pinched every branch base) on the seam verts +
-  `Weld Segments` rings, fading with ring distance; those verts take the
-  smoothed surface normal, the rest the carried `weld_n`.
+  are capped, and the tubes are boolean-unioned (GN Mesh Boolean via a
+  temp object) → one connected mesh. Face-corner data (all UVs, color)
+  survives.
+  - **Fast path: MANIFOLD** (`connect_mesh`, `SOLVERS`). MANIFOLD can't
+    union a mesh with itself but unions separate operands very fast.
+    `_operand_groups` sorts the skeleton branches into a few groups in
+    which no two tubes touch (greedy graph colouring; overlap test = band
+    bounding boxes from `g["branch_ranges"]`, conservative); each group
+    is one operand (FACE int `_arantools_operand`, node group
+    `AranTools_WoodConnectFast_<n>`). 300 branches: ~0.4 s vs ~17 s.
+  - **Fallback: EXACT + Self Intersection** on the whole mesh, when the
+    fast result isn't connected / the solver is missing.
+  - The hidden base ring of a child is clamped to 0.85 × the parent's
+    inradius (the parent is a polygon) so its rim can't poke out of the
+    bark beside the junction.
+  - `_finish_connected` (numpy, no bmesh walk): drops tiny loose boolean
+    slivers (< max(12 verts, 1 % of the biggest piece)); moves
+    `branch_id` to FACE (the validator reads `branch_base_z_face`); runs
+    **Weld Smoothing** as TAUBIN passes (λ 0.5 / μ -0.53, so tubes don't
+    shrink — plain Laplacian smoothing pinched every branch base). The
+    fillet is sized by the THINNER branch at the seam: reach =
+    `Weld Segments` × `SMOOTH_REACH` (0.6) of its radius, measured as
+    edge-path distance from the seam; neighbours weighted 1 / edge
+    length; no vertex moves more than `SMOOTH_MAX_MOVE` (0.3) × that
+    radius. (Counting edge RINGS instead dragged trunk verts across its
+    long edges → spikes, gashes and black slivers at junctions.) Normals
+    blend from the carried `weld_n` to the smoothed surface normal
+    inside the fillet.
+  - `_restamp_encoding`: the boolean interpolates corner data at the
+    verts it creates (pivot 6.65 vs 6.6501 inside one branch → validator
+    FAIL), so UVMap1, UVMap2, UVMap3 and color RGB are written again
+    from each face's `branch_id`; alpha (`branch_t`) stays interpolated.
 - Parallel-transport frames; tip collapses to a point at radius 0, else a
   cap; trunk base capped, child bases open.
 - Every branch is its own island (the encoding needs one UVMap2.U per
@@ -176,11 +198,22 @@ spray is one id; LOD Remove groups by it) and POINT `Leaf`.
 
 **Speed**: settings in `CARD_ONLY_PROPS` don't touch the wood; the
 watcher's signature is (wood part, card part) and a card-only change only
-rewrites the leaves (`rebuild_leaves_only`, ~0.02 s). The wood's EXACT
+rewrites the leaves (`rebuild_leaves_only`, ~0.02 s). The wood's
 union result (twigs excluded) is cached in `tree_wood_gen._UNION_CACHE`
 keyed by a hash of the skeleton part of the generator output; a leaf/twig
 change joins the new twigs to the cached union (GN Object Info + Join)
-instead of re-running the boolean, then rewrites UVMap2.V = max Z.
+instead of re-running the boolean, then `_restamp_encoding` rewrites
+UVMap2.V = max Z. Full build, 300 branches: ~0.9 s (MANIFOLD union ~0.4,
+generate ~0.2, finish ~0.15); cached ~0.4 s. The python-loop hotspots
+(`write_mesh` corner data, `_union_key`, `_count_parts`,
+`_finish_connected`) are numpy.
+
+**Watcher volume check**: `_volume_geometry_sig` hashes the evaluated
+volume only when `_scene_stamp` moved — a persistent
+`depsgraph_update_post` / `frame_change_post` handler
+(`_bump_scene_stamp`, added in `_start_watcher`) bumps it on any scene
+change. An idle tick is a dict lookup (~0.1 ms) instead of `to_mesh()` +
+hash of the whole volume; without the handler it hashes every tick.
 
 ## LODs (tree_lod.py)
 

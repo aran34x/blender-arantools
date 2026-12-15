@@ -620,20 +620,7 @@ def _signature(obj, props):
     vol = volume_of(obj)
     vsig = None
     if vol is not None:
-        # The EVALUATED volume (modifiers / geonodes included), so changing
-        # a modifier's settings regrows the leaves too.
-        vco = b""
-        try:
-            ev = vol.evaluated_get(bpy.context.evaluated_depsgraph_get())
-            me = ev.to_mesh()
-            try:
-                arr = np.empty(len(me.vertices) * 3, dtype=np.float32)
-                me.vertices.foreach_get("co", arr)
-                vco = (len(me.polygons), arr.tobytes())
-            finally:
-                ev.to_mesh_clear()
-        except RuntimeError:
-            pass
+        vco = _volume_geometry_sig(vol)
         rel = obj.matrix_world.inverted() @ vol.matrix_world
         vsig = (vol.name, vco, tuple(tuple(r) for r in rel),
                 len(vol.modifiers))
@@ -641,6 +628,53 @@ def _signature(obj, props):
     return (hash((tuple(co), tuple(ed), gen, leaf, vsig,
                   _tb.get_root_vert_index(mesh), tuple(curves))),
             hash(cards))
+
+
+_scene_stamp = [0]     # bumped by every depsgraph update / frame change
+_vol_sig_cache = {}    # volume session_uid → (stamp, geometry signature)
+_STAMP_KEY = "arantools_tree_scene_stamp"
+
+
+@bpy.app.handlers.persistent
+def _bump_scene_stamp(*_args):
+    _scene_stamp[0] += 1
+
+
+def _volume_geometry_sig(vol):
+    """Hash of the EVALUATED volume (modifiers / geonodes included), so
+    changing a modifier's settings regrows the leaves too.
+
+    Evaluating + hashing a heavy volume on every watcher tick is wasted
+    work while nothing happens, so the result is kept until Blender
+    reports a depsgraph update (any edit, modifier tweak, transform…) or a
+    frame change: an idle tick costs a dict lookup."""
+    try:
+        # Flushes pending edits first (their handler bumps the stamp).
+        dg = bpy.context.evaluated_depsgraph_get()
+    except RuntimeError:
+        return b""
+    # (No handler — e.g. unregistered — means no stamps: always look.)
+    watching = _bump_scene_stamp in bpy.app.handlers.depsgraph_update_post
+    stamp = _scene_stamp[0]
+    hit = _vol_sig_cache.get(vol.session_uid)
+    if watching and hit is not None and hit[0] == stamp:
+        return hit[1]
+    vco = b""
+    try:
+        ev = vol.evaluated_get(dg)
+        me = ev.to_mesh()
+        try:
+            arr = np.empty(len(me.vertices) * 3, dtype=np.float32)
+            me.vertices.foreach_get("co", arr)
+            vco = (len(me.polygons), hash(arr.tobytes()))
+        finally:
+            ev.to_mesh_clear()
+    except RuntimeError:
+        pass
+    if len(_vol_sig_cache) > 32:
+        _vol_sig_cache.clear()
+    _vol_sig_cache[vol.session_uid] = (stamp, vco)
+    return vco
 
 
 def remember(obj, props):
@@ -740,6 +774,20 @@ def _start_watcher():
         bpy.app.timers.unregister(old)
     ns[_WATCH_KEY] = _watch
     bpy.app.timers.register(_watch, first_interval=0.5, persistent=True)
+    _remove_stamp_handlers()
+    ns[_STAMP_KEY] = _bump_scene_stamp
+    bpy.app.handlers.depsgraph_update_post.append(_bump_scene_stamp)
+    bpy.app.handlers.frame_change_post.append(_bump_scene_stamp)
+
+
+def _remove_stamp_handlers():
+    old = bpy.app.driver_namespace.pop(_STAMP_KEY, None)
+    for lst in (bpy.app.handlers.depsgraph_update_post,
+                bpy.app.handlers.frame_change_post):
+        for fn in [f for f in lst if f is old
+                   or getattr(f, "__name__", "") == "_bump_scene_stamp"]:
+            lst.remove(fn)
+    _vol_sig_cache.clear()
 
 
 def _stop_watcher():
@@ -747,6 +795,7 @@ def _stop_watcher():
     old = ns.pop(_WATCH_KEY, None)
     if old is not None and bpy.app.timers.is_registered(old):
         bpy.app.timers.unregister(old)
+    _remove_stamp_handlers()
 
 
 # ============================================================================

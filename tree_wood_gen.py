@@ -20,6 +20,10 @@ Per branch (parent first):
   * Rings use parallel-transport frames (no twisting). Tips collapse to a
     point when the radius reaches 0, else get a cap. The trunk base is
     capped; child bases are open (they sit on the parent).
+  * CONNECT MESHES (default): no projection weld; every tube is closed
+    and starts inside its parent, and the tubes are boolean-unioned into
+    one mesh — MANIFOLD solver on a few non-touching groups of branches
+    (fast), EXACT self-union as the fallback. See "Connect" below.
 
 Every branch is its own mesh island, which the encoding needs (one
 UVMap2.U value per branch).
@@ -36,8 +40,11 @@ Encoding written (matches tree_uv_geonode.py exactly):
 """
 
 import math
+from itertools import chain
+
 import bmesh
 import bpy
+import numpy as np
 from mathutils import Vector
 
 from . import tree_branch as _tb
@@ -293,10 +300,12 @@ def generate(skel_obj, root_index, cfg, twigs=None):
         # union cuts it in.
         cyls = []
         pdir = None
+        par_r = 0.0
         if has_parent:
             j = b["entry_vert_idx"]
             pb, pk = owner.get(j, (None, None))
             pr = rad[j] * cfg.thickness
+            par_r = pr if pb is not None else 0.0
             if pb is not None and pr > 1e-6 and pk > 0:
                 chain = pb["vert_indices"]
                 for nk in (pk - 1, pk + 1):
@@ -314,6 +323,7 @@ def generate(skel_obj, root_index, cfg, twigs=None):
         v0 = b["vert_indices"][0]
         items.append({"id": b["id"], "depth": b["depth"], "path": path,
                       "has_parent": has_parent, "cyls": cyls, "pdir": pdir,
+                      "par_r": par_r,
                       "pivot": (sk["bx"][v0], sk["by"][v0], sk["bz"][v0])})
 
     # ── Twigs from the leaves planner ─────────────────────────────────
@@ -339,13 +349,15 @@ def generate(skel_obj, root_index, cfg, twigs=None):
         items.append({"id": next_id, "depth": tw["depth"], "path": path,
                       "has_parent": True, "cyls": cyls,
                       "pdir": (bb - a).normalized() if L > 1e-9 else None,
-                      "pivot": (q.x, q.y, q.z),
+                      "pivot": (q.x, q.y, q.z), "par_r": tw["parent_r"],
                       "sides": min(cfg.sides, 4), "flare": False})
         next_id += 1
 
+    ranges = []        # per branch: (id, first vert, end vert, sides)
     for it in items:
         path, has_parent, cyls = it["path"], it["has_parent"], it["cyls"]
         S = it.get("sides", cfg.sides)
+        v_first = len(verts)
 
         # ── Weld: start the tube where the path leaves the parent ─────
         cum = _cum_len(path)
@@ -400,6 +412,15 @@ def generate(skel_obj, root_index, cfg, twigs=None):
                 path = [(p, r * (1 + cfg.flare * (1 - c / wl) ** 2)
                          if c < wl else r, t)
                         for (p, r, t), c in zip(path, cum)]
+
+        # Connect: the base ring sits on the parent's axis and must stay
+        # INSIDE the parent (a polygon: its flat sides are closer than its
+        # radius), or its rim pokes out of the bark on both sides and the
+        # union leaves a ridge / notch there. Only the hidden ring shrinks.
+        if has_parent and cfg.connect and it.get("par_r", 0.0) > 1e-6:
+            r_in = 0.85 * math.cos(math.pi / cfg.sides) * it["par_r"]
+            if path[0][1] > r_in:
+                path[0] = (path[0][0], r_in, path[0][2])
 
         # ── Frames (parallel transport) ───────────────────────────────
         P = [p[0] for p in path]
@@ -547,6 +568,7 @@ def generate(skel_obj, root_index, cfg, twigs=None):
                                0.5 + 0.5 * math.sin(2 * math.pi * k / S))
                               for k in reversed(range(S))))
             f_kind.append(bid)
+        ranges.append((bid, v_first, len(verts), S))
 
     return {
         "verts": verts, "faces": faces, "uv": f_uv, "normals": p_nrm,
@@ -557,11 +579,22 @@ def generate(skel_obj, root_index, cfg, twigs=None):
         "n_branches": len(items),
         "n_skeleton_branches": len(branches),   # higher ids are twigs
         "face_branch": f_kind,
+        "branch_ranges": ranges,
         "connect": cfg.connect,
         "weld_smooth": cfg.weld_smooth,
         "twig_mat_below": cfg.twig_mat_below,
         "weld_rings": max(2, int(cfg.weld_segments)),
     }
+
+
+def _np_verts(g):
+    """Generator vertices as an (n, 3) float array (built once per g)."""
+    co = g.get("_co")
+    if co is None:
+        co = np.array([v[:] for v in g["verts"]], dtype=np.float64)
+        co = co.reshape(-1, 3)
+        g["_co"] = co
+    return co
 
 
 def write_mesh(mesh, g):
@@ -581,7 +614,8 @@ def write_mesh(mesh, g):
     if not g["verts"]:
         mesh.update()
         return
-    mesh.from_pydata([tuple(v) for v in g["verts"]], [], g["faces"])
+    co = _np_verts(g)
+    mesh.from_pydata(co, [], g["faces"])
 
     pt = g["point"]
     for name, typ in (("branch_t", 'FLOAT'), ("branch_id", 'INT'),
@@ -591,30 +625,36 @@ def write_mesh(mesh, g):
         a = mesh.attributes.new(name, typ, 'POINT')
         a.data.foreach_set("value", pt[name])
 
-    max_z = max(v.z for v in g["verts"])
-    loop_v = [0] * len(mesh.loops)
+    max_z = float(co[:, 2].max())
+    n_l = len(mesh.loops)
+    loop_v = np.empty(n_l, dtype=np.int32)
     mesh.loops.foreach_get("vertex_index", loop_v)
-    t, depth = pt["branch_t"], pt["branch_depth"]
-    bx, by, bz = pt["branch_base_x"], pt["branch_base_y"], pt["branch_base_z"]
 
-    uv0 = [c for face in g["uv"] for corner in face for c in corner]
-    uv1, uv2, uv3, col = [], [], [], []
-    for vi in loop_v:
-        uv1 += (bx[vi], by[vi] + PIVOT_Y_OFFSET)
-        uv2 += (bz[vi], max_z)
-        uv3 += (0.0, 1.0)
-        if depth[vi] == 0:
-            col += TRUNK_COLOR
-        else:
-            col += (BRANCH_R, 0.0, 0.0, t[vi])
+    def per_loop(name):
+        return np.asarray(pt[name], dtype=np.float64)[loop_v]
+
+    uv0 = np.fromiter(chain.from_iterable(chain.from_iterable(g["uv"])),
+                      dtype=np.float32, count=n_l * 2)
+    uv1 = np.empty((n_l, 2), dtype=np.float32)
+    uv1[:, 0] = per_loop("branch_base_x")
+    uv1[:, 1] = per_loop("branch_base_y") + PIVOT_Y_OFFSET
+    uv2 = np.empty((n_l, 2), dtype=np.float32)
+    uv2[:, 0] = per_loop("branch_base_z")
+    uv2[:, 1] = max_z
+    uv3 = np.empty((n_l, 2), dtype=np.float32)
+    uv3[:] = (0.0, 1.0)
+    col = np.zeros((n_l, 4), dtype=np.float32)
+    col[:, 0] = BRANCH_R
+    col[:, 3] = per_loop("branch_t")
+    col[np.asarray(pt["branch_depth"])[loop_v] == 0] = TRUNK_COLOR
     # Creation order = TexCoord index in Unreal.
-    for name, data in (("UVMap", uv0), ("UVMap1", uv1),
-                       ("UVMap2", uv2), ("UVMap3", uv3)):
+    for name, data in (("UVMap", uv0), ("UVMap1", uv1.ravel()),
+                       ("UVMap2", uv2.ravel()), ("UVMap3", uv3.ravel())):
         layer = mesh.uv_layers.new(name=name)
         layer.uv.foreach_set("vector", data)
     mesh.uv_layers.active_index = 0
     ca = mesh.color_attributes.new("Attribute", 'FLOAT_COLOR', 'CORNER')
-    ca.data.foreach_set("color", col)
+    ca.data.foreach_set("color", col.ravel())
     mesh.shade_smooth()
     connect = g.get("connect") and len(mesh.polygons) > 0
     if connect:
@@ -629,38 +669,85 @@ def write_mesh(mesh, g):
         a = mesh.attributes.new("branch_base_z_face", 'FLOAT', 'FACE')
         a.data.foreach_set("value", [base_z_of.get(b, 0.0) for b in fb])
         # Twigs stay out of the boolean union (they only poke into their
-        # branch): the EXACT self-union gets very slow with every extra
-        # piece (48 twigs: ~20 s), so they're joined back unchanged.
+        # branch) and are joined back unchanged: that keeps the union
+        # result cacheable while leaf settings change.
         n_sk = g.get("n_skeleton_branches", len(fb) and max(fb) + 1)
         a = mesh.attributes.new(TWIG_ATTR, 'BOOLEAN', 'FACE')
         a.data.foreach_set("value", [b >= n_sk for b in fb])
         a = mesh.attributes.new("weld_n", 'FLOAT_VECTOR', 'POINT')
-        a.data.foreach_set("vector",
-                           [c for n in g["normals"] for c in n])
-        joined = connect_mesh(mesh, _union_key(g, n_sk))
+        a.data.foreach_set("vector", np.array(
+            [n[:] for n in g["normals"]], dtype=np.float32).ravel())
+        joined = connect_mesh(mesh, _union_key(g, n_sk), g)
         if joined:
             _finish_connected(mesh, g.get("weld_smooth", 3),
-                              g.get("weld_rings", 3))
-            # A cached union carries the max Z of the build it came from.
-            uv2 = mesh.uv_layers.get("UVMap2")
-            if uv2 is not None:
-                d = [0.0] * (len(mesh.loops) * 2)
-                uv2.uv.foreach_get("vector", d)
-                d[1::2] = [max_z] * len(mesh.loops)
-                uv2.uv.foreach_set("vector", d)
-        ta = mesh.attributes.get(TWIG_ATTR)
-        if ta is not None:
-            mesh.attributes.remove(ta)
+                              g.get("weld_rings", 3), _branch_radii(g))
+            _restamp_encoding(mesh, g, max_z)
+        for name in (TWIG_ATTR, OPERAND_ATTR):
+            ta = mesh.attributes.get(name)
+            if ta is not None:
+                mesh.attributes.remove(ta)
         if joined:
             assign_material_indices(mesh, g)
             mesh.update()
             return
+        for name in ("branch_id_face", "branch_base_z_face", "weld_n"):
+            ta = mesh.attributes.get(name)
+            if ta is not None:
+                mesh.attributes.remove(ta)
     if g.get("normals") and len(g["normals"]) == len(mesh.vertices):
         # Radial tube normals + weld blending (see generate()).
         mesh.normals_split_custom_set_from_vertices(
             [tuple(n) for n in g["normals"]])
     assign_material_indices(mesh, g)
     mesh.update()
+
+
+def _restamp_encoding(mesh, g, max_z):
+    """After the union: write the per-branch constants of the encoding
+    again from each face's branch id. The boolean interpolates corner data
+    at the vertices it creates, which leaves float noise (pivot 6.65 vs
+    6.6501) inside a branch — the validator wants ONE value per branch.
+    Also sets UVMap2.V = max_z (a cached union carries the max Z of the
+    build it came from). Color alpha (branch_t) stays interpolated."""
+    fa = mesh.attributes.get("branch_id")
+    n_f, n_l = len(mesh.polygons), len(mesh.loops)
+    if fa is None or fa.domain != 'FACE' or not n_f:
+        return
+    pt = g["point"]
+    n_b = max(r[0] for r in g["branch_ranges"]) + 1
+    const = np.zeros((n_b, 4), dtype=np.float64)   # bx, by, bz, depth
+    for bid, v0, v1, _sides in g["branch_ranges"]:
+        if v1 > v0:
+            const[bid] = (pt["branch_base_x"][v0], pt["branch_base_y"][v0],
+                          pt["branch_base_z"][v0], pt["branch_depth"][v0])
+    fb = np.empty(n_f, dtype=np.int32)
+    fa.data.foreach_get("value", fb)
+    lt = np.empty(n_f, dtype=np.int32)
+    mesh.polygons.foreach_get("loop_total", lt)
+    c = const[np.repeat(np.clip(fb, 0, n_b - 1), lt)]   # per corner
+    for name, u, v in (("UVMap1", c[:, 0], c[:, 1] + PIVOT_Y_OFFSET),
+                       ("UVMap2", c[:, 2], max_z), ("UVMap3", 0.0, 1.0)):
+        layer = mesh.uv_layers.get(name)
+        if layer is None:
+            continue
+        d = np.empty((n_l, 2), dtype=np.float32)
+        d[:, 0] = u
+        d[:, 1] = v
+        layer.uv.foreach_set("vector", d.ravel())
+    ca = mesh.color_attributes.get("Attribute")
+    if ca is not None and ca.domain == 'CORNER':
+        col = np.empty(n_l * 4, dtype=np.float32)
+        ca.data.foreach_get("color", col)
+        col = col.reshape(-1, 4)
+        col[:, 0] = BRANCH_R
+        col[:, 1:3] = 0.0
+        col[:, 3] = np.clip(col[:, 3], 0.0, 1.0)
+        col[c[:, 3] == 0] = TRUNK_COLOR
+        ca.data.foreach_set("color", col.ravel())
+    za = mesh.attributes.get("branch_base_z_face")
+    if za is not None and za.domain == 'FACE':
+        za.data.foreach_set(
+            "value", const[np.clip(fb, 0, n_b - 1), 2].astype(np.float32))
 
 
 def assign_material_indices(mesh, g):
@@ -705,9 +792,34 @@ def assign_material_indices(mesh, g):
 # ============================================================================
 # Connect: boolean-union all branches into one connected mesh
 # ============================================================================
+#
+# FAST path — MANIFOLD solver. It can't union a mesh with ITSELF, but it
+# unions separate operands very quickly (300 branches: ~0.5 s, EXACT's
+# self-union: ~17 s). Every operand has to be free of self-overlaps, so the
+# branches are sorted into a few groups in which no two tubes touch
+# (_operand_groups: graph colouring over bounding boxes); each group is one
+# operand (several loose closed tubes). Parent and child always land in
+# different groups, so every junction is cut.
+#
+# FALLBACK — EXACT with Self Intersection on the whole mesh (slow), used
+# when the fast result doesn't come out connected (e.g. a tube that isn't
+# closed).
 
 UNION_GROUP = "AranTools_WoodConnect2"   # 2: twigs bypass the union
+FAST_GROUP = "AranTools_WoodConnectFast"
 TWIG_ATTR = "_arantools_twig"           # FACE bool, removed after
+OPERAND_ATTR = "_arantools_operand"     # FACE int, removed after
+SOLVERS = ('MANIFOLD', 'EXACT')         # tried in this order
+last_solver = None                      # solver of the last union (tests)
+
+
+def _group_io(name):
+    ng = bpy.data.node_groups.new(name, 'GeometryNodeTree')
+    ng.interface.new_socket("Geometry", in_out='INPUT',
+                            socket_type='NodeSocketGeometry')
+    ng.interface.new_socket("Geometry", in_out='OUTPUT',
+                            socket_type='NodeSocketGeometry')
+    return ng, ng.nodes.new('NodeGroupInput'), ng.nodes.new('NodeGroupOutput')
 
 
 def _union_group(solver):
@@ -715,13 +827,7 @@ def _union_group(solver):
     ng = bpy.data.node_groups.get(name)
     if ng is not None:
         return ng
-    ng = bpy.data.node_groups.new(name, 'GeometryNodeTree')
-    ng.interface.new_socket("Geometry", in_out='INPUT',
-                            socket_type='NodeSocketGeometry')
-    ng.interface.new_socket("Geometry", in_out='OUTPUT',
-                            socket_type='NodeSocketGeometry')
-    gi = ng.nodes.new('NodeGroupInput')
-    go = ng.nodes.new('NodeGroupOutput')
+    ng, gi, go = _group_io(name)
     na = ng.nodes.new('GeometryNodeInputNamedAttribute')
     na.data_type = 'BOOLEAN'
     na.inputs['Name'].default_value = TWIG_ATTR
@@ -744,10 +850,123 @@ def _union_group(solver):
     return ng
 
 
+def _fast_union_group(n_ops):
+    """MANIFOLD union of n_ops operands: operand i = the faces whose
+    OPERAND_ATTR is i. Twig faces (TWIG_ATTR) pass through untouched."""
+    name = f"{FAST_GROUP}_{n_ops}"
+    ng = bpy.data.node_groups.get(name)
+    if ng is not None:
+        return ng
+    ng, gi, go = _group_io(name)
+    tw = ng.nodes.new('GeometryNodeInputNamedAttribute')
+    tw.data_type = 'BOOLEAN'
+    tw.inputs['Name'].default_value = TWIG_ATTR
+    sep = ng.nodes.new('GeometryNodeSeparateGeometry')
+    sep.domain = 'FACE'
+    ng.links.new(gi.outputs[0], sep.inputs['Geometry'])
+    ng.links.new(tw.outputs['Attribute'], sep.inputs['Selection'])
+    op = ng.nodes.new('GeometryNodeInputNamedAttribute')
+    op.data_type = 'INT'
+    op.inputs['Name'].default_value = OPERAND_ATTR
+    bo = ng.nodes.new('GeometryNodeMeshBoolean')
+    bo.operation = 'UNION'
+    bo.solver = 'MANIFOLD'
+    for i in range(n_ops):
+        cmp = ng.nodes.new('FunctionNodeCompare')
+        cmp.data_type = 'INT'
+        cmp.operation = 'EQUAL'
+        ins = [s for s in cmp.inputs if s.enabled]
+        ng.links.new(op.outputs['Attribute'], ins[0])
+        ins[1].default_value = i
+        part = ng.nodes.new('GeometryNodeSeparateGeometry')
+        part.domain = 'FACE'
+        ng.links.new(sep.outputs['Inverted'], part.inputs['Geometry'])
+        ng.links.new(cmp.outputs[0], part.inputs['Selection'])
+        ng.links.new(part.outputs['Selection'], bo.inputs['Mesh 2'])
+    join = ng.nodes.new('GeometryNodeJoinGeometry')
+    ng.links.new(bo.outputs[0], join.inputs[0])
+    ng.links.new(sep.outputs['Selection'], join.inputs[0])
+    ng.links.new(join.outputs[0], go.inputs[0])
+    return ng
+
+
+def _operand_groups(g):
+    """Sort the skeleton branches into groups whose tubes don't touch each
+    other (greedy graph colouring). Returns (per-face group index — -1 on
+    twig faces —, number of groups) or None.
+
+    The overlap test is conservative: every tube is cut into bands (two
+    neighbouring rings); two branches "touch" when any two of their band
+    bounding boxes overlap. Tubes that are merely close share no group,
+    which only costs an extra operand."""
+    ranges = g.get("branch_ranges")
+    n_sk = g.get("n_skeleton_branches", 0)
+    if not ranges or n_sk <= 0:
+        return None
+    co = _np_verts(g)
+    pad = 1e-4 * max(1e-6, float((co.max(0) - co.min(0)).max()))
+    ids, lows, highs = [], [], []
+    for bid, v0, v1, sides in ranges:
+        if bid >= n_sk or v1 - v0 < sides:
+            continue
+        P = co[v0:v1]
+        nr = (v1 - v0) // sides          # a collapsed tip is 1 extra vert
+        R = P[:nr * sides].reshape(nr, sides, 3)
+        lo, hi = R.min(1), R.max(1)
+        if v1 - v0 > nr * sides:
+            lo = np.vstack((lo, P[nr * sides:].min(0)))
+            hi = np.vstack((hi, P[nr * sides:].max(0)))
+        if len(lo) > 1:
+            lo = np.minimum(lo[:-1], lo[1:])
+            hi = np.maximum(hi[:-1], hi[1:])
+        ids.append(bid)
+        lows.append(lo - pad)
+        highs.append(hi + pad)
+    n = len(ids)
+    if n < 2:
+        return None
+    blo = np.array([lo.min(0) for lo in lows])
+    bhi = np.array([hi.max(0) for hi in highs])
+    near = np.all((blo[:, None, :] <= bhi[None, :, :])
+                  & (blo[None, :, :] <= bhi[:, None, :]), axis=2)
+    adj = [[] for _ in range(n)]
+    ia, ib = np.nonzero(np.triu(near, 1))
+    for a, b in zip(ia.tolist(), ib.tolist()):
+        # Bands of a inside b's box against bands of b inside a's box.
+        ka = np.all((lows[a] <= bhi[b]) & (highs[a] >= blo[b]), axis=1)
+        if not ka.any():
+            continue
+        kb = np.all((lows[b] <= bhi[a]) & (highs[b] >= blo[a]), axis=1)
+        if not kb.any():
+            continue
+        la, ha, lb, hb = lows[a][ka], highs[a][ka], lows[b][kb], highs[b][kb]
+        if np.any(np.all((la[:, None, :] <= hb[None, :, :])
+                         & (lb[None, :, :] <= ha[:, None, :]), axis=2)):
+            adj[a].append(b)
+            adj[b].append(a)
+    colour = [-1] * n
+    n_groups = 0
+    for a in sorted(range(n), key=lambda i: -len(adj[i])):
+        used = {colour[b] for b in adj[a]}
+        c = 0
+        while c in used:
+            c += 1
+        colour[a] = c
+        n_groups = max(n_groups, c + 1)
+    of_branch = np.full(max(max(ids) + 1, n_sk), -1, dtype=np.int32)
+    of_branch[ids] = colour
+    fb = np.asarray(g["face_branch"], dtype=np.int64)
+    out = np.full(len(fb), -1, dtype=np.int32)
+    sk = fb < len(of_branch)
+    out[sk] = of_branch[fb[sk]]
+    out[fb >= n_sk] = -1
+    return out, n_groups
+
+
 # Union cache: the skeleton's union result (twigs left out) keyed by a hash
 # of everything that goes into it. Changing only leaf settings (twigs, the
 # tree's max Z) reuses it: the twigs are joined to the cached union instead
-# of running the slow EXACT boolean again.
+# of running the boolean again.
 _UNION_CACHE = {}          # key → name of a mesh datablock (no users)
 _UNION_CACHE_MAX = 3
 CACHE_GROUP = "AranTools_WoodConnectCached"
@@ -755,16 +974,23 @@ CACHE_GROUP = "AranTools_WoodConnectCached"
 
 def _union_key(g, n_sk):
     """Hash of the skeleton part of g (twig verts / faces come last)."""
-    ids = g["point"]["branch_id"]
-    nv = next((i for i, b in enumerate(ids) if b >= n_sk), len(ids))
-    fb = g["face_branch"]
-    nf = next((i for i, b in enumerate(fb) if b >= n_sk), len(fb))
     pt = g["point"]
-    h = (tuple(tuple(v) for v in g["verts"][:nv]),
-         tuple(tuple(f) for f in g["faces"][:nf]),
-         tuple(tuple(tuple(c) for c in f) for f in g["uv"][:nf]),
-         tuple(tuple(pt[k][:nv]) for k in sorted(pt)),
-         tuple(tuple(n) for n in g["normals"][:nv]), tuple(fb[:nf]))
+    ids = np.asarray(pt["branch_id"])
+    tw = np.nonzero(ids >= n_sk)[0]
+    nv = int(tw[0]) if len(tw) else len(ids)
+    fb = np.asarray(g["face_branch"])
+    tw = np.nonzero(fb >= n_sk)[0]
+    nf = int(tw[0]) if len(tw) else len(fb)
+    faces = g["faces"][:nf]
+    h = (_np_verts(g)[:nv].tobytes(),
+         np.fromiter(chain.from_iterable(faces), dtype=np.int64).tobytes(),
+         np.fromiter(map(len, faces), dtype=np.int32, count=nf).tobytes(),
+         np.fromiter(chain.from_iterable(chain.from_iterable(g["uv"][:nf])),
+                     dtype=np.float64).tobytes(),
+         tuple(np.asarray(pt[k][:nv], dtype=np.float64).tobytes()
+               for k in sorted(pt)),
+         np.array([n[:] for n in g["normals"][:nv]]).tobytes(),
+         fb[:nf].tobytes(), SOLVERS)
     return hash(h)
 
 
@@ -799,13 +1025,7 @@ def _store_union(key, new):
 def _cache_group(cache_obj):
     ng = bpy.data.node_groups.get(CACHE_GROUP)
     if ng is None:
-        ng = bpy.data.node_groups.new(CACHE_GROUP, 'GeometryNodeTree')
-        ng.interface.new_socket("Geometry", in_out='INPUT',
-                                socket_type='NodeSocketGeometry')
-        ng.interface.new_socket("Geometry", in_out='OUTPUT',
-                                socket_type='NodeSocketGeometry')
-        gi = ng.nodes.new('NodeGroupInput')
-        go = ng.nodes.new('NodeGroupOutput')
+        ng, gi, go = _group_io(CACHE_GROUP)
         na = ng.nodes.new('GeometryNodeInputNamedAttribute')
         na.data_type = 'BOOLEAN'
         na.inputs['Name'].default_value = TWIG_ATTR
@@ -840,6 +1060,16 @@ def _eval_with_group(mesh, group_fn):
         bpy.data.objects.remove(tmp)
 
 
+def _replace_geometry(mesh, new):
+    """Copy new's geometry + attributes into mesh (same datablock, so the
+    wood object and its materials stay), then drop new."""
+    bm = bmesh.new()
+    bm.from_mesh(new)
+    bm.to_mesh(mesh)
+    bm.free()
+    bpy.data.meshes.remove(new)
+
+
 def _join_cached(mesh, cached):
     cobj = bpy.data.objects.new("_arantools_union_cache_obj", cached)
     bpy.context.scene.collection.objects.link(cobj)
@@ -850,178 +1080,270 @@ def _join_cached(mesh, cached):
         if ng is not None:
             ng.nodes["cache"].inputs['Object'].default_value = None
         bpy.data.objects.remove(cobj)
-    bm = bmesh.new()
-    bm.from_mesh(new)
-    bm.to_mesh(mesh)
-    bm.free()
-    bpy.data.meshes.remove(new)
+    _replace_geometry(mesh, new)
 
 
-def connect_mesh(mesh, key=None):
-    """Boolean-union the mesh with itself (every branch tube merged into
-    its parent where they overlap). Face-corner data (all UVs, the color)
-    and point attributes are carried over by the boolean. EXACT solver
-    with Self Intersection (MANIFOLD can't union a mesh with itself).
-    Returns True when the branch count of loose parts went down.
+def connect_mesh(mesh, key=None, g=None):
+    """Boolean-union the branch tubes into one connected mesh (every tube
+    merged into its parent where they overlap). Face-corner data (all UVs,
+    the color) and point attributes are carried over by the boolean.
+
+    MANIFOLD first: the branches go in as a few separate operands (see
+    _operand_groups; needs the generator output g). EXACT with Self
+    Intersection on the whole mesh is the slow fallback.
+    Returns True when the number of loose parts went down.
     key: _union_key() of the skeleton part; a cached union with the same
     key is reused (only the twigs are joined)."""
+    global last_solver
     cached = _cached_union(key) if key is not None else None
     if cached is not None:
         _join_cached(mesh, cached)
+        last_solver = 'CACHED'
         return True
     n_before = len(mesh.polygons)
     parts_before = _count_parts(mesh)
-    for solver in ('EXACT',):
-        tmp = bpy.data.objects.new("_arantools_connect_tmp", mesh)
-        bpy.context.scene.collection.objects.link(tmp)
-        try:
-            mod = tmp.modifiers.new("connect", 'NODES')
-            mod.node_group = _union_group(solver)
-            dg = bpy.context.evaluated_depsgraph_get()
-            dg.update()
-            new = bpy.data.meshes.new_from_object(
-                tmp.evaluated_get(dg), preserve_all_data_layers=True,
-                depsgraph=dg)
-        finally:
-            bpy.data.objects.remove(tmp)
+    for solver in SOLVERS:
+        if solver == 'MANIFOLD':
+            ops = _operand_groups(g) if g is not None else None
+            if ops is None or len(ops[0]) != n_before:
+                continue
+            a = mesh.attributes.new(OPERAND_ATTR, 'INT', 'FACE')
+            a.data.foreach_set("value", ops[0])
+            n_ops = ops[1]
+            try:
+                new = _eval_with_group(
+                    mesh, lambda: _fast_union_group(n_ops))
+            except (TypeError, RuntimeError):
+                continue          # no MANIFOLD solver in this Blender
+        else:
+            new = _eval_with_group(mesh, lambda: _union_group(solver))
         ok = (len(new.polygons) > n_before * 0.3
               and _count_parts(new) < parts_before)
         if ok and key is not None:
             _store_union(key, new)
         if ok:
-            bm = bmesh.new()
-            bm.from_mesh(new)
-            bm.to_mesh(mesh)
-            bm.free()
-        bpy.data.meshes.remove(new)
-        if ok:
+            _replace_geometry(mesh, new)
+            last_solver = solver
             return True
+        bpy.data.meshes.remove(new)
+    last_solver = None
     return False
 
 
-def _count_parts(mesh):
-    parent = list(range(len(mesh.vertices)))
-
-    def find(x):
-        while parent[x] != x:
-            parent[x] = parent[parent[x]]
-            x = parent[x]
-        return x
-    ev = [0] * (len(mesh.edges) * 2)
+def _edge_verts(mesh):
+    ev = np.empty(len(mesh.edges) * 2, dtype=np.int32)
     mesh.edges.foreach_get("vertices", ev)
-    for i in range(0, len(ev), 2):
-        a, b = find(ev[i]), find(ev[i + 1])
-        if a != b:
-            parent[a] = b
-    return len({find(i) for i in range(len(parent))})
+    return ev.reshape(-1, 2)
 
 
-def _finish_connected(mesh, smooth_iters=3, rings=3):
-    """After the union:
-      * branch_id moves to the FACE domain;
-      * WELD FILLET: vertices on the seam (edges whose two faces belong to
-        different branches) and `rings` edge-rings around them are
-        smoothed with TAUBIN smoothing (a shrink step λ then an inflate
-        step μ per pass) so the crease rounds off WITHOUT the tubes
-        shrinking. The strength fades with ring distance from the seam;
-      * custom normals: the carried 'weld_n' everywhere, except in the
-        smoothed region where the smoothed surface's own (area-averaged,
-        both branches) normal is used → no light seam."""
+def _components(n_v, ev):
+    """Connected-component label per vertex (the smallest vertex index of
+    its component). Label propagation with pointer jumping."""
+    lab = np.arange(n_v, dtype=np.int64)
+    if not len(ev):
+        return lab
+    a, b = ev[:, 0], ev[:, 1]
+    while True:
+        m = np.minimum(lab[a], lab[b])
+        new = lab.copy()
+        np.minimum.at(new, a, m)
+        np.minimum.at(new, b, m)
+        while True:
+            jumped = new[new]
+            if np.array_equal(jumped, new):
+                break
+            new = jumped
+        if np.array_equal(new, lab):
+            return lab
+        lab = new
+
+
+def _count_parts(mesh):
+    lab = _components(len(mesh.vertices), _edge_verts(mesh))
+    return int(np.count_nonzero(lab == np.arange(len(lab))))
+
+
+def _drop_slivers(mesh):
+    """Boolean slivers: delete loose pieces that are tiny next to the tree
+    (twigs are loose on purpose and stay)."""
     n_v = len(mesh.vertices)
-    wn = [0.0] * (n_v * 3)
-    a = mesh.attributes.get("weld_n")
-    if a is not None:
-        a.data.foreach_get("vector", wn)
-        mesh.attributes.remove(a)
+    lab = _components(n_v, _edge_verts(mesh))
+    labels, counts = np.unique(lab, return_counts=True)
+    if len(labels) < 2:
+        return
+    small = labels[counts < max(12, counts.max() * 0.01)]
+    if not len(small):
+        return
+    junk = np.isin(lab, small)
+    ta = mesh.attributes.get(TWIG_ATTR)
+    if ta is not None and junk.any():
+        tw = np.empty(len(mesh.polygons), dtype=bool)
+        ta.data.foreach_get("value", tw)
+        lt = np.empty(len(mesh.polygons), dtype=np.int32)
+        mesh.polygons.foreach_get("loop_total", lt)
+        lv = np.empty(len(mesh.loops), dtype=np.int32)
+        mesh.loops.foreach_get("vertex_index", lv)
+        twig_labels = np.unique(lab[lv[np.repeat(tw, lt)]])
+        junk &= ~np.isin(lab, twig_labels)
+    if not junk.any():
+        return
+    bm = bmesh.new()
+    bm.from_mesh(mesh)
+    bm.verts.ensure_lookup_table()
+    bmesh.ops.delete(bm, geom=[bm.verts[i] for i in np.nonzero(junk)[0]],
+                     context='VERTS')
+    bm.to_mesh(mesh)
+    bm.free()
+
+
+def _branch_radii(g):
+    """Base radius per branch id (array), for the weld fillet's size."""
+    ranges = g.get("branch_ranges")
+    if not ranges:
+        return None
+    rad = g["point"]["radius"]
+    out = np.zeros(max(r[0] for r in ranges) + 1, dtype=np.float64)
+    for bid, v0, v1, _sides in ranges:
+        if v1 > v0:
+            out[bid] = max(rad[v0:v1])
+    return out
+
+
+SMOOTH_REACH = 0.6    # fillet reach per weld ring, in branch radii
+SMOOTH_MAX_MOVE = 0.3  # a vertex moves at most this × branch radius
+
+
+def _finish_connected(mesh, smooth_iters=3, rings=3, branch_radius=None):
+    """After the union:
+      * tiny loose boolean slivers are dropped;
+      * branch_id moves to the FACE domain;
+      * WELD FILLET: the seam (edges whose two faces belong to different
+        branches) and the surface around it are smoothed with TAUBIN
+        smoothing (a shrink step λ then an inflate step μ per pass) so the
+        crease rounds off WITHOUT the tubes shrinking.
+        The fillet is sized by the THINNER branch at the seam: it reaches
+        `rings` × SMOOTH_REACH of that branch's radius along the surface
+        (edge-path distance, so a thin twig on the trunk only touches the
+        bark right around it — counting edge rings dented the trunk, whose
+        edges are far longer), neighbours are weighted by 1 / edge length
+        and no vertex moves further than SMOOTH_MAX_MOVE × that radius;
+      * custom normals: the carried 'weld_n', blending to the smoothed
+        surface's own (both branches) normal inside the fillet → no light
+        seam.
+    All numpy on the mesh arrays (a bmesh walk took ~1 s on 300 branches).
+    branch_radius: array of base radius per branch id (_branch_radii)."""
     old = mesh.attributes.get("branch_id")
     if old is not None:
         mesh.attributes.remove(old)
     fa = mesh.attributes.get("branch_id_face")
     if fa is not None:
         fa.name = "branch_id"
+    _drop_slivers(mesh)
 
-    weight = {}
-    bm = bmesh.new()
-    bm.from_mesh(mesh)
-    orig = bm.verts.layers.int.new("_orig_index")
-    for v in bm.verts:
-        v[orig] = v.index
-    # Boolean slivers: drop loose pieces that are tiny next to the tree.
-    seen, islands = set(), []
-    for v in bm.verts:
-        if v in seen:
-            continue
-        stack, isl = [v], []
-        seen.add(v)
-        while stack:
-            cur = stack.pop()
-            isl.append(cur)
-            for e in cur.link_edges:
-                o = e.other_vert(cur)
-                if o not in seen:
-                    seen.add(o)
-                    stack.append(o)
-        islands.append(isl)
-    twig_lay = bm.faces.layers.bool.get(TWIG_ATTR)
+    n_v = len(mesh.vertices)
+    wn = np.zeros(n_v * 3, dtype=np.float32)
+    a = mesh.attributes.get("weld_n")
+    if a is not None:
+        a.data.foreach_get("vector", wn)
+        mesh.attributes.remove(a)
+    wn = wn.reshape(-1, 3).astype(np.float64)
 
-    def _is_twig(isl):
-        if twig_lay is None:
-            return False
-        return any(f[twig_lay] for f in isl[0].link_faces)
-    if len(islands) > 1:
-        biggest = max(len(i) for i in islands)
-        junk = [v for isl in islands
-                if len(isl) < max(12, biggest * 0.01)
-                and not _is_twig(isl) for v in isl]
-        if junk:
-            bmesh.ops.delete(bm, geom=junk, context='VERTS')
-    bm.verts.index_update()
-    bm.verts.ensure_lookup_table()
-    lay = bm.faces.layers.int.get("branch_id")
-    if lay is not None and smooth_iters > 0:
-        seam = set()
-        for e in bm.edges:
-            if len({f[lay] for f in e.link_faces}) > 1:
-                seam.update(e.verts)
-        for v in seam:
-            weight[v] = 1.0
-        frontier = set(seam)
-        for k in range(1, rings + 1):
-            nxt = set()
-            for v in frontier:
-                for e in v.link_edges:
-                    o = e.other_vert(v)
-                    if o not in weight:
-                        nxt.add(o)
-            w = 1.0 - k / (rings + 1)
-            for v in nxt:
-                weight[v] = w
-            frontier = nxt
-        region = list(weight)
-        nbrs = {v: [e.other_vert(v) for e in v.link_edges] for v in region}
-        lam, mu = 0.5, -0.53
-        for _ in range(int(smooth_iters)):
-            for fac in (lam, mu):
-                new = {}
-                for v in region:
-                    ns = nbrs[v]
-                    if not ns:
-                        continue
-                    avg = sum((o.co for o in ns), Vector()) / len(ns)
-                    new[v] = v.co + (avg - v.co) * (fac * weight[v])
-                for v, co_ in new.items():
-                    v.co = co_
-        bm.normal_update()
-    normals = []
-    for v in bm.verts:
-        if v in weight:
-            normals.append(tuple(v.normal))
-        else:
-            oi = v[orig]                    # wn uses the pre-cleanup order
-            n = Vector(wn[oi * 3: oi * 3 + 3])
-            normals.append(tuple(n.normalized()) if n.length_squared > 1e-12
-                           else tuple(v.normal))
-    bm.verts.layers.int.remove(orig)
-    bm.to_mesh(mesh)
-    bm.free()
+    weight = np.zeros(n_v, dtype=np.float64)
+    fa = mesh.attributes.get("branch_id")
+    n_f = len(mesh.polygons)
+    if (fa is not None and fa.domain == 'FACE' and smooth_iters > 0
+            and rings > 0 and n_f):
+        ev = _edge_verts(mesh)
+        fb = np.empty(n_f, dtype=np.int32)
+        fa.data.foreach_get("value", fb)
+        lt = np.empty(n_f, dtype=np.int32)
+        mesh.polygons.foreach_get("loop_total", lt)
+        le = np.empty(len(mesh.loops), dtype=np.int32)
+        mesh.loops.foreach_get("edge_index", le)
+        lv = np.empty(len(mesh.loops), dtype=np.int32)
+        mesh.loops.foreach_get("vertex_index", lv)
+        lb = np.repeat(fb, lt)                 # branch of each corner
+        lo = np.full(len(ev), np.iinfo(np.int32).max, dtype=np.int32)
+        hi = np.full(len(ev), -1, dtype=np.int32)
+        np.minimum.at(lo, le, lb)
+        np.maximum.at(hi, le, lb)
+        seam = np.zeros(n_v, dtype=bool)
+        seam[ev[(hi >= 0) & (lo != hi)].ravel()] = True
+        co = np.empty(n_v * 3, dtype=np.float32)
+        mesh.vertices.foreach_get("co", co)
+        co = co.reshape(-1, 3).astype(np.float64)
+        elen = np.linalg.norm(co[ev[:, 0]] - co[ev[:, 1]], axis=1)
+        # Radius of the thinnest branch each vertex belongs to.
+        rs = np.full(n_v, np.inf)
+        if branch_radius is not None and len(branch_radius):
+            np.minimum.at(rs, lv, branch_radius[
+                np.clip(lb, 0, len(branch_radius) - 1)])
+        bad = ~np.isfinite(rs) | (rs <= 1e-9)
+        if bad.any():
+            # No radius known: fall back to the local edge length.
+            el = np.full(n_v, np.inf)
+            np.minimum.at(el, ev[:, 0], elen)
+            np.minimum.at(el, ev[:, 1], elen)
+            rs[bad] = np.where(np.isfinite(el[bad]), el[bad], 1.0)
+        # Surface distance from the seam in units of the seam's branch
+        # radius (a few Bellman-Ford sweeps; the seam's radius travels
+        # with the distance).
+        reach = rings * SMOOTH_REACH
+        nd = np.full(n_v, np.inf)
+        nd[seam] = 0.0
+        for _ in range(int(rings) + 6):
+            changed = False
+            for u, v in ((ev[:, 0], ev[:, 1]), (ev[:, 1], ev[:, 0])):
+                cand = nd[u] + elen / rs[u]
+                idx = np.nonzero((cand < nd[v]) & (cand < reach))[0]
+                if not len(idx):
+                    continue
+                idx = idx[np.argsort(-cand[idx], kind='stable')]
+                nd[v[idx]] = cand[idx]         # smallest is written last
+                rs[v[idx]] = rs[u[idx]]
+                changed = True
+            if not changed:
+                break
+        weight = np.clip(1.0 - nd / reach, 0.0, 1.0)
+        region = weight > 0.0
+        if region.any():
+            keep = region[ev[:, 0]] | region[ev[:, 1]]
+            e0, e1 = ev[keep, 0], ev[keep, 1]
+            ew = 1.0 / (elen[keep] + 0.05 * np.minimum(rs[e0], rs[e1]))
+            wsum = (np.bincount(e0, ew, minlength=n_v)
+                    + np.bincount(e1, ew, minlength=n_v))
+            move = region & (wsum > 0)
+            w = weight[move][:, None]
+            inv = 1.0 / wsum[move][:, None]
+            co0 = co[move].copy()
+            limit = (SMOOTH_MAX_MOVE * rs[move] * weight[move])[:, None]
+            lam, mu = 0.5, -0.53
+            for _ in range(int(smooth_iters)):
+                for fac in (lam, mu):
+                    s = np.empty((n_v, 3))
+                    for ax in range(3):
+                        s[:, ax] = (
+                            np.bincount(e0, ew * co[e1, ax], minlength=n_v)
+                            + np.bincount(e1, ew * co[e0, ax],
+                                          minlength=n_v))
+                    new = co[move] + (s[move] * inv - co[move]) * (fac * w)
+                    d = new - co0
+                    dl = np.linalg.norm(d, axis=1)[:, None]
+                    co[move] = co0 + d * np.minimum(
+                        1.0, limit / np.maximum(dl, 1e-12))
+            mesh.vertices.foreach_set("co", co.astype(np.float32).ravel())
+            mesh.update()
+    vn = np.empty(n_v * 3, dtype=np.float32)
+    mesh.vertex_normals.foreach_get("vector", vn)
+    vn = vn.reshape(-1, 3).astype(np.float64)
+    ln = np.linalg.norm(wn, axis=1)
+    normals = wn / np.maximum(ln, 1e-12)[:, None]
+    # Fillet: the surface's own normal at the seam, fading to weld_n.
+    k = np.clip(weight * 2.0, 0.0, 1.0)
+    k[ln < 1e-6] = 1.0
+    normals = normals * (1.0 - k)[:, None] + vn * k[:, None]
+    nl = np.linalg.norm(normals, axis=1)
+    flat = nl < 1e-6
+    normals[flat] = vn[flat]
+    normals[~flat] /= nl[~flat][:, None]
     mesh.normals_split_custom_set_from_vertices(normals)
