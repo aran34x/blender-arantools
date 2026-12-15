@@ -99,7 +99,7 @@ for old files). Per branch, parent first:
     which no two tubes touch (greedy graph colouring; overlap test = band
     bounding boxes from `g["branch_ranges"]`, conservative); each group
     is one operand (FACE int `_arantools_operand`, node group
-    `AranTools_WoodConnectFast_<n>`). 300 branches: ~0.4 s vs ~17 s.
+    `AranTools_WoodConnectFast2_<n>`). 300 branches: ~0.15 s vs ~17 s.
   - **Fallback: EXACT + Self Intersection** on the whole mesh, when the
     fast result isn't connected / the solver is missing.
   - The hidden base ring of a child is clamped to 0.85 × the parent's
@@ -404,15 +404,54 @@ spray is one id; LOD Remove groups by it) and POINT `Leaf`.
 
 **Speed**: settings in `CARD_ONLY_PROPS` don't touch the wood; the
 watcher's signature is (wood part, card part) and a card-only change only
-rewrites the leaves (`rebuild_leaves_only`, ~0.02 s). The wood's
-union result (twigs excluded) is cached in `tree_wood_gen._UNION_CACHE`
-keyed by a hash of the skeleton part of the generator output; a leaf/twig
-change joins the new twigs to the cached union (GN Object Info + Join)
+rewrites the leaves (`rebuild_leaves_only`). The wood's
+union result is cached in `tree_wood_gen._UNION_CACHE`
+keyed by a checksum of the skeleton part of the generator output; a leaf/twig
+change joins the new twigs to the cached union (GN Object Info + Join;
+the cache group drops the cached copy's own twig faces)
 instead of re-running the boolean, then `_restamp_encoding` rewrites
-UVMap2.V = max Z. Full build, 300 branches: ~0.9 s (MANIFOLD union ~0.4,
-generate ~0.2, finish ~0.15); cached ~0.4 s. The python-loop hotspots
-(`write_mesh` corner data, `_union_key`, `_count_parts`,
-`_finish_connected`) are numpy.
+UVMap2.V = max Z. 300 branches (cloud box, Dec 2026): update while
+dragging ~0.09 s, full build ~0.3 s (MANIFOLD union ~0.15, generate
+~0.05, finish ~0.05), cached ~0.14 s; 900 branches 0.23 / 0.8 / 0.33 s.
+
+**How it stays fast — keep these when changing the generators**:
+- `generate()` does only PATH-level work per branch in Python (path,
+  flare, knob, frames, UV / atlas constants) and records ring rows in an
+  `_Acc`. `_assemble()` then builds ring vertices, normals, faces, bark
+  UVs and atlas UVs for ALL branches at once (numpy, grouped by side
+  count). Never add a per-vertex or per-face Python loop to the common
+  path: put per-ring values in `_Acc` and expand them in `_assemble`.
+  The exceptions are deliberate and rare: bark Noise (mathutils noise has
+  no array form), knob ends (`_knob_end`), the non-Connect weld
+  (`_weld_legacy`).
+- g (generator output) is ARRAYS: `verts` (n,3), `normals` (n,3),
+  `loop_verts` + `loop_total` (faces), `uv` / `uv4` (corners,2),
+  `face_branch`, `point[...]`. There are no Python lists of tuples.
+- Mesh arrays are read / written through ATTRIBUTES (`position`,
+  `.corner_vert`, `.corner_edge`, `.edge_verts`, `material_index`:
+  helpers `_get_positions`, `_corner_verts`, …). The classic accessors
+  (`vertices.co`, `loops.vertex_index`, `polygons.material_index`) are
+  ~100× slower. foreach_set wants the attribute's own dtype (float32 /
+  int32). `normals_split_custom_set*` wants `.tolist()`, not a 2-D
+  ndarray (7× slower).
+- The union modifier is evaluated ONCE: `_eval_with_group` copies the
+  evaluated mesh (`new_from_object(ev)`); `preserve_all_data_layers` +
+  `depsgraph` re-runs the boolean. Loose parts come from a Mesh Island
+  node (`ISLAND_ATTR`, `_islands`), not from numpy.
+- Remembered between rebuilds, all keyed by CONTENT so nothing goes
+  stale: the skeleton walk (`tree_branch.build_branches`, called by the
+  bake, the leaves planner and the generator), the atlas layout
+  (`_ATLAS_MEMO`), the union (`_UNION_CACHE`).
+- Watcher: `rebuild_tree(..., sig=…)` keeps the plan (bake message, leaf
+  plan, g) of a preview under the watcher signature; the full build that
+  follows with the same signature only does the union (`_plan_stash`).
+  `rebuild_leaves_only(..., sig)` reuses the twigs of the last build with
+  the same wood signature (`_twig_stash`). Calls without `sig` (Make
+  Tree, LODs) always compute everything.
+- `mesh["arantools_wood_sig"]` is a stable checksum now (was `hash()`,
+  salted per Blender session).
+- Twig paths (`_grow_twigs`) are built for all twigs of a call at once;
+  the random draws keep their order, so old seeds keep their twigs.
 
 **Watcher volume check**: `_volume_geometry_sig` hashes the evaluated
 volume only when `_scene_stamp` moved — a persistent
