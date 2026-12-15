@@ -370,11 +370,48 @@ class ARANTOOLS_TreeBranch_Props(bpy.types.PropertyGroup):
         "(SpeedTree: Light Seam Reduction)", default=0.85, min=0.0,
         max=1.0, subtype='FACTOR')
     wood_uv_scale: bpy.props.FloatProperty(
-        name="Bark UV Scale",
+        name="Along",
         description="Bark texture repeat along the branch: 1 = one tile "
                     "per circumference of the branch base",
         default=1.0, min=0.01, soft_max=10.0,
     )
+    # ── Wood UVs (bark UVMap + sculpt atlas UVMap4) ──
+    wood_uv_mode: bpy.props.EnumProperty(
+        name="Bark Length", description="How the bark texture repeats "
+        "along a branch",
+        items=(('RELATIVE', "Per Branch", "Tiles follow each branch's "
+                "thickness: one tile per base circumference (× Along). "
+                "Thin branches repeat more often, texels stay square"),
+               ('ABSOLUTE', "World Size", "One tile every Tile Length "
+                "metres on every branch: the same texel size on trunk "
+                "and branches")),
+        default='RELATIVE')
+    wood_uv_tile: bpy.props.FloatProperty(
+        name="Tile Length", description="World Size: metres of bark per "
+        "texture tile along the branch", default=1.0, min=0.01,
+        soft_max=20.0, subtype='DISTANCE')
+    wood_uv_around: bpy.props.IntProperty(
+        name="Around", description="Texture tiles around each branch",
+        default=1, min=1, soft_max=8)
+    wood_uv_offset_u: bpy.props.FloatProperty(
+        name="Offset U", description="Shift the bark around the branch "
+        "(moves the seam in the texture)", default=0.0, soft_min=-1.0,
+        soft_max=1.0)
+    wood_uv_offset_v: bpy.props.FloatProperty(
+        name="Offset V", description="Shift the bark along the branch",
+        default=0.0, soft_min=-1.0, soft_max=1.0)
+    wood_uv_random: bpy.props.FloatProperty(
+        name="Random Offset", description="Shift every branch's bark by a "
+        "random amount (0..this, U and V) so branches don't all start on "
+        "the same part of the texture", default=0.0, min=0.0, max=1.0,
+        subtype='FACTOR')
+    wood_atlas_pad: bpy.props.IntProperty(
+        name="Island Padding", description="Sculpt atlas (UVMap4): gap "
+        "between islands, in pixels of a 2048 map", default=12, min=2,
+        max=64)
+    ui_wood_uvs: bpy.props.BoolProperty(
+        name="UVs", description="Show or hide these settings",
+        default=True)
     # ── Bark noise (trunk + branches, not twigs) ──
     wood_noise: bpy.props.FloatProperty(
         name="Noise", description="Bumpy bark: each ring is pushed in / "
@@ -414,9 +451,6 @@ class ARANTOOLS_TreeBranch_Props(bpy.types.PropertyGroup):
         "flips it back", default=True)
     ui_wood_noise: bpy.props.BoolProperty(
         name="Noise", description="Show or hide these settings",
-        default=True)
-    ui_wood_sculpt: bpy.props.BoolProperty(
-        name="Sculpt", description="Show or hide these settings",
         default=True)
     show_lods: bpy.props.BoolProperty(name="Show LODs", default=False)
     tree_tab: bpy.props.EnumProperty(

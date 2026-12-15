@@ -79,6 +79,13 @@ class GenSettings:
         self.connect = getattr(p, "wood_connect", True)
         self.weld_smooth = getattr(p, "wood_weld_smooth", 3)
         self.twig_mat_below = getattr(p, "wood_twig_material_below", 0.0)
+        self.uv_mode = getattr(p, "wood_uv_mode", 'RELATIVE')
+        self.uv_tile = getattr(p, "wood_uv_tile", 1.0)
+        self.uv_around = getattr(p, "wood_uv_around", 1)
+        self.uv_off_u = getattr(p, "wood_uv_offset_u", 0.0)
+        self.uv_off_v = getattr(p, "wood_uv_offset_v", 0.0)
+        self.uv_random = getattr(p, "wood_uv_random", 0.0)
+        self.atlas_pad = getattr(p, "wood_atlas_pad", 12)
         self.noise = getattr(p, "wood_noise", 0.0)
         self.noise_scale = getattr(p, "wood_noise_scale", 0.5)
         self.noise_detail = getattr(p, "wood_noise_detail", 3)
@@ -352,6 +359,7 @@ def _atlas_islands(sk, cfg):
 
 
 def _atlas_layout(sk, cfg):
+    pad = max(1, int(getattr(cfg, "atlas_pad", 12))) / 2048.0
     """Islands placed in the unit square → ({id: _Island}, scale). Tries
     a few chunk heights (cutting tall branches) and keeps the layout with
     the most texels per metre."""
@@ -367,7 +375,7 @@ def _atlas_layout(sk, cfg):
             if h_max and isl.L > h_max:
                 n = min(16, int(math.ceil(isl.L / h_max)))
             isl.n, isl.cl = n, isl.L / n
-        scale = _atlas_pack(out)
+        scale = _atlas_pack(out, pad)
         if best is None or scale > best[0] * 1.02:
             best = (scale, f)
     h_max = math.sqrt(area) * best[1] if best[1] else None
@@ -376,10 +384,10 @@ def _atlas_layout(sk, cfg):
         if h_max and isl.L > h_max:
             n = min(16, int(math.ceil(isl.L / h_max)))
         isl.n, isl.cl = n, isl.L / n
-    return out, _atlas_pack(out)
+    return out, _atlas_pack(out, pad)
 
 
-def _atlas_pack(islands):
+def _atlas_pack(islands, pad=ATLAS_PAD):
     """Shelf-pack every island chunk into the unit square. Sets
     island.place = [(cx, y0) per chunk]; returns the metres → UV scale."""
     rects = {(i, c): isl.rect(c) for i, isl in islands.items()
@@ -389,7 +397,7 @@ def _atlas_pack(islands):
     order = sorted(rects, key=lambda k: (-rects[k][1], k))
     area = sum(w * h for w, h in rects.values())
     widest = max(w for w, h in rects.values())
-    room = 1.0 - ATLAS_START - ATLAS_PAD
+    room = 1.0 - ATLAS_START - pad
 
     def shelf(W, gap):
         x = y = shelf_h = 0.0
@@ -412,7 +420,7 @@ def _atlas_pack(islands):
         for _it in range(3):      # the gap is a fraction of the final size
             pos, H = shelf(W, gap)
             scale = room / max(W, H)
-            gap = ATLAS_PAD / scale
+            gap = pad / scale
         if best is None or scale > best[0]:
             best = (scale, pos)
     scale, pos = best
@@ -741,8 +749,22 @@ def generate(skel_obj, root_index, cfg, twigs=None):
                     p_nrm[vi] = nn
 
         # ── Faces + bark UVs ──────────────────────────────────────────
-        circ = 2 * math.pi * r_base * max(cfg.uv_scale, 1e-6)
-        vcoord = [c / circ for c in cum]
+        # Bark UVs: Around tiles around; along per branch circumference
+        # (× Along) or per Tile Length metres; offsets + random shift.
+        around = max(1, int(cfg.uv_around))
+        if cfg.uv_mode == 'ABSOLUTE':
+            per_m = 1.0 / max(cfg.uv_tile, 1e-6)
+        else:
+            per_m = around / (2 * math.pi * r_base * max(cfg.uv_scale, 1e-6))
+        ou, ov = cfg.uv_off_u, cfg.uv_off_v
+        if cfg.uv_random > 0:
+            rr = random.Random(bid * 7919 + 13)
+            ou += rr.random() * cfg.uv_random
+            ov += rr.random() * cfg.uv_random
+        vcoord = [c * per_m + ov for c in cum]
+
+        def bu(k):
+            return k / S * around + ou
 
         # Sculpt atlas island (see _atlas_islands): metres → UV.
         isl = None if is_twig else a_isl.get(bid)
@@ -780,7 +802,7 @@ def generate(skel_obj, root_index, cfg, twigs=None):
             for k in range(S):
                 k2 = (k + 1) % S
                 faces.append((ra[k], ra[k2], rb[k2], rb[k]))
-                u0, u1 = k / S, (k + 1) / S
+                u0, u1 = bu(k), bu(k + 1)
                 f_uv.append(((u0, vcoord[i]), (u1, vcoord[i]),
                              (u1, vcoord[i + 1]), (u0, vcoord[i + 1])))
                 c = a_chunk(i)
@@ -794,8 +816,8 @@ def generate(skel_obj, root_index, cfg, twigs=None):
             for k in range(S):
                 k2 = (k + 1) % S
                 faces.append((last[k], last[k2], tip))
-                f_uv.append(((k / S, vcoord[i]), ((k + 1) / S, vcoord[i]),
-                             ((k + 0.5) / S, vcoord[-1])))
+                f_uv.append(((bu(k), vcoord[i]), (bu(k + 1), vcoord[i]),
+                             (bu(k + 0.5), vcoord[-1])))
                 c = a_chunk(i)
                 f_uv4.append((a_ring(i, k, c), a_ring(i, k + 1, c),
                               a_pt(c, 0.0, isl.local(c, a_v[-1]))

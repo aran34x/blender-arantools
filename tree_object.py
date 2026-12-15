@@ -607,7 +607,10 @@ def _signature(obj, props):
         "wood_weld_segments", "wood_spread_top", "wood_spread_bottom",
         "wood_normal_blend", "wood_connect", "wood_weld_smooth",
         "wood_twig_material_below", "wood_noise", "wood_noise_scale",
-        "wood_noise_detail", "wood_noise_stretch", "wood_noise_seed"))
+        "wood_noise_detail", "wood_noise_stretch", "wood_noise_seed",
+        "wood_uv_mode", "wood_uv_tile", "wood_uv_around",
+        "wood_uv_offset_u", "wood_uv_offset_v", "wood_uv_random",
+        "wood_atlas_pad"))
     leaf = tuple(getattr(props, k) for k in _lg.SIGNATURE_PROPS
                  if k not in _lg.CARD_ONLY_PROPS)
     tgt = getattr(obj, "arantools_tree_leaf_target", None)
@@ -2018,7 +2021,6 @@ def _draw_wood_stack(layout, tree, props):
                          'MESH_CYLINDER')
     if b is not None:
         _wood_shape(b, props)
-        b.prop(props, "wood_uv_scale")
     _h, b = _stack_block(stack, props, "ui_wood_noise", "Noise",
                          'MOD_NOISE')
     if b is not None:
@@ -2027,14 +2029,34 @@ def _draw_wood_stack(layout, tree, props):
                          'MOD_BOOLEAN')
     if b is not None:
         _wood_junctions(b, props)
-    _h, b = _stack_block(stack, props, "ui_wood_sculpt",
-                         "Sculpt → Normal Map", 'SCULPTMODE_HLT')
+    _h, b = _stack_block(stack, props, "ui_wood_uvs", "UVs", 'UV')
     if b is not None:
-        _sculpt.draw_sculpt(b, tree, props)
+        _wood_uvs(b, tree, props)
     _h, b = _stack_block(stack, props, "ui_wood_materials", "Materials",
                          'MATERIAL')
     if b is not None:
         _wood_materials_body(b, tree, props)
+
+
+def _wood_uvs(box, tree, props):
+    """Bark UVs (UVMap), then the sculpt atlas (UVMap4) + Sculpt."""
+    box.label(text="Bark (UVMap)", icon='TEXTURE')
+    col = box.column(align=True)
+    col.prop(props, "wood_uv_mode", text="")
+    col.prop(props, "wood_uv_around")
+    if props.wood_uv_mode == 'ABSOLUTE':
+        col.prop(props, "wood_uv_tile")
+    else:
+        col.prop(props, "wood_uv_scale")
+    col = box.column(align=True)
+    r = col.row(align=True)
+    r.prop(props, "wood_uv_offset_u", text="Offset U")
+    r.prop(props, "wood_uv_offset_v", text="V")
+    col.prop(props, "wood_uv_random")
+    box.separator()
+    box.label(text="Sculpt Normal Map (UVMap4)", icon='SCULPTMODE_HLT')
+    box.prop(props, "wood_atlas_pad")
+    _sculpt.draw_sculpt(box, tree, props)
 
 
 def _wood_noise(box, props):
@@ -2158,7 +2180,6 @@ def _card_taper(curve_name):
 
 def _card_wood(layout, tree, props, context):
     _wood_shape(layout, props)
-    layout.prop(props, "wood_uv_scale")
     _wood_materials(layout.box(), tree, props)
 
 
@@ -2211,9 +2232,9 @@ def window_cards(context):
          lambda layout, tree, props, context: _wood_junctions(layout, props)),
         ("wood_noise", "Wood: Noise", 'MOD_NOISE',
          lambda layout, tree, props, context: _wood_noise(layout, props)),
-        ("wood_sculpt", "Wood: Sculpt", 'SCULPTMODE_HLT',
+        ("wood_uvs", "Wood: UVs & Sculpt", 'UV',
          lambda layout, tree, props, context:
-         _sculpt.draw_sculpt(layout, tree, props)),
+         _wood_uvs(layout, tree, props)),
         ("leaves", "Leaves", 'OUTLINER_OB_POINTCLOUD', _card_leaves),
     ]
     if volume_of(tree) is not None:
