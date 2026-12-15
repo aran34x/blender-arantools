@@ -311,30 +311,115 @@ def _face_normals(co, me):
 
 
 def _conform_offsets(wood, sculpt, me, co, nrm, mask, rad, d):
-    """Per vertex: the move onto the sculpt surface along its normal
-    (outward up to d (≤ 3 r), inward ≤ 0.8 r so a ray can't cross a
-    branch). 0 where nothing fits."""
+    """Per vertex: the move to the NEAREST point of the sculpt surface,
+    within min(d, r) (r = the vertex's branch radius), only where the
+    sculpt there faces the same way (else it is another branch / the far
+    side). Long rays found neighbour branches and pulled fins out of the
+    bark, so nearest-point it is. Returns (offsets, found mask)."""
     dg = bpy.context.evaluated_depsgraph_get()
     bvh = BVHTree.FromObject(sculpt, dg)
     m = sculpt.matrix_world.inverted() @ wood.matrix_world
     m3 = m.to_3x3()
     back = m.inverted()
     off = np.zeros_like(co)
+    found = np.zeros(len(co), dtype=bool)
     for i in np.nonzero(mask)[0]:
-        p = m @ Vector(co[i])
-        n = (m3 @ Vector(nrm[i])).normalized()
         r = float(rad[i]) if rad is not None else d
+        lim = max(min(d, r), 1e-5)
+        p = m @ Vector(co[i])
+        hit, hn, _fi, _dist = bvh.find_nearest(p, lim)
+        if hit is None:
+            continue
+        n = (m3 @ Vector(nrm[i])).normalized()
+        if hn.dot(n) < 0.5:
+            continue
+        off[i] = np.array(back @ hit) - co[i]
+        found[i] = True
+    return off, found
+
+
+def _transfer_offsets(wood, sculpt, me, co, mask, rad, d):
+    """Multires sculpt: carry the SCULPTED DIFFERENCE over, not the
+    surface. The sculpt's base mesh is the Wood as it was at Start
+    Sculpt; for each Wood vertex take the nearest point q on that base,
+    ray from q along the base normal to the sculpted surface (both ways,
+    within min(d, r)), and move the vertex by that difference. A Wood that
+    changed since (twist, lobes, new branches) keeps its new shape and
+    gets the sculpt on top: snapping it to the old surface crumpled it."""
+    dg = bpy.context.evaluated_depsgraph_get()
+    hi = BVHTree.FromObject(sculpt, dg)
+    bm = sculpt.data
+    bco = _np(bm.vertices, "co", len(bm.vertices), 3)
+    polys = [tuple(pp.vertices) for pp in bm.polygons]
+    base = BVHTree.FromPolygons([Vector(c) for c in bco], polys)
+    m = sculpt.matrix_world.inverted() @ wood.matrix_world
+    m3 = m.to_3x3()
+    back3 = m.inverted().to_3x3()
+    off = np.zeros_like(co)
+    found = np.zeros(len(co), dtype=bool)
+    for i in np.nonzero(mask)[0]:
+        r = float(rad[i]) if rad is not None else d
+        lim = max(min(d, r), 1e-5)
+        p = m @ Vector(co[i])
+        q, qn, _fi, dist = base.find_nearest(p, 1.5 * lim)
+        if q is None:
+            continue
         best = None
-        for sgn, lim in ((1.0, min(d, max(3.0 * r, d * 0.05))),
-                         (-1.0, max(0.8 * r, 1e-5))):
-            hit, hn, _fi, dist = bvh.ray_cast(p, n * sgn, lim)
-            # Only surfaces facing the same way as the wood (else it's
-            # another branch / the far side of this one).
-            if hit is not None and hn.dot(n) > 0.3 and (
-                    best is None or dist < best[1]):
-                best = (hit, dist)
-        if best is not None:
-            off[i] = np.array(back @ best[0]) - co[i]
+        for sgn in (1.0, -1.0):
+            h, hn, _f, hd = hi.ray_cast(q - qn * sgn * 1e-6, qn * sgn, lim)
+            if h is not None and hn.dot(qn) > 0.3 and (
+                    best is None or hd < best[1]):
+                best = (h, hd)
+        if best is None:
+            continue
+        off[i] = np.array(back3 @ (best[0] - q))
+        found[i] = True
+    return off, found
+
+
+def _edges(me):
+    e = _np(me.edges, "vertices", len(me.edges), 2, np.int32)
+    return e[:, 0], e[:, 1]
+
+
+def _clean_offsets(me, off, found, mask, rad, passes=4):
+    """Make the move field smooth: verts with no hit take their
+    neighbours' average (no steps where hits stop), spikes (far from the
+    neighbours' average, relative to the radius) are replaced by it, then
+    a few smoothing passes. Twigs (mask False) stay 0."""
+    a, b = _edges(me)
+    n = len(off)
+    r = (rad.astype(np.float64) if rad is not None else np.ones(n))
+    r = np.maximum(r, 1e-5)
+
+    def nb_mean(f, w):
+        s = np.zeros_like(f)
+        c = np.zeros(n)
+        np.add.at(s, a, f[b] * w[b, None])
+        np.add.at(s, b, f[a] * w[a, None])
+        np.add.at(c, a, w[b])
+        np.add.at(c, b, w[a])
+        return s / np.maximum(c, 1e-12)[:, None], c
+
+    w = found.astype(np.float64)
+    off = off.copy()
+    # Fill holes from found neighbours (grows inwards a ring per pass).
+    for _ in range(8):
+        avg, c = nb_mean(off, w)
+        fill = mask & (w == 0) & (c > 0)
+        if not fill.any():
+            break
+        off[fill] = avg[fill]
+        w[fill] = 1.0
+    off[mask & (w == 0)] = 0.0
+    ones = mask.astype(np.float64)
+    for _ in range(passes):
+        avg, c = nb_mean(off, ones)
+        spike = np.linalg.norm(off - avg, axis=1) > 0.35 * r
+        sel = mask & (c > 0)
+        off[sel & spike] = avg[sel & spike]
+        off[sel] = 0.5 * off[sel] + 0.5 * avg[sel]
+    off[~mask] = 0.0
     return off
 
 
@@ -410,7 +495,11 @@ def conform_wood(tree, props, wood=None, force=False):
     rad = _np(ra.data, "value", n, 1, np.float32) \
         if ra is not None and ra.domain == 'POINT' else None
     d = _trunk_radius(tree, props) * props.sculpt_ray
-    off = _conform_offsets(wood, s, me, co, nrm, mask, rad, d)
+    if any(md.type == 'MULTIRES' for md in s.modifiers):
+        off, found = _transfer_offsets(wood, s, me, co, mask, rad, d)
+    else:
+        off, found = _conform_offsets(wood, s, me, co, nrm, mask, rad, d)
+    off = _clean_offsets(me, off, found, mask, rad)
     t = _unfold(co, off, me, mask)
     new = co + off * t[:, None]
     moved = int((np.abs(off * t[:, None]).sum(1) > 1e-7).sum())

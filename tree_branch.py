@@ -578,7 +578,7 @@ class ARANTOOLS_TreeBranch_Props(bpy.types.PropertyGroup):
         name="Simplify", description="After following the sculpt, merge "
         "trunk / branch faces that are flatter than this angle (never "
         "across UV islands or materials; ngons are triangulated). 0 = off",
-        default=0.0349066, min=0.0, max=0.5236, subtype='ANGLE')
+        default=0.0, min=0.0, max=0.5236, subtype='ANGLE')
     sculpt_levels: bpy.props.IntProperty(
         name="Subdivisions", description="Multires levels (each × 4 "
         "faces)", default=3, min=1, max=6)

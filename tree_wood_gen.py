@@ -851,6 +851,8 @@ def generate(skel_obj, root_index, cfg, twigs=None):
             # The parent's own Radius Random / Oval change its bark.
             r_in *= (rmuls.get(it.get("parent_id"), 1.0)
                      * (1.0 - ovals.get(it.get("parent_id"), 0.0)))
+            # ...and its own shape must not push the hidden ring out.
+            r_in /= (1.0 + e_ov) * (1.0 + max(0.0, lobe_d))
             if path[0][1] > r_in:
                 path[0] = (path[0][0], r_in, path[0][2])
 
@@ -863,11 +865,24 @@ def generate(skel_obj, root_index, cfg, twigs=None):
 
         # Twister: enough rings to show the braid (≈16 per strand turn,
         # and no further apart than half the branch radius).
-        if strands is not None and len(path) >= 2:
-            step = 0.5 * r_base
-            if abs(tw_rate) > 1e-6:
-                step = min(step, 2 * math.pi / abs(tw_rate) / 16.0)
-            step = max(step, 1e-3)
+        # Twisted oval / lobes too: a ring may turn the shape at most 1/8
+        # of its symmetry period, or long segments shear the faces into
+        # folds (a 10 m segment at 20°/m turned 5 lobes by 200°).
+        period = None
+        if strands is not None:
+            period = 2 * math.pi / len(strands)
+        elif n_lobes:
+            period = 2 * math.pi / n_lobes
+        elif e_ov > 0:
+            period = math.pi
+        twisting = period is not None and abs(tw_rate) > 1e-6
+        if (strands is not None or twisting) and len(path) >= 2:
+            step = 0.5 * r_base if strands is not None else float("inf")
+            if twisting:
+                step = min(step, period / 8.0 / abs(tw_rate))
+            total = sum((path[j][0] - path[j - 1][0]).length
+                        for j in range(1, len(path)))
+            step = max(step, 1e-3, total / 800.0)    # ≤ ~800 rings
             dense = [path[0]]
             for j in range(1, len(path)):
                 seg_l = (path[j][0] - path[j - 1][0]).length
