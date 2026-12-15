@@ -434,7 +434,77 @@ class ARANTOOLS_TreeBranch_Props(bpy.types.PropertyGroup):
         subtype='FACTOR')
     wood_variety_seed: bpy.props.IntProperty(
         name="Seed", description="Variation of Thickness Random, Gnarl, "
-        "Oval and the knobs", default=0, min=0)
+        "Oval, Lobes, Twist and the knobs", default=0, min=0)
+    # ── Twist & cross-section shape (trunk + branches) ──
+    wood_twist: bpy.props.FloatProperty(
+        name="Twist", description="How fast the cross-section (oval, "
+        "lobes), the bark noise and the bark UVs turn along each branch, "
+        "in degrees per metre. 0 = straight", default=0.0,
+        soft_min=0.0, soft_max=180.0)
+    wood_twist_random: bpy.props.FloatProperty(
+        name="Twist Random", description="Twist speed varies by ± this "
+        "fraction per branch", default=0.3, min=0.0, max=1.0,
+        subtype='FACTOR')
+    wood_twist_dir: bpy.props.EnumProperty(
+        name="Direction", description="Which way the branches turn",
+        items=(('RIGHT', "Right", "All branches turn clockwise (seen "
+                "from the base)"),
+               ('LEFT', "Left", "All branches turn counter-clockwise"),
+               ('RANDOM', "Random", "Each branch picks a direction")),
+        default='RIGHT')
+    wood_twist_uv: bpy.props.BoolProperty(
+        name="Twist Bark UVs", description="The bark texture spirals with "
+        "the twist", default=True)
+    wood_twist_noise: bpy.props.BoolProperty(
+        name="Twist Noise", description="The bark Noise bumps spiral with "
+        "the twist", default=True)
+    wood_lobes: bpy.props.IntProperty(
+        name="Lobes", description="Ridges around the branch (a fluted, "
+        "buttressed cross-section); twisted they spiral. 0 = off",
+        default=0, min=0, max=16)
+    wood_lobe_depth: bpy.props.FloatProperty(
+        name="Lobe Depth", description="How deep the ridges are, as a "
+        "fraction of the radius", default=0.15, min=0.0, max=0.6,
+        subtype='FACTOR')
+    wood_lobe_sharp: bpy.props.FloatProperty(
+        name="Sharpness", description="1 = soft waves, higher = narrow "
+        "sharp ridges with wide grooves", default=1.0, min=0.1,
+        soft_max=6.0)
+    wood_lobe_random: bpy.props.FloatProperty(
+        name="Lobe Random", description="Lobe depth varies by ± this "
+        "fraction per branch", default=0.3, min=0.0, max=1.0,
+        subtype='FACTOR')
+    wood_twister_strands: bpy.props.IntProperty(
+        name="Strands", description="Twister branches (cyan edges on the "
+        "skeleton): how many strands are braided together", default=3,
+        min=2, max=8)
+    wood_twister_size: bpy.props.FloatProperty(
+        name="Strand Size", description="Strand radius, as a fraction of "
+        "the branch radius", default=0.6, min=0.1, max=1.0,
+        subtype='FACTOR')
+    wood_twister_spread: bpy.props.FloatProperty(
+        name="Spread", description="How far the strands sit from the "
+        "branch axis (fraction of the radius); low = fused, high = "
+        "separate strands with deep grooves", default=0.55, min=0.0,
+        max=1.0, subtype='FACTOR')
+    wood_twister_twist: bpy.props.FloatProperty(
+        name="Braid Twist", description="How fast the strands wind round "
+        "each other, in degrees per metre (added to Twist)",
+        default=90.0, soft_min=-360.0, soft_max=360.0)
+    wood_twister_random: bpy.props.FloatProperty(
+        name="Strand Random", description="Strand sizes and braid speed "
+        "vary by ± this fraction", default=0.25, min=0.0, max=0.9,
+        subtype='FACTOR')
+    wood_twister_pulse: bpy.props.FloatProperty(
+        name="Weave", description="Strands move in and out along the "
+        "branch, like a woven braid", default=0.15, min=0.0, max=0.8,
+        subtype='FACTOR')
+    wood_twister_sides: bpy.props.IntProperty(
+        name="Sides per Strand", description="Twister branches get at "
+        "least Strands × this many sides", default=6, min=2, max=16)
+    ui_wood_twist: bpy.props.BoolProperty(
+        name="Twist", description="Show or hide these settings",
+        default=True)
     # ── Knobs (skeleton edges marked with Mark Knob) ──
     wood_knob_length: bpy.props.FloatProperty(
         name="Knob Length", description="Length of the swollen collar at "

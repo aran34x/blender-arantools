@@ -46,7 +46,7 @@ from itertools import chain
 import bmesh
 import bpy
 import numpy as np
-from mathutils import Vector
+from mathutils import Quaternion, Vector
 from mathutils import noise as mnoise
 
 from . import tree_branch as _tb
@@ -92,10 +92,26 @@ class GenSettings:
         self.oval = getattr(p, "wood_oval", 0.0)
         self.oval_random = getattr(p, "wood_oval_random", 0.5)
         self.variety_seed = getattr(p, "wood_variety_seed", 0)
+        self.twist = getattr(p, "wood_twist", 0.0)
+        self.twist_random = getattr(p, "wood_twist_random", 0.3)
+        self.twist_dir = getattr(p, "wood_twist_dir", 'RIGHT')
+        self.twist_uv = getattr(p, "wood_twist_uv", True)
+        self.twist_noise = getattr(p, "wood_twist_noise", True)
+        self.lobes = getattr(p, "wood_lobes", 0)
+        self.lobe_depth = getattr(p, "wood_lobe_depth", 0.15)
+        self.lobe_sharp = getattr(p, "wood_lobe_sharp", 1.0)
+        self.lobe_random = getattr(p, "wood_lobe_random", 0.3)
         self.knob_length = getattr(p, "wood_knob_length", 1.2)
         self.knob_swell = getattr(p, "wood_knob_swell", 1.25)
         self.knob_dome = getattr(p, "wood_knob_dome", -0.15)
         self.knob_random = getattr(p, "wood_knob_random", 0.3)
+        self.tw_strands = getattr(p, "wood_twister_strands", 3)
+        self.tw_size = getattr(p, "wood_twister_size", 0.6)
+        self.tw_spread = getattr(p, "wood_twister_spread", 0.55)
+        self.tw_turns = getattr(p, "wood_twister_twist", 90.0)
+        self.tw_random = getattr(p, "wood_twister_random", 0.25)
+        self.tw_pulse = getattr(p, "wood_twister_pulse", 0.15)
+        self.tw_sides = getattr(p, "wood_twister_sides", 6)
         self.knob_stub = getattr(p, "wood_knob_stub", 3.0)
         self.noise = getattr(p, "wood_noise", 0.0)
         self.noise_scale = getattr(p, "wood_noise_scale", 0.5)
@@ -185,6 +201,7 @@ def _read_point_attr(mesh, name, default=0.0):
 
 
 KNOB_ATTR = "arantools_knob"     # EDGE bool on the skeleton
+TWISTER_ATTR = "arantools_twister"   # EDGE bool: branch = braided strands
 
 
 def _apply_knobs(branches, knob_edges):
@@ -222,11 +239,26 @@ def read_skeleton(skel_obj, root_index):
     bm.verts.ensure_lookup_table()
     branches = _tb._build_branches(bm, bm.verts[root_index])
     co = [v.co.copy() for v in bm.verts]
+    # A knob edge = KNOB_ATTR or a seam (Mark Knob sets both: seams draw
+    # red in Edit Mode; the skeleton has no faces, so they mean nothing else).
     lay = bm.edges.layers.bool.get(KNOB_ATTR)
-    knobs = ({frozenset(v.index for v in e.verts) for e in bm.edges if e[lay]}
-             if lay is not None else set())
+    knobs = {frozenset(v.index for v in e.verts) for e in bm.edges
+             if e.seam or (lay is not None and e[lay])}
+    # Twister edges: the attribute or "sharp" (drawn cyan in Edit Mode).
+    tl = bm.edges.layers.bool.get(TWISTER_ATTR)
+    sharp = bm.edges.layers.bool.get("sharp_edge")
+    twisters = {frozenset(v.index for v in e.verts) for e in bm.edges
+                if (tl is not None and e[tl]) or not e.smooth
+                or (sharp is not None and e[sharp])}
     bm.free()
     _apply_knobs(branches, knobs)
+    if twisters:
+        for b in branches:
+            ch = ([b["entry_vert_idx"]] if b["entry_vert_idx"] >= 0
+                  else []) + b["vert_indices"]
+            if any(frozenset((ch[k], ch[k + 1])) in twisters
+                   for k in range(len(ch) - 1)):
+                b["twister"] = True
     return {
         "branches": branches,
         "co": co,
@@ -362,6 +394,24 @@ def _wobble_fn(cfg, trunk_r):
     return f
 
 
+def _braid_radius(theta, strands, spread, pulse, s):
+    """Polar radius (× branch radius) of the union of strand circles at
+    angle theta. strands: [(angle, size, phase)]; each strand sits at
+    `spread` from the axis, breathing in / out by `pulse` along the branch
+    (s = distance in branch radii) so the braid looks woven."""
+    best = 0.0
+    for a, size, ph in strands:
+        d = spread * (1.0 + pulse * math.sin(s * 0.8 + ph))
+        dlt = theta - a
+        sd = d * math.sin(dlt)
+        if abs(sd) >= size:
+            continue
+        x = d * math.cos(dlt) + math.sqrt(size * size - sd * sd)
+        if x > best:
+            best = x
+    return max(best, 0.15)
+
+
 def _knob_tail(path, r_k, seg, cfg, rng):
     """Replace the end of a knob branch: the marked edge is shortened to
     Stub Length × radius, the branch keeps at least the knob radius (no
@@ -441,7 +491,10 @@ def _atlas_islands(sk, cfg):
     grow = ((1.0 + max(0.0, cfg.flare))
             * (1.0 + max(0.0, getattr(cfg, "noise", 0.0)))
             * (1.0 + max(0.0, getattr(cfg, "radius_random", 0.0)))
-            * (1.0 + max(0.0, getattr(cfg, "oval", 0.0))))
+            * (1.0 + max(0.0, getattr(cfg, "oval", 0.0)))
+            * (1.0 + (max(0.0, getattr(cfg, "lobe_depth", 0.0))
+                      * (1.0 + getattr(cfg, "lobe_random", 0.0))
+                      if getattr(cfg, "lobes", 0) > 0 else 0.0)))
     out = {}
     for b in sk["branches"]:
         if b.get("cut"):
@@ -460,6 +513,9 @@ def _atlas_islands(sk, cfg):
         tip_r = rad[b["vert_indices"][-1]]
         isl.hi = 2.2 * isl.R if (tip_r > 1e-5 / max(cfg.thickness, 1e-6)
                                  or "knob" in b) else 0.0
+        if b.get("twister"):
+            isl.R *= max(1.0, (cfg.tw_spread + cfg.tw_size)
+                         * (1.0 + cfg.tw_random)) * (1.0 + cfg.tw_pulse)
         if "knob" in b:
             isl.R = max(isl.R, rad[b["knob"]] * cfg.thickness * grow
                         * (1 + cfg.knob_random) * max(1.0, cfg.knob_swell))
@@ -622,6 +678,7 @@ def generate(skel_obj, root_index, cfg, twigs=None):
         items.append({"id": b["id"], "depth": b["depth"], "path": path,
                       "has_parent": has_parent, "cyls": cyls, "pdir": pdir,
                       "par_r": par_r, "parent_id": b["parent_id"],
+                      "twister": bool(b.get("twister")),
                       "knob_r": (rad[b["knob"]] * cfg.thickness
                                  if "knob" in b else None),
                       "knob_seg": ((co[b["vert_indices"][-1]]
@@ -679,7 +736,36 @@ def generate(skel_obj, root_index, cfg, twigs=None):
                                    * (rng.random() * 2 - 1))
                 e_ov = min(0.6, max(0.0, e_ov))
                 ph_ov = rng.random() * math.pi
-        ovals[it["id"]] = e_ov
+        # Twist: the cross-section shape (oval, lobes), the noise and
+        # optionally the bark UVs turn along the branch.
+        tw_rate, n_lobes, lobe_d = 0.0, 0, 0.0
+        if not is_twig:
+            if cfg.twist != 0.0:
+                sgn = 1.0
+                if cfg.twist_dir == 'LEFT':
+                    sgn = -1.0
+                elif cfg.twist_dir == 'RANDOM':
+                    sgn = 1.0 if rng.random() < 0.5 else -1.0
+                tw_rate = (math.radians(cfg.twist) * sgn
+                           * (1.0 + cfg.twist_random * (rng.random() * 2 - 1)))
+            if cfg.lobes > 0 and cfg.lobe_depth > 0:
+                n_lobes = int(cfg.lobes)
+                lobe_d = cfg.lobe_depth * (1.0 + cfg.lobe_random
+                                           * (rng.random() * 2 - 1))
+        # Twister: the section is the union of `Strands` circles around
+        # the axis, turning with Braid Twist → a braid that stays one mesh.
+        strands = None
+        if it.get("twister") and not is_twig:
+            n_s = max(2, int(cfg.tw_strands))
+            S = max(S, n_s * max(2, int(cfg.tw_sides)))
+            tw_rate += math.radians(cfg.tw_turns) * (
+                1.0 + cfg.tw_random * (rng.random() * 2 - 1))
+            strands = [(2 * math.pi * j / n_s,
+                        cfg.tw_size * (1.0 + cfg.tw_random
+                                       * (rng.random() * 2 - 1)),
+                        rng.random() * 2 * math.pi) for j in range(n_s)]
+        ovals[it["id"]] = min(0.9, e_ov + max(0.0, lobe_d)
+                              + (0.5 if strands else 0.0))
         rmuls[it["id"]] = r_mul
         if r_mul != 1.0:
             path = [(p, r * r_mul, t) for p, r, t in path]
@@ -766,6 +852,27 @@ def generate(skel_obj, root_index, cfg, twigs=None):
                               cfg, rng)
             cum = _cum_len(path)
 
+        # Twister: enough rings to show the braid (≈16 per strand turn,
+        # and no further apart than half the branch radius).
+        if strands is not None and len(path) >= 2:
+            step = 0.5 * r_base
+            if abs(tw_rate) > 1e-6:
+                step = min(step, 2 * math.pi / abs(tw_rate) / 16.0)
+            step = max(step, 1e-3)
+            dense = [path[0]]
+            for j in range(1, len(path)):
+                seg_l = (path[j][0] - path[j - 1][0]).length
+                m_ = int(seg_l / step)
+                for q in range(1, m_ + 1):
+                    f_ = q / (m_ + 1)
+                    pa, pb = path[j - 1], path[j]
+                    dense.append((pa[0].lerp(pb[0], f_),
+                                  pa[1] + (pb[1] - pa[1]) * f_,
+                                  pa[2] + (pb[2] - pa[2]) * f_))
+                dense.append(path[j])
+            path = dense
+            cum = _cum_len(path)
+
         # ── Frames (parallel transport) ───────────────────────────────
         P = [p[0] for p in path]
         n = len(P)
@@ -813,31 +920,44 @@ def generate(skel_obj, root_index, cfg, twigs=None):
         if knob:
             tip_point = False
             ring_count = n
+        shaped = e_ov > 0 or n_lobes > 0 or strands is not None
+        sharp = max(0.1, cfg.lobe_sharp)
+        tw_cum = _cum_len(path)
+        tw_ang = [tw_rate * c for c in tw_cum]
         rings = []
         for i in range(ring_count):
             pos, r, t = path[i]
             Bv = T[i].cross(N[i])
-            if e_ov > 0:
-                Nn = N[i] * math.cos(ph_ov) + Bv * math.sin(ph_ov)
-                Bv = T[i].cross(Nn)
-            else:
-                Nn = N[i]
+            Nn = N[i]
             # The hidden base ring of a child stays inside its parent.
-            bump = nf if (nf is not None and not (i == 0 and has_parent)) \
-                else None
+            inner = i == 0 and has_parent
+            bump = nf if (nf is not None and not inner) else None
+            ph = ph_ov + tw_ang[i]
+            q_tw = (Quaternion(T[i], -tw_ang[i])
+                    if bump and tw_rate and cfg.twist_noise else None)
             ring = []
             for k in range(S):
                 ang = 2 * math.pi * k / S
-                ca, sa = math.cos(ang), math.sin(ang)
-                if e_ov > 0:
-                    off = Nn * (ca * (1 + e_ov)) + Bv * (sa * (1 - e_ov))
-                    nrm = (Nn * (ca * (1 - e_ov))
-                           + Bv * (sa * (1 + e_ov))).normalized()
-                else:
-                    off = Nn * ca + Bv * sa
-                    nrm = off.copy()
-                rr = r * bump(pos + off * r, T[i]) if bump else r
-                ring.append(add_vert(pos + off * rr, r, t, nrm))
+                off = Nn * math.cos(ang) + Bv * math.sin(ang)
+                f = 1.0
+                if shaped and not inner:
+                    th = ang - ph
+                    if e_ov > 0:
+                        a_, b_ = 1 + e_ov, 1 - e_ov
+                        f = a_ * b_ / math.sqrt((b_ * math.cos(th)) ** 2
+                                                + (a_ * math.sin(th)) ** 2)
+                    if n_lobes:
+                        c = 0.5 + 0.5 * math.cos(n_lobes * th)
+                        f *= 1.0 + lobe_d * (2.0 * c ** sharp - 1.0)
+                    if strands is not None:
+                        f *= _braid_radius(ang - tw_ang[i], strands,
+                                           cfg.tw_spread, cfg.tw_pulse,
+                                           tw_cum[i] / max(r_base, 1e-6))
+                rr = r * f
+                if bump:
+                    so = off * rr if q_tw is None else q_tw @ (off * rr)
+                    rr *= bump(pos + so, T[i])
+                ring.append(add_vert(pos + off * rr, r, t, off.copy()))
             rings.append(ring)
 
         # ── Weld (SpeedTree style) ────────────────────────────────────
@@ -897,7 +1017,7 @@ def generate(skel_obj, root_index, cfg, twigs=None):
 
         # Noise: the radial normals would shade the bumps flat — use the
         # bumpy surface's own normals (ring neighbours' cross product).
-        if nf is not None and len(rings) > 1:
+        if (nf is not None or shaped) and len(rings) > 1:
             nr = len(rings)
             for i in range(nr):
                 ia, ib = max(0, i - 1), min(nr - 1, i + 1)
@@ -929,8 +1049,12 @@ def generate(skel_obj, root_index, cfg, twigs=None):
             ov += rr.random() * cfg.uv_random
         vcoord = [c * per_m + ov for c in cum]
 
-        def bu(k):
-            return k / S * around + ou
+        u_tw = ([a / (2 * math.pi) * around for a in tw_ang]
+                if tw_rate and cfg.twist_uv else None)
+
+        def bu(k, i=None):
+            return k / S * around + ou - (u_tw[i] if u_tw and i is not None
+                                          else 0.0)
 
         # Sculpt atlas island (see _atlas_islands): metres → UV.
         isl = None if is_twig else a_isl.get(bid)
@@ -968,9 +1092,9 @@ def generate(skel_obj, root_index, cfg, twigs=None):
             for k in range(S):
                 k2 = (k + 1) % S
                 faces.append((ra[k], ra[k2], rb[k2], rb[k]))
-                u0, u1 = bu(k), bu(k + 1)
-                f_uv.append(((u0, vcoord[i]), (u1, vcoord[i]),
-                             (u1, vcoord[i + 1]), (u0, vcoord[i + 1])))
+                f_uv.append(((bu(k, i), vcoord[i]), (bu(k + 1, i), vcoord[i]),
+                             (bu(k + 1, i + 1), vcoord[i + 1]),
+                             (bu(k, i + 1), vcoord[i + 1])))
                 c = a_chunk(i)
                 f_uv4.append((a_ring(i, k, c), a_ring(i, k + 1, c),
                               a_ring(i + 1, k + 1, c), a_ring(i + 1, k, c)))
@@ -982,8 +1106,8 @@ def generate(skel_obj, root_index, cfg, twigs=None):
             for k in range(S):
                 k2 = (k + 1) % S
                 faces.append((last[k], last[k2], tip))
-                f_uv.append(((bu(k), vcoord[i]), (bu(k + 1), vcoord[i]),
-                             (bu(k + 0.5), vcoord[-1])))
+                f_uv.append(((bu(k, i), vcoord[i]), (bu(k + 1, i), vcoord[i]),
+                             (bu(k + 0.5, i), vcoord[-1])))
                 c = a_chunk(i)
                 f_uv4.append((a_ring(i, k, c), a_ring(i, k + 1, c),
                               a_pt(c, 0.0, isl.local(c, a_v[-1]))
@@ -1006,9 +1130,9 @@ def generate(skel_obj, root_index, cfg, twigs=None):
             for k in range(S):
                 k2 = (k + 1) % S
                 faces.append((last[k], last[k2], rim[k2], rim[k]))
-                f_uv.append(((bu(k), vcoord[i]), (bu(k + 1), vcoord[i]),
-                             (bu(k + 1), vcoord[i] + 0.05),
-                             (bu(k), vcoord[i] + 0.05)))
+                f_uv.append(((bu(k, i), vcoord[i]), (bu(k + 1, i), vcoord[i]),
+                             (bu(k + 1, i), vcoord[i] + 0.05),
+                             (bu(k, i), vcoord[i] + 0.05)))
                 f_uv4.append((a_ring(i, k, c4) if isl is not None
                               else ATLAS_DUMP,
                               a_ring(i, k + 1, c4) if isl is not None

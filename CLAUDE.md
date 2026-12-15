@@ -153,8 +153,26 @@ Random scales a branch's path radii; Gnarl displaces every path point by
 one smooth `noise_vector` field evaluated at the ORIGINAL position, so a
 child's first point (= the parent's junction point) moves with the
 parent (twigs fade it out towards their clump end); Oval squashes the
-ring (basis turned by a random phase, ellipse normals). A child's hidden
-base ring clamp includes the parent's multiplier × (1 − oval).
+ring. A child's hidden base ring clamp includes the parent's
+multiplier × (1 − shape amount).
+
+**Twist & Shape** (Wood tab block): the ring is a POLAR shape f(θ) ×
+radius at fixed vertex angles (rings never rotate, so faces don't shear):
+Oval (polar ellipse, random phase), Lobes (n ridges, `Sharpness` =
+exponent), all turned along the branch by `Twist` (deg/m, Random,
+Right/Left/Random); `Twist Noise` rotates the noise sample point,
+`Twist Bark UVs` shifts UVMap U per ring. Shaped rings get normals from
+the ring neighbours (same block as noise).
+
+**Twister** (skeleton edges flagged `arantools_twister` or SHARP, drawn
+cyan; knobs are seams, drawn red; both marked on the Skeleton tab via
+`arantools.tree_knob_mark(kind=…)`): a branch with such an edge gets
+`b["twister"]`; its section is the union of `Strands` circles
+(`_braid_radius`: Strand Size, Spread from the axis, Weave = in/out
+pulse along the branch, per-strand size random) turning with Braid Twist
+(+ Twist). At least Strands × Sides-per-Strand sides, and the path is
+densified (≈16 rings per strand turn, ≤ ½ radius apart). One mesh, the
+union welds it like any branch.
 
 **Knobs**: EDGE bool `arantools_knob` on the skeleton (Mark Knob / Clear
 / Select in the Wood tab's Knobs block; Edit Mode, selected edges; the
