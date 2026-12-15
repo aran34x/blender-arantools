@@ -412,6 +412,53 @@ class ARANTOOLS_TreeBranch_Props(bpy.types.PropertyGroup):
     ui_wood_uvs: bpy.props.BoolProperty(
         name="UVs", description="Show or hide these settings",
         default=True)
+    # ── Variety (per-branch randomness, trunk + branches) ──
+    wood_radius_random: bpy.props.FloatProperty(
+        name="Thickness Random", description="Every branch gets a random "
+        "thickness: ± this fraction", default=0.0, min=0.0, max=0.9,
+        subtype='FACTOR')
+    wood_wobble: bpy.props.FloatProperty(
+        name="Gnarl", description="Bend the branches with a smooth 3D "
+        "noise, in trunk radii. Junctions move together, so nothing "
+        "tears apart", default=0.0, min=0.0, soft_max=3.0)
+    wood_wobble_size: bpy.props.FloatProperty(
+        name="Gnarl Size", description="Length of the bends, in metres",
+        default=2.0, min=0.01, soft_max=20.0, subtype='DISTANCE')
+    wood_oval: bpy.props.FloatProperty(
+        name="Oval", description="Squash the cross-section into an oval "
+        "(real trunks are rarely round); each branch turned at random",
+        default=0.0, min=0.0, max=0.6, subtype='FACTOR')
+    wood_oval_random: bpy.props.FloatProperty(
+        name="Oval Random", description="How much Oval changes from "
+        "branch to branch", default=0.5, min=0.0, max=1.0,
+        subtype='FACTOR')
+    wood_variety_seed: bpy.props.IntProperty(
+        name="Seed", description="Variation of Thickness Random, Gnarl, "
+        "Oval and the knobs", default=0, min=0)
+    # ── Knobs (skeleton edges marked with Mark Knob) ──
+    wood_knob_length: bpy.props.FloatProperty(
+        name="Knob Length", description="Length of the swollen collar at "
+        "the cut end, in branch radii", default=1.2, min=0.0, soft_max=5.0)
+    wood_knob_stub: bpy.props.FloatProperty(
+        name="Stub Length", description="The marked edge is cut down to "
+        "at most this many radii (how far the knob sticks out)",
+        default=3.0, min=0.2, soft_max=20.0)
+    wood_knob_swell: bpy.props.FloatProperty(
+        name="Swell", description="Knob end radius × this (the callus "
+        "ring around a cut branch)", default=1.25, min=0.3, soft_max=2.5)
+    wood_knob_dome: bpy.props.FloatProperty(
+        name="Cut Depth", description="Centre of the cut face, in radii: "
+        "negative = sunken, positive = rounded", default=-0.15,
+        soft_min=-1.0, soft_max=1.0)
+    wood_knob_random: bpy.props.FloatProperty(
+        name="Knob Random", description="Random size / length per knob",
+        default=0.3, min=0.0, max=0.9, subtype='FACTOR')
+    ui_wood_variety: bpy.props.BoolProperty(
+        name="Variety", description="Show or hide these settings",
+        default=True)
+    ui_wood_knobs: bpy.props.BoolProperty(
+        name="Knobs", description="Show or hide these settings",
+        default=True)
     # ── Bark noise (trunk + branches, not twigs) ──
     wood_noise: bpy.props.FloatProperty(
         name="Noise", description="Bumpy bark: each ring is pushed in / "

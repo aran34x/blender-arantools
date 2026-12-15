@@ -147,6 +147,27 @@ radius (×1.6 so Noise ≈ peak bump, clamped ≥ 0.2). Twigs and a child's
 hidden base ring are skipped. With noise on, vertex normals come from the
 bumpy rings (radial normals would shade the bumps flat).
 
+**Variety** (`wood_radius_random`, `wood_wobble*` "Gnarl", `wood_oval*`,
+`wood_variety_seed`; per-branch `random.Random(seed, id)`): Thickness
+Random scales a branch's path radii; Gnarl displaces every path point by
+one smooth `noise_vector` field evaluated at the ORIGINAL position, so a
+child's first point (= the parent's junction point) moves with the
+parent (twigs fade it out towards their clump end); Oval squashes the
+ring (basis turned by a random phase, ellipse normals). A child's hidden
+base ring clamp includes the parent's multiplier × (1 − oval).
+
+**Knobs**: EDGE bool `arantools_knob` on the skeleton (Mark Knob / Clear
+/ Select in the Wood tab's Knobs block; Edit Mode, selected edges; the
+watcher signature includes it). `read_skeleton` → `_apply_knobs`: a
+branch with a knob edge keeps its verts up to that edge's far vertex
+(`b["knob"]` = near vertex, radius source); the rest and every branch
+growing from it get `b["cut"]` (generate prunes them; ids unchanged so
+twig ids stay valid; `skeleton_segments` and the atlas skip them).
+`_knob_tail`: marked edge shortened to `Stub Length` × r, radii ≥ knob
+r (no taper to a point), collar to `Swell` over `Knob Length` × r, then
+a rim ring (normals = branch direction, flat-shaded cut) and a fan to a
+centre at `Cut Depth` × r. Still a normal child → welded by the union.
+
 **Sculpt atlas `UVMap4`** (`SCULPT_UV`, created after UVMap3 → TexCoord
 4): one island per SKELETON branch, sized from the skeleton only
 (`_atlas_islands`: widest radius × (1+flare)(1+noise), skeleton length),

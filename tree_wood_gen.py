@@ -86,6 +86,17 @@ class GenSettings:
         self.uv_off_v = getattr(p, "wood_uv_offset_v", 0.0)
         self.uv_random = getattr(p, "wood_uv_random", 0.0)
         self.atlas_pad = getattr(p, "wood_atlas_pad", 12)
+        self.radius_random = getattr(p, "wood_radius_random", 0.0)
+        self.wobble = getattr(p, "wood_wobble", 0.0)
+        self.wobble_size = getattr(p, "wood_wobble_size", 2.0)
+        self.oval = getattr(p, "wood_oval", 0.0)
+        self.oval_random = getattr(p, "wood_oval_random", 0.5)
+        self.variety_seed = getattr(p, "wood_variety_seed", 0)
+        self.knob_length = getattr(p, "wood_knob_length", 1.2)
+        self.knob_swell = getattr(p, "wood_knob_swell", 1.25)
+        self.knob_dome = getattr(p, "wood_knob_dome", -0.15)
+        self.knob_random = getattr(p, "wood_knob_random", 0.3)
+        self.knob_stub = getattr(p, "wood_knob_stub", 3.0)
         self.noise = getattr(p, "wood_noise", 0.0)
         self.noise_scale = getattr(p, "wood_noise_scale", 0.5)
         self.noise_detail = getattr(p, "wood_noise_detail", 3)
@@ -173,6 +184,37 @@ def _read_point_attr(mesh, name, default=0.0):
     return out
 
 
+KNOB_ATTR = "arantools_knob"     # EDGE bool on the skeleton
+
+
+def _apply_knobs(branches, knob_edges):
+    """A branch with a knob edge ends at that edge (its far vertex) in a
+    knob; the rest of the branch and everything growing from it is cut.
+    Sets b["knob"] (index of the vertex the knob radius is read from) and
+    b["cut"] on branches that are gone. Ids / order stay unchanged."""
+    dropped = set()
+    for b in branches:
+        if b["parent_id"] >= 0 and branches[b["parent_id"]].get("cut") \
+                or b["entry_vert_idx"] in dropped:
+            b["cut"] = True
+            dropped.update(b["vert_indices"])
+            continue
+        if not knob_edges:
+            continue
+        vi = b["vert_indices"]
+        chain = ([b["entry_vert_idx"]] if b["entry_vert_idx"] >= 0 else []) + vi
+        for k in range(len(chain) - 1):
+            if frozenset((chain[k], chain[k + 1])) in knob_edges:
+                keep = k + 2 - (1 if b["entry_vert_idx"] >= 0 else 0)
+                keep = max(1, keep)
+                dropped.update(vi[keep:])
+                b["vert_indices"] = vi[:keep]
+                b["knob"] = chain[k] if k > 0 or b["entry_vert_idx"] < 0 \
+                    else vi[0]
+                break
+    return branches
+
+
 def read_skeleton(skel_obj, root_index):
     mesh = skel_obj.data
     bm = bmesh.new()
@@ -180,7 +222,11 @@ def read_skeleton(skel_obj, root_index):
     bm.verts.ensure_lookup_table()
     branches = _tb._build_branches(bm, bm.verts[root_index])
     co = [v.co.copy() for v in bm.verts]
+    lay = bm.edges.layers.bool.get(KNOB_ATTR)
+    knobs = ({frozenset(v.index for v in e.verts) for e in bm.edges if e[lay]}
+             if lay is not None else set())
     bm.free()
+    _apply_knobs(branches, knobs)
     return {
         "branches": branches,
         "co": co,
@@ -253,6 +299,8 @@ def skeleton_segments(skel_obj, root_index, thickness=1.0):
     co, rad = sk["co"], sk["radius"]
     out = []
     for b in sk["branches"]:
+        if b.get("cut"):
+            continue
         idx = list(b["vert_indices"])
         if b["entry_vert_idx"] >= 0:
             idx.insert(0, b["entry_vert_idx"])
@@ -293,6 +341,61 @@ def _noise_fn(cfg):
         # ×1.6: the octave sum then spans about ±1 (Noise = peak bump).
         return max(0.2, 1.0 + amt * 1.6 * v / norm)
     return f
+
+
+def _wobble_fn(cfg, trunk_r):
+    """f(pos) → offset: a smooth 3D noise field that bends whole
+    branches (gnarl), Wobble × trunk radius strong. None when off."""
+    amt = float(getattr(cfg, "wobble", 0.0))
+    if amt <= 0.0:
+        return None
+    size = max(1e-3, float(cfg.wobble_size))
+    rnd = random.Random(int(cfg.variety_seed) * 7 + 3)
+    off = Vector((rnd.uniform(-500, 500), rnd.uniform(-500, 500),
+                  rnd.uniform(-500, 500)))
+    k = amt * trunk_r * 1.6
+
+    def f(p):
+        q = p / size + off
+        v = mnoise.noise_vector(q) + mnoise.noise_vector(q * 2.0) * 0.5
+        return v * (k / 1.5)
+    return f
+
+
+def _knob_tail(path, r_k, seg, cfg, rng):
+    """Replace the end of a knob branch: the marked edge is shortened to
+    Stub Length × radius, the branch keeps at least the knob radius (no
+    taper to a point), then a collar swelling to Swell × radius over
+    Knob Length × radius ends in the cut rim. Knob Random varies size
+    and lengths per knob."""
+    jit = 1.0 + cfg.knob_random * (rng.random() * 2 - 1)
+    r_k = max(r_k, 1e-5) * jit
+    cum = _cum_len(path)
+    L = cum[-1]
+    stub = max(1e-4, getattr(cfg, "knob_stub", 3.0) * r_k
+               * (1.0 + cfg.knob_random * (rng.random() * 2 - 1)))
+    if seg > stub and L > 1e-6:
+        s_cut = max(L * 0.05, L - seg + stub)
+        end = _resample_at(path, cum, s_cut)
+        path = [p for p, c in zip(path, cum) if c < s_cut - 1e-6] + [end]
+        cum = _cum_len(path)
+        L = cum[-1]
+    # (the first point keeps its radius: a child's hidden base ring)
+    path = path[:1] + [(p, max(r, r_k), t) for p, r, t in path[1:]]
+    kl = min(0.6 * L, max(1e-4, cfg.knob_length * r_k * jit))
+    s0 = L - kl
+    head = [p for p, c in zip(path, cum) if c < s0 - 1e-6] or [path[0]]
+    sw = max(0.3, cfg.knob_swell)
+    r0 = _resample_at(path, cum, s0)[1] if s0 > 1e-6 else path[0][1]
+    tail = []
+    for f, r in ((0.0, r0), (0.45, r0 + (r_k * sw - r0) * 0.6),
+                 (0.8, r_k * sw), (1.0, r_k * sw * 0.92)):
+        s = s0 + kl * f
+        if s <= 1e-6 and head:
+            continue
+        p, _r, t = _resample_at(path, cum, s)
+        tail.append((p, r, t))
+    return head + tail
 
 
 # ============================================================================
@@ -336,9 +439,13 @@ def _atlas_islands(sk, cfg):
     """{branch id: _Island}, from the skeleton only (stable across LODs)."""
     co, rad = sk["co"], sk["radius"]
     grow = ((1.0 + max(0.0, cfg.flare))
-            * (1.0 + max(0.0, getattr(cfg, "noise", 0.0))))
+            * (1.0 + max(0.0, getattr(cfg, "noise", 0.0)))
+            * (1.0 + max(0.0, getattr(cfg, "radius_random", 0.0)))
+            * (1.0 + max(0.0, getattr(cfg, "oval", 0.0))))
     out = {}
     for b in sk["branches"]:
+        if b.get("cut"):
+            continue
         idx = list(b["vert_indices"])
         if b["entry_vert_idx"] >= 0:
             idx.insert(0, b["entry_vert_idx"])
@@ -351,8 +458,11 @@ def _atlas_islands(sk, cfg):
         isl.ov = 1.1 * max(segs, default=0.0)
         isl.lo = 2.2 * isl.R if b["entry_vert_idx"] < 0 else 0.0
         tip_r = rad[b["vert_indices"][-1]]
-        isl.hi = 2.2 * isl.R if tip_r > 1e-5 / max(cfg.thickness, 1e-6) \
-            else 0.0
+        isl.hi = 2.2 * isl.R if (tip_r > 1e-5 / max(cfg.thickness, 1e-6)
+                                 or "knob" in b) else 0.0
+        if "knob" in b:
+            isl.R = max(isl.R, rad[b["knob"]] * cfg.thickness * grow
+                        * (1 + cfg.knob_random) * max(1.0, cfg.knob_swell))
         isl.n, isl.cl = 1, isl.L
         out[b["id"]] = isl
     return out
@@ -448,7 +558,7 @@ def generate(skel_obj, root_index, cfg, twigs=None):
 
     # Pruning (LODs): a branch thinner than prune·trunk at its start goes,
     # and so do all its descendants.
-    pruned = set()
+    pruned = {b["id"] for b in branches if b.get("cut")}
     for b in branches:
         if b["parent_id"] in pruned:
             pruned.add(b["id"])
@@ -511,7 +621,12 @@ def generate(skel_obj, root_index, cfg, twigs=None):
         v0 = b["vert_indices"][0]
         items.append({"id": b["id"], "depth": b["depth"], "path": path,
                       "has_parent": has_parent, "cyls": cyls, "pdir": pdir,
-                      "par_r": par_r,
+                      "par_r": par_r, "parent_id": b["parent_id"],
+                      "knob_r": (rad[b["knob"]] * cfg.thickness
+                                 if "knob" in b else None),
+                      "knob_seg": ((co[b["vert_indices"][-1]]
+                                    - co[b["knob"]]).length
+                                   if "knob" in b else 0.0),
                       "pivot": (sk["bx"][v0], sk["by"][v0], sk["bz"][v0])})
 
     # ── Twigs from the leaves planner ─────────────────────────────────
@@ -535,6 +650,7 @@ def generate(skel_obj, root_index, cfg, twigs=None):
         q = path[0][0]
         # Twigs are cheap: few sides, no flare rings.
         items.append({"id": next_id, "depth": tw["depth"], "path": path,
+                      "parent_id": tw["parent_id"],
                       "has_parent": True, "cyls": cyls,
                       "pdir": (bb - a).normalized() if L > 1e-9 else None,
                       "pivot": (q.x, q.y, q.z), "par_r": tw["parent_r"],
@@ -544,12 +660,37 @@ def generate(skel_obj, root_index, cfg, twigs=None):
     n_sk_br = len(branches)
     a_isl, a_scale = _atlas_layout(sk, cfg)
     noise_f = _noise_fn(cfg)
+    wobble_f = _wobble_fn(cfg, trunk_r)
+    ovals = {}         # id → oval amount (the child clamp needs the parent's)
+    rmuls = {}         # id → radius multiplier (same)
 
     ranges = []        # per branch: (id, first vert, end vert, sides)
     for it in items:
         path, has_parent, cyls = it["path"], it["has_parent"], it["cyls"]
         S = it.get("sides", cfg.sides)
         is_twig = it["id"] >= n_sk_br
+        rng = random.Random(int(cfg.variety_seed) * 100003 + it["id"] * 31 + 7)
+        r_mul, e_ov, ph_ov = 1.0, 0.0, 0.0
+        if not is_twig:
+            if cfg.radius_random > 0:
+                r_mul = 1.0 + cfg.radius_random * (rng.random() * 2 - 1)
+            if cfg.oval > 0:
+                e_ov = cfg.oval * (1.0 + cfg.oval_random
+                                   * (rng.random() * 2 - 1))
+                e_ov = min(0.6, max(0.0, e_ov))
+                ph_ov = rng.random() * math.pi
+        ovals[it["id"]] = e_ov
+        rmuls[it["id"]] = r_mul
+        if r_mul != 1.0:
+            path = [(p, r * r_mul, t) for p, r, t in path]
+        if wobble_f is not None:
+            # Same field for parent and child: the junction point moves
+            # with its parent's axis. Twigs fade it out towards their tip
+            # (it sits on a leaf clump).
+            m_ = len(path) - 1
+            path = [(p + wobble_f(p) * ((1.0 - j / max(m_, 1)) if is_twig
+                                        else 1.0), r, t)
+                    for j, (p, r, t) in enumerate(path)]
         v_first = len(verts)
 
         # ── Weld: start the tube where the path leaves the parent ─────
@@ -612,8 +753,18 @@ def generate(skel_obj, root_index, cfg, twigs=None):
         # union leaves a ridge / notch there. Only the hidden ring shrinks.
         if has_parent and cfg.connect and it.get("par_r", 0.0) > 1e-6:
             r_in = 0.85 * math.cos(math.pi / cfg.sides) * it["par_r"]
+            # The parent's own Radius Random / Oval change its bark.
+            r_in *= (rmuls.get(it.get("parent_id"), 1.0)
+                     * (1.0 - ovals.get(it.get("parent_id"), 0.0)))
             if path[0][1] > r_in:
                 path[0] = (path[0][0], r_in, path[0][2])
+
+        # ── Knob: the branch ends in a short swollen stub with a cut end
+        knob = it.get("knob_r") is not None and not is_twig
+        if knob and len(path) >= 2:
+            path = _knob_tail(path, it["knob_r"] * r_mul, it["knob_seg"],
+                              cfg, rng)
+            cum = _cum_len(path)
 
         # ── Frames (parallel transport) ───────────────────────────────
         P = [p[0] for p in path]
@@ -659,19 +810,34 @@ def generate(skel_obj, root_index, cfg, twigs=None):
         tip_point = path[-1][1] < 1e-5
         ring_count = n - 1 if tip_point else n
         nf = None if is_twig else noise_f
+        if knob:
+            tip_point = False
+            ring_count = n
         rings = []
         for i in range(ring_count):
             pos, r, t = path[i]
             Bv = T[i].cross(N[i])
+            if e_ov > 0:
+                Nn = N[i] * math.cos(ph_ov) + Bv * math.sin(ph_ov)
+                Bv = T[i].cross(Nn)
+            else:
+                Nn = N[i]
             # The hidden base ring of a child stays inside its parent.
             bump = nf if (nf is not None and not (i == 0 and has_parent)) \
                 else None
             ring = []
             for k in range(S):
                 ang = 2 * math.pi * k / S
-                off = N[i] * math.cos(ang) + Bv * math.sin(ang)
+                ca, sa = math.cos(ang), math.sin(ang)
+                if e_ov > 0:
+                    off = Nn * (ca * (1 + e_ov)) + Bv * (sa * (1 - e_ov))
+                    nrm = (Nn * (ca * (1 - e_ov))
+                           + Bv * (sa * (1 + e_ov))).normalized()
+                else:
+                    off = Nn * ca + Bv * sa
+                    nrm = off.copy()
                 rr = r * bump(pos + off * r, T[i]) if bump else r
-                ring.append(add_vert(pos + off * rr, r, t, off.copy()))
+                ring.append(add_vert(pos + off * rr, r, t, nrm))
             rings.append(ring)
 
         # ── Weld (SpeedTree style) ────────────────────────────────────
@@ -822,6 +988,52 @@ def generate(skel_obj, root_index, cfg, twigs=None):
                 f_uv4.append((a_ring(i, k, c), a_ring(i, k + 1, c),
                               a_pt(c, 0.0, isl.local(c, a_v[-1]))
                               if isl is not None else ATLAS_DUMP))
+                f_kind.append(bid)
+        elif knob:
+            # Cut end: a rim ring (normals along the branch, so the cut
+            # shades flat), then a fan to a centre pushed in (Cut Depth
+            # < 0) or out.
+            i = len(rings) - 1
+            r_e = path[i][1]
+            Bv = T[i].cross(N[i])
+            rim = [add_vert(path[i][0] + (verts[last[k]] - path[i][0]) * 0.88,
+                            r_e, path[i][2], T[i].copy()) for k in range(S)]
+            c4 = isl.n - 1 if isl is not None else 0
+            cy = (isl.local(c4, isl.L) + (isl.ov if isl.n > 1 else 0.0)
+                  + 1.1 * isl.R) if isl is not None else 0.0
+            rim_uv4 = a_disk(c4, cy, r_e, range(S + 1)) \
+                if isl is not None else (ATLAS_DUMP,) * (S + 1)
+            for k in range(S):
+                k2 = (k + 1) % S
+                faces.append((last[k], last[k2], rim[k2], rim[k]))
+                f_uv.append(((bu(k), vcoord[i]), (bu(k + 1), vcoord[i]),
+                             (bu(k + 1), vcoord[i] + 0.05),
+                             (bu(k), vcoord[i] + 0.05)))
+                f_uv4.append((a_ring(i, k, c4) if isl is not None
+                              else ATLAS_DUMP,
+                              a_ring(i, k + 1, c4) if isl is not None
+                              else ATLAS_DUMP,
+                              rim_uv4[k + 1], rim_uv4[k]))
+                f_kind.append(bid)
+            last = rim
+            r_e *= 0.88
+            ctr = add_vert(path[i][0] + T[i] * (cfg.knob_dome * r_e),
+                           r_e, path[i][2], T[i].copy())
+            c4 = isl.n - 1 if isl is not None else 0
+            cy = (isl.local(c4, isl.L) + (isl.ov if isl.n > 1 else 0.0)
+                  + 1.1 * isl.R) if isl is not None else 0.0
+            disk = a_disk(c4, cy, r_e, range(S + 1)) if isl is not None \
+                else (ATLAS_DUMP,) * (S + 1)
+            mid = a_pt(c4, 0.0, cy) if isl is not None else ATLAS_DUMP
+            for k in range(S):
+                k2 = (k + 1) % S
+                faces.append((last[k], last[k2], ctr))
+                ang0, ang1 = 2 * math.pi * k / S, 2 * math.pi * (k + 1) / S
+                f_uv.append(((0.5 + 0.5 * math.cos(ang0),
+                              0.5 + 0.5 * math.sin(ang0)),
+                             (0.5 + 0.5 * math.cos(ang1),
+                              0.5 + 0.5 * math.sin(ang1)), (0.5, 0.5)))
+                f_uv4.append((disk[k], disk[k + 1], mid))
                 f_kind.append(bid)
         else:
             faces.append(tuple(last))

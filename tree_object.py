@@ -686,11 +686,19 @@ def _signature(obj, props):
         bm = bmesh.from_edit_mesh(mesh)
         co = [c for v in bm.verts for c in v.co]
         ed = [v.index for e in bm.edges for v in e.verts]
+        kl = bm.edges.layers.bool.get(_gen.KNOB_ATTR)
+        knobs = tuple(e.index for e in bm.edges if e[kl]) if kl else ()
     else:
         co = [0.0] * (len(mesh.vertices) * 3)
         mesh.vertices.foreach_get("co", co)
         ed = [0] * (len(mesh.edges) * 2)
         mesh.edges.foreach_get("vertices", ed)
+        ka = mesh.attributes.get(_gen.KNOB_ATTR)
+        knobs = ()
+        if ka is not None and ka.domain == 'EDGE':
+            kv = np.zeros(len(mesh.edges), dtype=bool)
+            ka.data.foreach_get("value", kv)
+            knobs = tuple(np.nonzero(kv)[0].tolist())
     curves = []
     for label in (_tb.CURVE_TRUNK, _tb.CURVE_BRANCH, _tb.CURVE_ROOT):
         node = _tb.get_taper_curve_node(label)
@@ -709,7 +717,10 @@ def _signature(obj, props):
         "wood_noise_detail", "wood_noise_stretch", "wood_noise_seed",
         "wood_uv_mode", "wood_uv_tile", "wood_uv_around",
         "wood_uv_offset_u", "wood_uv_offset_v", "wood_uv_random",
-        "wood_atlas_pad"))
+        "wood_atlas_pad", "wood_radius_random", "wood_wobble",
+        "wood_wobble_size", "wood_oval", "wood_oval_random",
+        "wood_variety_seed", "wood_knob_length", "wood_knob_swell",
+        "wood_knob_dome", "wood_knob_random", "wood_knob_stub"))
     leaf = tuple(getattr(props, k) for k in _lg.SIGNATURE_PROPS
                  if k not in _lg.CARD_ONLY_PROPS)
     tgt = getattr(obj, "arantools_tree_leaf_target", None)
@@ -727,7 +738,7 @@ def _signature(obj, props):
         vsig = (vol.name, vco, tuple(tuple(r) for r in rel),
                 len(vol.modifiers))
     # (everything that touches the skeleton / wood / twigs, card-only).
-    return (hash((tuple(co), tuple(ed), gen, leaf, vsig,
+    return (hash((tuple(co), tuple(ed), knobs, gen, leaf, vsig,
                   _tb.get_root_vert_index(mesh), tuple(curves))),
             hash(cards))
 
@@ -2187,6 +2198,14 @@ def _draw_wood_stack(layout, tree, props):
                          'MOD_NOISE')
     if b is not None:
         _wood_noise(b, props)
+    _h, b = _stack_block(stack, props, "ui_wood_variety", "Variety",
+                         'FORCE_TURBULENCE')
+    if b is not None:
+        _wood_variety(b, props)
+    _h, b = _stack_block(stack, props, "ui_wood_knobs", "Knobs",
+                         'MESH_CONE')
+    if b is not None:
+        _wood_knobs(b, tree, props)
     _h, b = _stack_block(stack, props, "ui_wood_junctions", "Junctions",
                          'MOD_BOOLEAN')
     if b is not None:
@@ -2219,6 +2238,134 @@ def _wood_uvs(box, tree, props):
     box.label(text="Sculpt Normal Map (UVMap4)", icon='SCULPTMODE_HLT')
     box.prop(props, "wood_atlas_pad")
     _sculpt.draw_sculpt(box, tree, props)
+
+
+def _wood_variety(box, props):
+    col = box.column(align=True)
+    col.prop(props, "wood_radius_random")
+    col = box.column(align=True)
+    col.prop(props, "wood_wobble")
+    sub = col.column(align=True)
+    sub.active = props.wood_wobble > 0
+    sub.prop(props, "wood_wobble_size")
+    col = box.column(align=True)
+    col.prop(props, "wood_oval")
+    sub = col.column(align=True)
+    sub.active = props.wood_oval > 0
+    sub.prop(props, "wood_oval_random")
+    box.prop(props, "wood_variety_seed")
+
+
+def _knob_count(tree):
+    me = tree.data
+    if tree.mode == 'EDIT':
+        bm = bmesh.from_edit_mesh(me)
+        lay = bm.edges.layers.bool.get(_gen.KNOB_ATTR)
+        return sum(1 for e in bm.edges if e[lay]) if lay else 0
+    a = me.attributes.get(_gen.KNOB_ATTR)
+    if a is None or a.domain != 'EDGE':
+        return 0
+    v = np.zeros(len(me.edges), dtype=bool)
+    a.data.foreach_get("value", v)
+    return int(v.sum())
+
+
+def _wood_knobs(box, tree, props):
+    n = _knob_count(tree)
+    box.label(text=f"{n} knob edge(s). A marked edge ends its branch "
+              "in a knob." if n else "Select skeleton edges, Mark Knob: "
+              "the branch ends there in a knob.", icon='INFO')
+    row = box.row(align=True)
+    row.operator("arantools.tree_knob_mark", text="Mark Knob",
+                 icon='ADD').clear = False
+    row.operator("arantools.tree_knob_mark", text="Clear",
+                 icon='REMOVE').clear = True
+    row.operator("arantools.tree_knob_select", text="", icon='RESTRICT_SELECT_OFF')
+    col = box.column(align=True)
+    col.prop(props, "wood_knob_stub")
+    col.prop(props, "wood_knob_length")
+    col.prop(props, "wood_knob_swell")
+    col.prop(props, "wood_knob_dome")
+    col.prop(props, "wood_knob_random")
+
+
+class ARANTOOLS_OT_TreeKnobMark(Operator):
+    """Mark the selected skeleton edges as knobs (the branch ends at that
+edge in a short swollen, cut-off stub, still welded to its parent) or
+clear them. Enters Edit Mode on the skeleton if needed"""
+    bl_idname = "arantools.tree_knob_mark"
+    bl_label = "Mark Knob"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    clear: bpy.props.BoolProperty(name="Clear", default=False)
+
+    @classmethod
+    def poll(cls, context):
+        return tree_of(context.active_object) is not None
+
+    def execute(self, context):
+        tree = tree_of(context.active_object)
+        if tree.mode != 'EDIT':
+            if context.active_object is not tree:
+                if context.active_object.mode != 'OBJECT':
+                    bpy.ops.object.mode_set(mode='OBJECT')
+                for o in context.view_layer.objects:
+                    o.select_set(False)
+                tree.select_set(True)
+                context.view_layer.objects.active = tree
+            bpy.ops.object.mode_set(mode='EDIT')
+            bpy.ops.mesh.select_mode(type='EDGE')
+            self.report({'INFO'}, "Select the edges, then Mark Knob again.")
+            return {'FINISHED'}
+        bm = bmesh.from_edit_mesh(tree.data)
+        lay = bm.edges.layers.bool.get(_gen.KNOB_ATTR) \
+            or bm.edges.layers.bool.new(_gen.KNOB_ATTR)
+        n = 0
+        for e in bm.edges:
+            if e.select:
+                e[lay] = not self.clear
+                n += 1
+        bmesh.update_edit_mesh(tree.data, loop_triangles=False,
+                               destructive=False)
+        if not n:
+            self.report({'WARNING'}, "Select skeleton edges first.")
+            return {'CANCELLED'}
+        self.report({'INFO'}, f"{'Cleared' if self.clear else 'Marked'} "
+                    f"{n} knob edge(s).")
+        return {'FINISHED'}
+
+
+class ARANTOOLS_OT_TreeKnobSelect(Operator):
+    """Select the knob edges of the skeleton (Edit Mode)"""
+    bl_idname = "arantools.tree_knob_select"
+    bl_label = "Select Knobs"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        return tree_of(context.active_object) is not None
+
+    def execute(self, context):
+        tree = tree_of(context.active_object)
+        if tree.mode != 'EDIT':
+            if context.active_object.mode != 'OBJECT':
+                bpy.ops.object.mode_set(mode='OBJECT')
+            for o in context.view_layer.objects:
+                o.select_set(False)
+            tree.select_set(True)
+            context.view_layer.objects.active = tree
+            bpy.ops.object.mode_set(mode='EDIT')
+        bpy.ops.mesh.select_mode(type='EDGE')
+        bm = bmesh.from_edit_mesh(tree.data)
+        lay = bm.edges.layers.bool.get(_gen.KNOB_ATTR)
+        for v in bm.verts:
+            v.select = False
+        for e in bm.edges:
+            e.select = bool(lay) and e[lay]
+        bm.select_flush_mode()
+        bmesh.update_edit_mesh(tree.data, loop_triangles=False,
+                               destructive=False)
+        return {'FINISHED'}
 
 
 def _wood_noise(box, props):
@@ -2395,6 +2542,11 @@ def window_cards(context):
          lambda layout, tree, props, context: _wood_junctions(layout, props)),
         ("wood_noise", "Wood: Noise", 'MOD_NOISE',
          lambda layout, tree, props, context: _wood_noise(layout, props)),
+        ("wood_variety", "Wood: Variety", 'FORCE_TURBULENCE',
+         lambda layout, tree, props, context: _wood_variety(layout, props)),
+        ("wood_knobs", "Wood: Knobs", 'MESH_CONE',
+         lambda layout, tree, props, context:
+         _wood_knobs(layout, tree, props)),
         ("wood_uvs", "Wood: UVs & Sculpt", 'UV',
          lambda layout, tree, props, context:
          _wood_uvs(layout, tree, props)),
@@ -2440,6 +2592,8 @@ def window_cards(context):
 # ============================================================================
 
 classes = [
+    ARANTOOLS_OT_TreeKnobMark,
+    ARANTOOLS_OT_TreeKnobSelect,
     ARANTOOLS_OT_TreeMake,
     ARANTOOLS_OT_TreeLeavesFromSelection,
     ARANTOOLS_OT_TreeUseAsLeaves,
