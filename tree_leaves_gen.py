@@ -419,6 +419,8 @@ def guide_segments(tree, guides, depsgraph):
             me = ev.to_mesh()
         except RuntimeError:
             return None
+        if me is None:          # e.g. a guide curve with nothing drawn yet
+            return None
         try:
             nv, ne = len(me.vertices), len(me.edges)
             if ne == 0:
@@ -567,7 +569,12 @@ def plan(tree, volume, segs, trunk_r, cfg, depsgraph, guides=None):
     out["twigs"] = twigs if cfg.connect else []
     out["twig_paths"] = twigs
 
-    gsegs = guide_segments(tree, guides, depsgraph) if guides else None
+    gsegs = None
+    if guides is not None:
+        try:
+            gsegs = guide_segments(tree, guides, depsgraph)
+        except Exception as e:      # a broken guide must never stop a build
+            print("arantools leaves: guides skipped:", e)
     out["n_guides"] = 0 if gsegs is None else len(gsegs[0])
     out["cards"] = _plan_cards(cfg, unit, vol, vtotal, clumps, gsegs, twigs,
                                segs)
