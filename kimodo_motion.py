@@ -188,6 +188,7 @@ class ARANTOOLS_PG_KimodoPrefs(PropertyGroup):
 
 
 class ARANTOOLS_PG_KimodoTake(PropertyGroup):
+    use_keys: BoolProperty()
     label: StringProperty()
     prompt: StringProperty()
     path: StringProperty(subtype='FILE_PATH')
@@ -310,6 +311,11 @@ class ARANTOOLS_PG_Kimodo(PropertyGroup):
         name="Keep Kimodo Skeleton", default=False,
         description="Keep the imported SOMA skeleton (hidden) to compare with the rig")
     show_advanced: BoolProperty(name="More", default=False)
+    use_keys: BoolProperty(
+        name="Use My Keys", default=False,
+        description="Kimodo hits the poses you keyed (on the frames you keyed them) "
+                    "and fills in the motion between them. Your finger keys are "
+                    "kept on the take")
 
 
 def prefs(context=None):
@@ -1002,6 +1008,223 @@ def retarget_bvh(context, filepath, tgt, action_name, in_place=False, keep_sourc
                 pass
 
 
+# ============================================================================
+# Use My Keys: the artist's key poses -> Kimodo full-body constraints
+# ============================================================================
+
+SOMA_TPOSE = os.path.join(os.path.dirname(__file__), "kimodo_backend", "soma_tpose.bvh")
+# ARP bones that show the limb whatever the IK/FK switch says
+_RESULT_BONES = {"c_arm_fk": "arm", "c_forearm_fk": "forearm", "c_hand_fk": "hand",
+                 "c_thigh_fk": "thigh", "c_leg_fk": "leg", "c_foot_fk": "foot",
+                 "c_toes_fk": "toes_01"}
+_FINGER_PREFIXES = ("c_thumb", "c_index", "c_middle", "c_ring", "c_pinky")
+
+
+def _shown_bone(tgt, ctrl, root=False):
+    if root:
+        return "root.x" if tgt.data.bones.get("root.x") else ctrl
+    base, _, side = ctrl.rpartition(".")
+    r = _RESULT_BONES.get(base)
+    if r and tgt.data.bones.get(f"{r}.{side}"):
+        return f"{r}.{side}"
+    return ctrl
+
+
+def _action_fcurves(action):
+    """(owner collection, fcurve) pairs, slotted (5.x) or legacy actions."""
+    out = []
+    for layer in getattr(action, "layers", []):
+        for strip in layer.strips:
+            for cb in getattr(strip, "channelbags", []):
+                out += [(cb.fcurves, fc) for fc in cb.fcurves]
+    if not out and hasattr(action, "fcurves"):
+        try:
+            out = [(action.fcurves, fc) for fc in action.fcurves]
+        except Exception:
+            pass
+    return out
+
+
+def _bone_of(path):
+    if path.startswith('pose.bones["'):
+        return path[12:path.find('"]', 12)]
+    return None
+
+
+def key_frames(action, scene):
+    """Frames (in the scene range) where the action has pose keys."""
+    frames = set()
+    if action is None:
+        return []
+    for _owner, fc in _action_fcurves(action):
+        if _bone_of(fc.data_path) is None:
+            continue
+        for k in fc.keyframe_points:
+            f = int(round(k.co.x))
+            if scene.frame_start <= f <= scene.frame_end:
+                frames.add(f)
+    return sorted(frames)
+
+
+def capture_key_poses(context, tgt, model_fps=30.0, total_frames=None):
+    """Pose of the rig (the artist's own action only) on each keyed frame, as
+    SOMA joint positions in Kimodo's space: [{"frame", "joints"}]."""
+    scene = context.scene
+    view_layer = context.view_layer
+    ad = tgt.animation_data
+    own = ad.action if ad is not None else None
+    frames = key_frames(own, scene)
+    if not frames:
+        raise RuntimeError("No keys to use: key some poses in "
+                           f"{own.name if own else 'an action'} inside the frame range")
+    if not os.path.isfile(SOMA_TPOSE):
+        raise RuntimeError(f"Missing {SOMA_TPOSE}")
+    if context.mode != 'OBJECT':
+        bpy.ops.object.mode_set(mode='OBJECT')
+    prev_active = view_layer.objects.active
+    prev_sel = list(context.selected_objects)
+    frame_now = scene.frame_current
+    saved = (ad.action_influence, ad.action_blend_type)
+    tr = ad.nla_tracks.get(LAYER_TRACK)
+    tr_mute = tr.mute if tr is not None else None
+
+    before = set(bpy.data.objects)
+    bpy.ops.import_anim.bvh(
+        filepath=SOMA_TPOSE, target='ARMATURE', global_scale=0.01,
+        frame_start=scene.frame_start, use_fps_scale=False,
+        update_scene_fps=False, update_scene_duration=False,
+        use_cyclic=False, rotate_mode='NATIVE', axis_forward='-Z', axis_up='Y')
+    new = [o for o in bpy.data.objects if o not in before and o.type == 'ARMATURE']
+    if not new:
+        raise RuntimeError("Could not load the SOMA skeleton")
+    src = new[0]
+    src_action = src.animation_data.action if src.animation_data else None
+    if src.animation_data:
+        src.animation_data.action = None  # rest pose, the constraints drive it
+    helpers = []
+    out = []
+    try:
+        _fit_source(src, tgt)
+        pairs = _resolve_pairs(src, tgt)
+        src.data.pose_position = 'REST'
+        tgt.data.pose_position = 'REST'
+        view_layer.update()
+        made = []
+        for s, t, sn, tn, align, root in pairs:
+            swing = Quaternion()
+            if align and sn:
+                ds = _rest_head(src, sn) - _rest_head(src, s)
+                if tn:
+                    dt = _rest_head(tgt, tn) - _rest_head(tgt, t)
+                else:
+                    b = tgt.data.bones[t]
+                    dt = tgt.matrix_world.to_3x3() @ (b.tail_local - b.head_local)
+                if ds.length > 1e-6 and dt.length > 1e-6:
+                    swing = ds.normalized().rotation_difference(dt.normalized())
+            e = bpy.data.objects.new(f"KMi_{s}", None)
+            e[_HELPER_TAG] = True
+            scene.collection.objects.link(e)
+            e.parent = tgt
+            e.parent_type = 'BONE'
+            e.parent_bone = _shown_bone(tgt, t, root)
+            helpers.append(e)
+            made.append((e, s, root, Matrix.LocRotScale(
+                _rest_head(src, s), swing @ _rest_rot(src, s), Vector((1, 1, 1)))))
+        view_layer.update()
+        for e, _s, _r, mw in made:
+            e.matrix_world = mw
+        tgt.data.pose_position = 'POSE'
+        src.data.pose_position = 'POSE'
+        for e, s, root, _mw in made:
+            pb = src.pose.bones[s]
+            c = pb.constraints.new('COPY_ROTATION')
+            c.target = e
+            c.owner_space = c.target_space = 'WORLD'
+            if root:
+                c = pb.constraints.new('COPY_LOCATION')
+                c.target = e
+                c.owner_space = c.target_space = 'WORLD'
+
+        # only the artist's own keys
+        ad.action_influence = 1.0
+        ad.action_blend_type = 'REPLACE'
+        if tr is not None:
+            tr.mute = True
+        fps = scene.render.fps / (scene.render.fps_base or 1.0)
+        for f in frames:
+            scene.frame_set(f)
+            view_layer.update()
+            k = int(round((f - scene.frame_start) * model_fps / fps))
+            if total_frames:
+                k = min(k, total_frames - 1)
+            joints = {}
+            for pb in src.pose.bones:
+                h = pb.head  # armature space = Kimodo's space, Z up in Blender
+                joints[pb.name] = [round(h.x, 5), round(h.z, 5), round(-h.y, 5)]
+            out.append({"frame": k, "joints": joints})
+    finally:
+        for e in helpers:
+            bpy.data.objects.remove(e, do_unlink=True)
+        arm = src.data
+        bpy.data.objects.remove(src, do_unlink=True)
+        if arm.users == 0:
+            bpy.data.armatures.remove(arm)
+        if src_action is not None and src_action.users == 0:
+            bpy.data.actions.remove(src_action)
+        ad.action_influence, ad.action_blend_type = saved
+        if tr is not None:
+            tr.mute = tr_mute
+        tgt.data.pose_position = 'POSE'
+        for o in context.selected_objects:
+            o.select_set(False)
+        for o in prev_sel:
+            try:
+                o.select_set(True)
+            except (ReferenceError, RuntimeError):
+                pass
+        try:
+            view_layer.objects.active = prev_active
+        except (ReferenceError, RuntimeError):
+            pass
+        scene.frame_set(frame_now)
+    return out
+
+
+def copy_finger_keys(tgt, own, layer):
+    """The artist's finger animation onto the take (Kimodo has no fingers)."""
+    if own is None or layer is None:
+        return 0
+    n = 0
+    ad = tgt.animation_data
+    old_slot = getattr(ad, "action_slot", None)
+    _assign_action(tgt, layer)  # 5.x makes F-Curves only for the assigned action
+    have = {(fc.data_path, fc.array_index): (owner, fc) for owner, fc in _action_fcurves(layer)}
+    for _owner, fc in _action_fcurves(own):
+        bone = _bone_of(fc.data_path)
+        if not bone or not bone.startswith(_FINGER_PREFIXES):
+            continue
+        old = have.get((fc.data_path, fc.array_index))
+        if old is not None:
+            old[0].remove(old[1])
+        new = _new_fcurve(tgt, layer, fc.data_path, fc.array_index, bone)
+        kp = new.keyframe_points
+        kp.add(len(fc.keyframe_points))
+        for a, b in zip(fc.keyframe_points, kp):
+            b.co = a.co
+            b.interpolation = a.interpolation
+            b.handle_left_type, b.handle_right_type = a.handle_left_type, a.handle_right_type
+            b.handle_left, b.handle_right = a.handle_left, a.handle_right
+        new.update()
+        n += 1
+    ad.action = own
+    if old_slot is not None and hasattr(ad, "action_slot"):
+        try:
+            ad.action_slot = old_slot
+        except Exception:
+            pass
+    return n
+
+
 def _action_name(prompt, i, n):
     words = "".join(ch if ch.isalnum() or ch == " " else " " for ch in prompt).split()
     base = "KM_" + "_".join(w.capitalize() for w in words[:5]) if words else "KM_Motion"
@@ -1069,6 +1292,23 @@ class ARANTOOLS_OT_KimodoGenerate(Operator):
             "diffusion_steps": st.diffusion_steps,
             "postprocess": st.postprocess,
         }
+        if st.use_keys:
+            h0 = _state["health"] or {}
+            if h0.get("state") == "ready" and "keyframes" not in (h0.get("features") or []):
+                msg = ("Kimodo is still running the older version that can't read keys: "
+                       "press the pause button next to Kimodo, then play (it loads again "
+                       "once, 5-10 min)")
+                _state["status"] = msg
+                self.report({'ERROR'}, msg)
+                return {'CANCELLED'}
+            mfps = float(h0.get("fps") or 30.0)
+            total = sum(max(2, int(float(d) * mfps)) for d in duration.split())
+            try:
+                payload["keyframes"] = capture_key_poses(context, _target(context),
+                                                         mfps, total)
+            except Exception as exc:
+                self.report({'ERROR'}, str(exc))
+                return {'CANCELLED'}
         base = p.server_url.rstrip("/")
         h = _state["health"]
         ready = bool(h and h.get("state") == "ready")
@@ -1087,6 +1327,7 @@ class ARANTOOLS_OT_KimodoGenerate(Operator):
                 return {'CANCELLED'}
         job = {"done": False, "result": None, "error": "", "cancel": False,
                "t0": time.monotonic(), "target": _target(context).name,
+               "use_keys": bool(st.use_keys),
                "phase": "Generating" if ready else "Loading Kimodo, 5-10 min once per Blender session",
                "progress": ("encoding", 0.0) if ready else ("loading", 0.0)}
         _state["job"] = job
@@ -1220,6 +1461,8 @@ def apply_take(context, index, tgt=None):
                                  into_current=True)
     except Exception as exc:
         return False, str(exc)
+    if take.use_keys:
+        copy_finger_keys(tgt, tgt.animation_data.action, act)
     st.active_take = index
     fit = tgt.arantools_kimodo_fit
     if fit.show != 'AI':
@@ -1249,6 +1492,7 @@ def apply_result(context, job):
         with open(path, "w", encoding="utf-8", newline="\n") as fh:
             fh.write(text)
         t = st.takes.add()
+        t.use_keys = bool(job.get("use_keys"))
         t.path = path
         t.prompt = prompt
         t.label = f"{(prompt[:40] + '...') if len(prompt) > 40 else prompt}" + \
@@ -1589,6 +1833,12 @@ def draw_inline(layout, context):
     sub.active = not (h and h.get("state") == "ready" and not h.get("foot_fix", True))
     sub.prop(st, "postprocess", toggle=True)
     row.prop(st, "in_place", toggle=True)
+    row = layout.row()
+    row.prop(st, "use_keys", toggle=True, icon='KEYINGSET')
+    if st.use_keys and is_arp_rig(tgt):
+        ad = tgt.animation_data
+        n = len(key_frames(ad.action if ad else None, context.scene))
+        row.label(text=f"{n} keyed frames" if n else "no keys yet")
 
     job = _state["job"]
     if job is not None:

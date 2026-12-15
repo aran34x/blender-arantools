@@ -78,6 +78,13 @@ IK controls instead.
 panel's Takes list (files in `<drive>:\AranTools\Kimodo\takes`); click
 one to put it on the rig, X forgets it.
 
+**Use My Keys**: Kimodo hits the poses you keyed, on the frames you keyed
+them, and fills in the motion between them (with the prompt saying what
+happens). It reads the pose the rig really shows on each keyed frame, IK
+limbs included. The Kimodo model has no finger joints, so your finger keys
+are copied onto the take as they are. `soma_tpose.bvh` (from Kimodo,
+Apache-2.0) is the SOMA skeleton used to read the poses.
+
 **Arm Spread / Leg Spread** (saved per rig): turn the arms / legs outward
 for wide characters whose limbs go into the body; the feet stay flat. The
 values update the motion live (a moment after you let go), no new

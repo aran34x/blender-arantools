@@ -15,7 +15,11 @@ Endpoints (JSON):
                        "model": str, "fps": float, "error": str}
     POST /generate {"prompt": str, "duration": float|str, "num_samples": int,
                     "seed": int|null, "diffusion_steps": int,
-                    "postprocess": bool}
+                    "postprocess": bool,
+                    "keyframes": [{"frame": int, "joints": {name: [x, y, z]}}]}
+                   keyframes (optional): full-body poses the motion must hit,
+                   Kimodo frame index (model fps from 0) and global joint
+                   positions in metres, Y up (Kimodo's own space)
                 -> {"fps": float, "bvh": [str, ...], "texts": [...],
                     "seconds": float}
 
@@ -161,6 +165,45 @@ def _texts_and_frames(prompt, duration, fps):
     return texts, frames
 
 
+def _keyframe_constraints(skeleton, keyframes, total_frames, device):
+    """Full-body key poses from Blender -> Kimodo FullBodyConstraintSet."""
+    if not keyframes:
+        return []
+    import torch
+    from kimodo.constraints import FullBodyConstraintSet
+
+    names = list(skeleton.bone_order_names)
+    parents = skeleton.bone_parents
+    idx, pos = [], []
+    for item in keyframes:
+        f = int(item.get("frame", -1))
+        if not 0 <= f < total_frames or f in idx:
+            continue
+        joints = item.get("joints") or {}
+        row = []
+        for n in names:
+            p, a = joints.get(n), n
+            while p is None and parents.get(a) is not None:  # nearest parent
+                a = parents[a]
+                p = joints.get(a)
+            if p is None:
+                raise ValueError(f"key pose at frame {f} has no '{n}' joint")
+            row.append([float(v) for v in p])
+        idx.append(f)
+        pos.append(row)
+    if not idx:
+        return []
+    order = sorted(range(len(idx)), key=lambda i: idx[i])
+    idx = [idx[i] for i in order]
+    pos = [pos[i] for i in order]
+    positions = torch.tensor(pos, dtype=torch.float32, device=device)
+    # global rotations are not used by full-body constraints; identity
+    rots = torch.eye(3, device=device).expand(len(idx), len(names), 3, 3).clone()
+    print(f"[kimodo-server] {len(idx)} key poses: frames {idx}", flush=True)
+    return [FullBodyConstraintSet(skeleton, torch.tensor(idx, device=device),
+                                  positions, rots)]
+
+
 def _generate(req):
     import torch
     from kimodo.exports.bvh import motion_to_bvh
@@ -181,12 +224,14 @@ def _generate(req):
         raise RuntimeError("This server only exports SOMA models to BVH "
                            f"(loaded skeleton: {skeleton.name})")
 
+    constraints = _keyframe_constraints(model.skeleton, req.get("keyframes") or [],
+                                        sum(frames), device)
     steps = int(req.get("diffusion_steps", 100))
     _prog.update(phase="encoding", t0=time.time(), steps=steps, step=0, first_step_t=0.0)
     out = model(
         texts,
         frames,
-        constraint_lst=[],
+        constraint_lst=constraints,
         num_denoising_steps=int(req.get("diffusion_steps", 100)),
         num_samples=n,
         multi_prompt=True,
@@ -239,6 +284,7 @@ class _Handler(BaseHTTPRequestHandler):
                 "device": _state["device"],
                 "busy": _gen_lock.locked(),
                 "foot_fix": _state["foot_fix"],
+                "features": ["keyframes"],
                 "phase": _progress()[0],
                 "progress": round(_progress()[1], 3),
             })
