@@ -46,7 +46,7 @@ Three objects make a tree:
 The N-panel shows one **Tree** section (`tree_object.draw_tree_panel`).
 Once a tree exists it is **tabbed**: Skeleton (root, Trunk Radius, Branch
 Start, taper curves, Advanced) | Wood (thickness, sides, smoothness,
-weld / flare, bark UV scale) | Twigs (count, shape, direction, material;
+weld / flare, bark UV scale) | Twigs (count, levels, shape, direction, material;
 selects the Wood, which holds them) | Leaves (volume + card settings) | LODs
 (levels, Generate, Validate). Only the current tab's settings are drawn.
 The tab is `props.tree_tab`; `arantools.tree_select_part` sets it and
@@ -182,8 +182,20 @@ rebuilds. Steps in `plan()`:
    `_direction_mix` (`_TwigDir`; Branch = parent tangent, outward);
    target / guides are shared with the leaves and then enter the WOOD
    signature. Leaves / Twigs show buttons sit on the Twigs and Leaves tabs:
-   Leaves = the object's eye (`tree_toggle_leaves`, LODs still use it),
-   Twigs = `leaf_connect`.
+   **Levels** (`leaf_twig_levels` 1-3, `_twig_level`): targets grouped
+   (~`Split` per parent, nearest random leader), a parent twig grows to
+   each group centre, children branch off the parent (from `Branch Off
+   From` to its tip) to the real targets; only the last level has
+   `tw["leaf"]` (Twigs First puts leaves on those).
+   **Visibility row** at the top of the Tree panel (`_visibility_row`,
+   `arantools.tree_toggle_part`): Skeleton / Trunk / Twigs / Leaves /
+   Volume, independent and viewport only. Trunk vs Twigs: the Wood gets a
+   FACE bool `is_twig`; with exactly one of them shown the Wood is hidden
+   and `<Tree>_WoodView` (same mesh data, child of the Wood, GN
+   `AranTools_WoodPartView` deletes the other part, not rendered) shows it,
+   so the Wood itself (leaves sampling, exports, LODs) stays whole. State
+   in `tree["arantools_show_trunk" / "_twigs"]`. `leaf_connect` is the
+   Twigs block's on/off (twigs in the geometry at all).
 **Method** `leaf_method`: VOLUME ("Cards First", above) or TWIGS ("Twigs
 First": groups = twig ends (UI: Twig Density / End Depth), twigs grown
 first, `Leaves per Twig` cards along each from `Start` to the tip, golden-

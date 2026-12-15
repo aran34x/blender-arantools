@@ -436,6 +436,9 @@ def _rebuild(tree, src, props, preview):
         g["connect"] = False
     _gen.write_mesh(wood.data, g)
     wood.update_tag()
+    if _woodview_of(tree) is not None or not (
+            part_shown(tree, 'TRUNK') and part_shown(tree, 'TWIGS')):
+        apply_wood_visibility(tree)
     vol = volume_of(tree)
     if vol is not None:
         lv = ensure_leaves_obj(tree)
@@ -481,6 +484,102 @@ def _remove_debug_obj(tree):
         bpy.data.objects.remove(o)
         if me.users == 0:
             bpy.data.meshes.remove(me)
+
+
+WOODVIEW_OF_KEY = "arantools_woodview_of"
+WOODVIEW_GROUP = "AranTools_WoodPartView"
+
+
+def _woodview_of(tree):
+    wood = wood_of(tree)
+    for o in (wood.children if wood is not None else ()):
+        if o.get(WOODVIEW_OF_KEY) == tree:
+            return o
+    return None
+
+
+def _remove_woodview(tree):
+    o = _woodview_of(tree)
+    if o is not None:
+        bpy.data.objects.remove(o)
+
+
+def _woodview_group():
+    """Keeps the faces whose is_twig equals Keep Twigs."""
+    ng = bpy.data.node_groups.get(WOODVIEW_GROUP)
+    if ng is not None:
+        return ng
+    ng, gi, go = _gen._group_io(WOODVIEW_GROUP)
+    ng.interface.new_socket("Keep Twigs", in_out='INPUT',
+                            socket_type='NodeSocketBool')
+    na = ng.nodes.new('GeometryNodeInputNamedAttribute')
+    na.data_type = 'BOOLEAN'
+    na.inputs["Name"].default_value = _gen.IS_TWIG_ATTR
+    xor = ng.nodes.new('FunctionNodeBooleanMath')
+    xor.operation = 'XOR'
+    dele = ng.nodes.new('GeometryNodeDeleteGeometry')
+    dele.domain = 'FACE'
+    lk = ng.links.new
+    lk(na.outputs["Attribute"], xor.inputs[0])
+    lk(gi.outputs["Keep Twigs"], xor.inputs[1])
+    lk(gi.outputs["Geometry"], dele.inputs["Geometry"])
+    lk(xor.outputs[0], dele.inputs["Selection"])
+    lk(dele.outputs["Geometry"], go.inputs["Geometry"])
+    return ng
+
+
+def part_shown(tree, part):
+    """Viewport visibility of a tree part (the top Show row)."""
+    if part == 'SKELETON':
+        return not _hidden(tree)
+    if part == 'LEAVES':
+        lv = leaves_obj_of(tree)
+        return lv is not None and not _hidden(lv)
+    if part == 'VOLUME':
+        return volume_of(tree) is not None and volume_shown(tree)
+    if wood_of(tree) is None:
+        return False
+    return bool(tree.get(f"arantools_show_{part.lower()}", True))
+
+
+def apply_wood_visibility(tree):
+    """Trunk / Twigs shown independently. Both or neither: the Wood's own
+    eye. One of them: the Wood is hidden and `<Tree>_WoodView` (same mesh
+    data, faces of the other part deleted, not rendered) shows it. The Wood
+    itself is never modified, so the leaves' sampling and exports stay
+    whole."""
+    wood = wood_of(tree)
+    if wood is None:
+        return
+    trunk = part_shown(tree, 'TRUNK')
+    twigs = part_shown(tree, 'TWIGS')
+    view = _woodview_of(tree)
+    try:
+        if trunk == twigs:
+            if view is not None:
+                _remove_woodview(tree)
+            wood.hide_set(not trunk)
+            return
+        wood.hide_set(True)
+    except RuntimeError:
+        return
+    if view is None:
+        view = bpy.data.objects.new(f"{tree.name}_WoodView", wood.data)
+        for c in wood.users_collection:
+            c.objects.link(view)
+        view.parent = wood
+        view.matrix_parent_inverse.identity()
+        view[WOODVIEW_OF_KEY] = tree
+        view.hide_render = True
+        view.hide_select = True
+        mod = view.modifiers.new("Part View", 'NODES')
+        mod.node_group = _woodview_group()
+    elif view.data != wood.data:
+        view.data = wood.data
+    mod = view.modifiers.get("Part View")
+    if mod is not None:
+        set_mod_input(mod, "Keep Twigs", twigs)
+    view.update_tag()
 
 
 def _write_leaf_outputs(tree, lv, res, lcfg):
@@ -1036,23 +1135,60 @@ a wireframe and is filled with leaf cards in its shape"""
         return {'FINISHED'}
 
 
-class ARANTOOLS_OT_TreeToggleLeaves(Operator):
-    bl_idname = "arantools.tree_toggle_leaves"
-    bl_label = "Show / Hide Leaves"
-    bl_description = ("Show or hide the leaves in the viewport (they are "
-                      "still generated, rendered and used for LODs)")
+class ARANTOOLS_OT_TreeTogglePart(Operator):
+    bl_idname = "arantools.tree_toggle_part"
+    bl_label = "Show / Hide Tree Part"
     bl_options = {'REGISTER', 'UNDO'}
+
+    part: bpy.props.EnumProperty(items=(
+        ('SKELETON', "Skeleton", ""), ('TRUNK', "Trunk", ""),
+        ('TWIGS', "Twigs", ""), ('LEAVES', "Leaves", ""),
+        ('VOLUME', "Volume", "")))
+
+    @classmethod
+    def description(cls, context, properties):
+        return {
+            'SKELETON': "Show or hide the skeleton (stick figure)",
+            'TRUNK': "Show or hide the trunk and branches (the twigs stay "
+                     "as they are). Viewport only",
+            'TWIGS': "Show or hide the twigs (the trunk stays as it is). "
+                     "Viewport only: they're still exported and in LODs",
+            'LEAVES': "Show or hide the leaves. Viewport only: they're "
+                      "still rendered and in LODs",
+            'VOLUME': "Show or hide the leaf volume's wireframe (edit it "
+                      "while shown, the leaves follow live)",
+        }[properties.part]
+
+    @classmethod
+    def poll(cls, context):
+        return tree_of(context.active_object) is not None
 
     def execute(self, context):
         tree = tree_of(context.active_object)
-        lv = leaves_obj_of(tree) if tree is not None else None
-        if lv is None:
-            self.report({'WARNING'}, "This tree has no leaves")
-            return {'CANCELLED'}
+        part = self.part
         try:
-            lv.hide_set(not lv.hide_get())
+            if part == 'SKELETON':
+                tree.hide_set(not tree.hide_get())
+            elif part == 'LEAVES':
+                lv = leaves_obj_of(tree)
+                if lv is None:
+                    self.report({'WARNING'}, "This tree has no leaves")
+                    return {'CANCELLED'}
+                lv.hide_set(not lv.hide_get())
+            elif part == 'VOLUME':
+                if volume_of(tree) is None:
+                    self.report({'WARNING'}, "Pick a leaf volume first")
+                    return {'CANCELLED'}
+                return bpy.ops.arantools.tree_toggle_volume()
+            else:
+                if wood_of(tree) is None:
+                    self.report({'WARNING'}, "Recalculate the tree first")
+                    return {'CANCELLED'}
+                key = f"arantools_show_{part.lower()}"
+                tree[key] = not part_shown(tree, part)
+                apply_wood_visibility(tree)
         except RuntimeError:
-            self.report({'WARNING'}, "The leaves aren't in this view layer")
+            self.report({'WARNING'}, "That part isn't in this view layer")
             return {'CANCELLED'}
         return {'FINISHED'}
 
@@ -1096,6 +1232,17 @@ class ARANTOOLS_OT_TreeSelectPart(Operator):
             return {'FINISHED'}
         for o in context.selected_objects:
             o.select_set(False)
+        if target is wood_of(tree):
+            if _woodview_of(tree) is not None:
+                # One part hidden on purpose: select the wood, keep the view.
+                try:
+                    target.select_set(True)
+                except RuntimeError:
+                    pass
+                context.view_layer.objects.active = target
+                return {'FINISHED'}
+            tree["arantools_show_trunk"] = True
+            tree["arantools_show_twigs"] = True
         target.hide_set(False)
         target.select_set(True)
         context.view_layer.objects.active = target
@@ -1302,6 +1449,7 @@ skeleton, its attributes and the leaves mesh are kept"""
         tree = tree_of(context.active_object)
         wood = tree.arantools_tree_wood
         if wood is not None:
+            _remove_woodview(tree)
             mesh = wood.data
             bpy.data.objects.remove(wood)
             if mesh.users == 0:
@@ -1567,18 +1715,25 @@ def _leaf_debug_body(box, props):
         box.label(text="Pick a step to see it as a wire overlay.")
 
 
-def _leaf_presence_row(layout, tree, props):
-    """Show / hide buttons: Leaves (the leaves object) and Twigs (twigs
-    in the wood)."""
+VIS_PARTS = (('SKELETON', "Skeleton"), ('TRUNK', "Trunk"),
+             ('TWIGS', "Twigs"), ('LEAVES', "Leaves"), ('VOLUME', "Volume"))
+
+
+def _visibility_row(layout, tree):
+    """One eye button per part, independent (top of the Tree panel)."""
     row = layout.row(align=True)
-    lv = leaves_obj_of(tree)
-    shown = lv is not None and not _hidden(lv)
-    sub = row.row(align=True)
-    sub.enabled = lv is not None
-    sub.operator("arantools.tree_toggle_leaves", text="Leaves",
-                 icon='HIDE_OFF' if shown else 'HIDE_ON', depress=shown)
-    row.prop(props, "leaf_connect", text="Twigs", toggle=True,
-             icon='HIDE_OFF' if props.leaf_connect else 'HIDE_ON')
+    for part, label in VIS_PARTS:
+        shown = part_shown(tree, part)
+        sub = row.row(align=True)
+        if part == 'VOLUME':
+            sub.enabled = volume_of(tree) is not None
+        elif part == 'LEAVES':
+            sub.enabled = leaves_obj_of(tree) is not None
+        elif part in ('TRUNK', 'TWIGS'):
+            sub.enabled = wood_of(tree) is not None
+        sub.operator("arantools.tree_toggle_part", text=label,
+                     icon='HIDE_OFF' if shown else 'HIDE_ON',
+                     depress=shown).part = part
 
 
 def _hidden(obj):
@@ -1737,6 +1892,13 @@ def _twig_count(tb, props):
     r = tb.row(align=True)
     r.prop(props, "leaf_attach_min")
     r.prop(props, "leaf_attach_max")
+    tb.label(text="Branching")
+    col = tb.column(align=True)
+    col.prop(props, "leaf_twig_levels")
+    sub = col.column(align=True)
+    sub.active = props.leaf_twig_levels > 1
+    sub.prop(props, "leaf_twig_split")
+    sub.prop(props, "leaf_twig_branch_from")
 
 
 def _twig_shape(tb, props):
@@ -1791,7 +1953,6 @@ def _leaf_twigs(tb, props, switch=True):
 def _draw_twigs_stack(layout, tree, props):
     """The Twigs tab: on/off, count, shape, direction, material."""
     stack = layout.column()
-    _leaf_presence_row(stack, tree, props)
     stack.row(align=True).prop(props, "leaf_method", expand=True)
     if volume_of(tree) is None:
         stack.label(text="Twigs grow into the leaf volume: pick one in the "
@@ -1800,7 +1961,8 @@ def _draw_twigs_stack(layout, tree, props):
     first = props.leaf_method == 'TWIGS'
     on = first or props.leaf_connect
     _h, b = _stack_block(stack, props, "ui_leaf_twigs", "Twigs",
-                         'OUTLINER_OB_CURVES')
+                         'OUTLINER_OB_CURVES',
+                         enable=None if first else (props, "leaf_connect"))
     if b is not None:
         _twig_count(b, props)
     _h, b = _stack_block(stack, props, "ui_twig_shape", "Shape",
@@ -1851,7 +2013,6 @@ def _draw_leaves_box(layout, tree, props):
                     icon='INFO')
     if not has_vol:
         return
-    _leaf_presence_row(stack, tree, props)
 
     first = props.leaf_method == 'TWIGS'
 
@@ -1960,7 +2121,8 @@ def draw_tree_panel(layout, context):
                         text="New Tree Skeleton", icon='ADD')
         return
 
-    # ── Tree: tabs ───────────────────────────────────────────────────────
+    # ── Tree: show / hide each part, then tabs ───────────────────────────
+    _visibility_row(layout, tree)
     _draw_tabs(layout, props)
     tab = props.tree_tab
     missing = _draw_missing(layout, tree)
@@ -2094,6 +2256,7 @@ def _draw_missing(layout, tree):
 
 
 def _card_main(layout, tree, props, context):
+    _visibility_row(layout, tree)
     _draw_tabs(layout, props)
     missing = _draw_missing(layout, tree)
     if not missing:
@@ -2237,7 +2400,7 @@ classes = [
     ARANTOOLS_OT_TreeLeafReseed,
     ARANTOOLS_OT_TreeToggleVolume,
     ARANTOOLS_OT_TreeDrawGuides,
-    ARANTOOLS_OT_TreeToggleLeaves,
+    ARANTOOLS_OT_TreeTogglePart,
     ARANTOOLS_OT_TreeRemove,
     ARANTOOLS_OT_TreeRebuildAllGroups,
     ARANTOOLS_OT_TreeSetRootHere,

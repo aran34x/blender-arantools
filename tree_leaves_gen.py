@@ -161,6 +161,9 @@ class LeafSettings:
         "twig_dir_up": ("leaf_twig_dir_up", 0.0),
         "twig_dir_point": ("leaf_twig_dir_point", 0.0),
         "twig_dir_curves": ("leaf_twig_dir_curves", 0.0),
+        "twig_levels": ("leaf_twig_levels", 1),
+        "twig_split": ("leaf_twig_split", 3),
+        "twig_branch_from": ("leaf_twig_branch_from", 0.3),
     }
 
     def __init__(self, props, **over):
@@ -705,7 +708,9 @@ def _plan_cards(cfg, unit, vol, vtotal, clumps, gsegs=None, twigs=None,
     twig_mode = cfg.method == 'TWIGS'
     twig_t = None
     if twig_mode:
-        placed = _place_on_twigs(cfg, unit, crng, twigs)
+        placed = _place_on_twigs(cfg, unit, crng,
+                                 [tw for tw in (twigs or ())
+                                  if tw.get("leaf", True)])
         if placed is None:
             return empty
         pos, R, sample, nrm, soft_center, twig_t = placed
@@ -830,6 +835,11 @@ def _plan_cards(cfg, unit, vol, vtotal, clumps, gsegs=None, twigs=None,
             "sample": sample, "dir": nrm, "size": s}
 
 
+def _vec(p):
+    from mathutils import Vector
+    return p.copy() if isinstance(p, Vector) else Vector(tuple(p))
+
+
 class _TwigDir:
     """The twig Direction weights, shaped like the leaf ones for
     _direction_mix (Branch = the parent branch's tangent)."""
@@ -849,9 +859,65 @@ class _TwigDir:
 
 
 def _plan_twigs(cfg, unit, segs, trunk_r, centers, trng, gsegs=None):
+    """Twigs from the branches to `centers`. Levels > 1: the targets are
+    grouped (`Split` per parent), a parent twig grows to each group's
+    centre, and the children branch off their parent toward the real
+    targets (recursively). Only the last level carries leaves
+    (tw["leaf"])."""
     lo, hi = cfg.attach_min * trunk_r, cfg.attach_max * trunk_r
     allowed = [s for s in segs
                if max(s[4], s[5]) >= lo and min(s[4], s[5]) <= hi] or segs
+    levels = max(1, min(4, int(getattr(cfg, "twig_levels", 1))))
+    twigs = _twig_level(cfg, unit, allowed, centers, trng, gsegs, levels)
+    return twigs
+
+
+def _twig_level(cfg, unit, allowed, centers, trng, gsegs, level):
+    if level <= 1 or len(centers) < 2:
+        out = _grow_twigs(cfg, unit, allowed, centers, trng, gsegs)
+        for tw in out:
+            tw["leaf"] = True
+        return out
+    split = max(2, int(getattr(cfg, "twig_split", 3)))
+    n = len(centers)
+    m = max(1, int(math.ceil(n / split)))
+    lead = centers[trng.choice(n, m, replace=False)]
+    d = np.sum((centers[:, None, :] - lead[None]) ** 2, axis=2)
+    grp = np.argmin(d, axis=1)
+    used = np.unique(grp)
+    cent = np.array([centers[grp == g].mean(axis=0) for g in used])
+    parents = _twig_level(cfg, unit, allowed, cent, trng, gsegs, level - 1)
+    # The parents of this level are the deepest twigs grown to `cent`.
+    by_ci = {tw["ci"]: tw for tw in parents if tw.get("leaf")}
+    lo_t = max(0.0, min(0.95, getattr(cfg, "twig_branch_from", 0.3)))
+    kids = []
+    for gi, g in enumerate(used):
+        par = by_ci.get(gi)
+        tgt = centers[grp == g]
+        if par is None:
+            continue
+        par["leaf"] = False
+        pts = [p for p, _r, _t in par["path"]]
+        rs = [r for _p, r, _t in par["path"]]
+        ts = [t for _p, _r, t in par["path"]]
+        sub = [(par["parent_id"], par["depth"], pts[i], pts[i + 1],
+                rs[i], rs[i + 1])
+               for i in range(len(pts) - 1)
+               if ts[i + 1] >= lo_t and ts[i] <= 0.95] or \
+            [(par["parent_id"], par["depth"], pts[-2], pts[-1], rs[-2],
+              rs[-1])]
+        got = _grow_twigs(cfg, unit, sub, tgt, trng, gsegs,
+                          r_scale=par["radius"] / max(
+                              1e-9, cfg.twig_radius * unit) * 0.7)
+        idx = np.nonzero(grp == g)[0]
+        for tw in got:
+            tw["leaf"] = True
+            tw["ci"] = int(idx[tw["ci"]])    # index into `centers`
+        kids.extend(got)
+    return parents + kids
+
+
+def _grow_twigs(cfg, unit, allowed, centers, trng, gsegs=None, r_scale=1.0):
     A = np.array([tuple(s[2]) for s in allowed], dtype=float)
     B = np.array([tuple(s[3]) for s in allowed], dtype=float)
     RA = np.array([s[4] for s in allowed], dtype=float)
@@ -878,8 +944,8 @@ def _plan_twigs(cfg, unit, segs, trunk_r, centers, trng, gsegs=None):
     r_mul = 1.0 - cfg.twig_r_rand * trng.random(n)
     len_mul = cfg.twig_length * (1.0 - cfg.twig_len_rand * trng.random(n))
     twigs = []
-    twig_r = cfg.twig_radius * unit
-    wiggle = cfg.twig_wiggle * unit
+    twig_r = cfg.twig_radius * unit * r_scale
+    wiggle = cfg.twig_wiggle * unit * min(1.0, r_scale)
     nseg = max(2, int(cfg.twig_segments))
     waves = max(1, int(cfg.twig_waves))
     tip = max(0.0, min(1.0, cfg.twig_tip))
@@ -932,8 +998,8 @@ def _plan_twigs(cfg, unit, segs, trunk_r, centers, trng, gsegs=None):
                  + rad * (L * cfg.twig_out * 6.75 * t * (1 - t) ** 2))
             path.append((Vector(p), r0 * (_taper(t) * (1 - tip) + tip), t))
         twigs.append({"parent_id": bid, "depth": depth + 1, "path": path,
-                      "radius": r0, "seg_a": a, "seg_b": b,
-                      "parent_r": float(pr)})
+                      "radius": r0, "seg_a": _vec(a), "seg_b": _vec(b),
+                      "parent_r": float(pr), "ci": ci})
     return twigs
 
 
