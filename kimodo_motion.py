@@ -184,17 +184,11 @@ class ARANTOOLS_PG_KimodoPrefs(PropertyGroup):
         description="Where the Llama 3 text encoder runs (TEXT_ENCODER_DEVICE)")
 
 
-PROMPT_TEXT = "Kimodo Prompt"
-DEFAULT_PROMPT = "A person walks forward and waves with the right hand."
-
-
 class ARANTOOLS_PG_Kimodo(PropertyGroup):
-    # The prompt lives in a Text datablock (a real multi-line editor);
-    # this is only the starting text / the fallback for old files.
-    prompt: StringProperty(name="Prompt", default=DEFAULT_PROMPT)
-    prompt_text: PointerProperty(
-        type=bpy.types.Text, name="Prompt Text",
-        description="The text the prompt is written in")
+    prompt: StringProperty(
+        name="Prompt", default="A person walks forward and waves with the right hand.",
+        description="What the character should do. Several sentences (split on '.') "
+                    "play one after another; the timeline length is shared by them")
     duration: StringProperty(
         name="Seconds", default="5",
         description="How long the first line lasts, in seconds")
@@ -792,10 +786,8 @@ def timeline_seconds(scene):
 
 
 def prompt_lines(st):
-    """Each non-empty line of the prompt text is one part of the motion."""
-    txt = st.prompt_text
-    raw = txt.as_string().splitlines() if txt is not None else [st.prompt]
-    return [t for t in (_clean_line(l) for l in raw) if t]
+    """Each sentence of the prompt is one part of the motion."""
+    return [t for t in (_clean_line(l) for l in st.prompt.split(".")) if t]
 
 
 def prompt_and_duration(st, scene=None):
@@ -808,80 +800,6 @@ def prompt_and_duration(st, scene=None):
     total = timeline_seconds(scene)[0]
     each = total / len(lines)
     return " ".join(lines), " ".join(f"{each:.3f}" for _t in lines)
-
-
-def ensure_prompt_text(st):
-    """The prompt's Text datablock, created on first use (never in draw)."""
-    txt = st.prompt_text
-    if txt is None:
-        txt = bpy.data.texts.get(PROMPT_TEXT) or bpy.data.texts.new(PROMPT_TEXT)
-        if not txt.as_string().strip():
-            txt.from_string((st.prompt or DEFAULT_PROMPT) + "\n")
-        st.prompt_text = txt
-    return txt
-
-
-def _prompt_area(txt):
-    for win in bpy.context.window_manager.windows:
-        for area in win.screen.areas:
-            if area.type == 'TEXT_EDITOR' and area.spaces.active.text == txt:
-                return win, area
-    return None, None
-
-
-def _setup_text_space(area, txt):
-    space = area.spaces.active
-    space.text = txt
-    space.show_word_wrap = True
-    space.show_line_numbers = False
-    space.show_syntax_highlight = False
-    try:
-        space.font_size = 16
-    except Exception:
-        pass
-    space.top = 0
-
-
-class ARANTOOLS_OT_KimodoEditPrompt(Operator):
-    """Open a window to write the prompt in: a real multi-line text box. Each line is one part of the motion, played in order"""
-    bl_idname = "arantools.kimodo_edit_prompt"
-    bl_label = "Write Prompt"
-
-    def execute(self, context):
-        txt = ensure_prompt_text(context.scene.arantools_kimodo)
-        win, area = _prompt_area(txt)
-        if area is not None:
-            self.report({'INFO'}, "The prompt window is already open")
-            return {'FINISHED'}
-        before = set(context.window_manager.windows[:])
-        src = context.area
-        opened = False
-        # a new window holding only one area (a copy of this one), which
-        # then becomes the text editor
-        if src is not None:
-            try:
-                with context.temp_override(window=context.window, area=src,
-                                           region=next((r for r in src.regions
-                                                        if r.type == 'WINDOW'), None)):
-                    bpy.ops.screen.area_dupli('INVOKE_DEFAULT')
-                opened = True
-            except Exception:
-                opened = False
-        if not opened:
-            try:
-                bpy.ops.wm.window_new()
-            except Exception as ex:
-                self.report({'ERROR'}, f"Could not open a window: {ex}")
-                return {'CANCELLED'}
-        new = [w for w in context.window_manager.windows if w not in before]
-        if not new:
-            self.report({'ERROR'}, "Could not open a window")
-            return {'CANCELLED'}
-        win = new[-1]
-        area = max(win.screen.areas, key=lambda a: a.width * a.height)
-        area.type = 'TEXT_EDITOR'
-        _setup_text_space(area, txt)
-        return {'FINISHED'}
 
 
 class ARANTOOLS_OT_KimodoGenerate(Operator):
@@ -901,7 +819,7 @@ class ARANTOOLS_OT_KimodoGenerate(Operator):
         p = prefs(context)
         prompt, duration = prompt_and_duration(st, context.scene)
         if not prompt:
-            self.report({'ERROR'}, "Write a prompt first (Write Prompt button)")
+            self.report({'ERROR'}, "Type a prompt first")
             return {'CANCELLED'}
         payload = {
             "prompt": prompt,
@@ -1324,11 +1242,7 @@ def draw_inline(layout, context):
     elif not is_arp_rig(tgt):
         col.label(text=f"{tgt.name} is not an Auto-Rig Pro rig", icon='ERROR')
 
-    # The prompt is written in its own window (Blender's text editor): a
-    # panel can't hold a multi-line text box.
-    row = layout.row()
-    row.scale_y = 1.3
-    row.operator(ARANTOOLS_OT_KimodoEditPrompt.bl_idname, icon='TEXT')
+    layout.prop(st, "prompt", text="")
     n = len(prompt_lines(st))
     secs, frames, fps = timeline_seconds(context.scene)
     if n == 0:
@@ -1337,7 +1251,7 @@ def draw_inline(layout, context):
         layout.label(text=f"Length: {secs:.1f} s ({frames} frames at {fps:g} fps, "
                           "from the timeline)", icon='TIME')
     else:
-        layout.label(text=f"{n} lines, {secs / n:.1f} s each ({secs:.1f} s from the "
+        layout.label(text=f"{n} sentences, {secs / n:.1f} s each ({secs:.1f} s from the "
                           "timeline)", icon='TIME')
     row = layout.row(align=True)
     row.prop(st, "num_samples")
@@ -1397,7 +1311,6 @@ def draw_inline(layout, context):
 classes = [
     ARANTOOLS_PG_KimodoPrefs,
     ARANTOOLS_PG_Kimodo,
-    ARANTOOLS_OT_KimodoEditPrompt,
     ARANTOOLS_OT_KimodoGenerate,
     ARANTOOLS_OT_KimodoRetargetFile,
     ARANTOOLS_OT_KimodoStartServer,

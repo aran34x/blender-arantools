@@ -56,11 +56,8 @@ Steps 1 to 5 above run while you wait for the approval.
 ## Use
 
 1. Pick the Auto-Rig Pro armature in **Rig** (or make it active).
-2. **Write Prompt** opens a window with a multi-line text box (Blender's
-   text editor). Write what the character should do, e.g.
-   `A person jogs forward, stops and looks around.` Each line is one part
-   of the motion, played in order. The text is saved in the .blend
-   (Text "Kimodo Prompt"); close the window whenever you like.
+2. Type a prompt, e.g. `A person jogs forward, stops and looks around.`
+   Several sentences play one after another.
 3. The length comes from the scene's frame range, shared evenly by the
    lines.
 4. **Generate Motion**. If Kimodo isn't running it starts by itself in the
