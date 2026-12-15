@@ -68,6 +68,7 @@ class GenSettings:
         self.normal_blend = getattr(p, "wood_normal_blend", 0.85)
         self.connect = getattr(p, "wood_connect", True)
         self.weld_smooth = getattr(p, "wood_weld_smooth", 3)
+        self.twig_mat_below = getattr(p, "wood_twig_material_below", 0.0)
         self.prune = 0.0          # fraction of trunk radius (LODs)
         for k, v in over.items():
             setattr(self, k, v)
@@ -558,6 +559,7 @@ def generate(skel_obj, root_index, cfg, twigs=None):
         "face_branch": f_kind,
         "connect": cfg.connect,
         "weld_smooth": cfg.weld_smooth,
+        "twig_mat_below": cfg.twig_mat_below,
         "weld_rings": max(2, int(cfg.weld_segments)),
     }
 
@@ -650,13 +652,54 @@ def write_mesh(mesh, g):
         if ta is not None:
             mesh.attributes.remove(ta)
         if joined:
+            assign_material_indices(mesh, g)
             mesh.update()
             return
     if g.get("normals") and len(g["normals"]) == len(mesh.vertices):
         # Radial tube normals + weld blending (see generate()).
         mesh.normals_split_custom_set_from_vertices(
             [tuple(n) for n in g["normals"]])
+    assign_material_indices(mesh, g)
     mesh.update()
+
+
+def assign_material_indices(mesh, g):
+    """Material slot 0 = trunk / branches, 1 = twigs: the leaf twigs and
+    skeleton branches thinner at their base than twig_mat_below × the
+    trunk radius."""
+    nf = len(mesh.polygons)
+    if nf == 0:
+        return
+    pt = g["point"]
+    n_sk = g.get("n_skeleton_branches", 1 << 30)
+    small = set()
+    frac = g.get("twig_mat_below", 0.0)
+    if frac > 0 and pt["radius"]:
+        rmax = {}
+        for b, r in zip(pt["branch_id"], pt["radius"]):
+            if r > rmax.get(b, -1.0):
+                rmax[b] = r
+        trunk = max(rmax.values())
+        small = {b for b, r in rmax.items() if r < frac * trunk}
+    fa = mesh.attributes.get("branch_id_face")
+    if fa is None or fa.domain != 'FACE':
+        fa = mesh.attributes.get("branch_id")
+    if fa is not None and fa.domain == 'FACE':
+        fb = [0] * nf
+        fa.data.foreach_get("value", fb)
+    else:
+        pa = mesh.attributes.get("branch_id")
+        if pa is None or pa.domain != 'POINT':
+            return
+        pb = [0] * len(mesh.vertices)
+        pa.data.foreach_get("value", pb)
+        ls = [0] * nf
+        mesh.polygons.foreach_get("loop_start", ls)
+        lv = [0] * len(mesh.loops)
+        mesh.loops.foreach_get("vertex_index", lv)
+        fb = [pb[lv[i]] for i in ls]
+    mesh.polygons.foreach_set(
+        "material_index", [1 if (b >= n_sk or b in small) else 0 for b in fb])
 
 
 # ============================================================================

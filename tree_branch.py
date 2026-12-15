@@ -19,6 +19,7 @@ A downstream geometry node setup then reads those attributes to sweep
 real bark geometry along the skeleton.
 """
 
+import math
 import bpy
 import bmesh
 from mathutils import Vector
@@ -385,19 +386,47 @@ class ARANTOOLS_TreeBranch_Props(bpy.types.PropertyGroup):
     )
     # ── Leaves (tree_leaves_gen; sizes are for a 10 m tree, Fit to Tree) ──
     leaf_debug: bpy.props.EnumProperty(
-        name="Show", description="Show one step of the leaf generator "
-        "instead of the final cards",
-        items=(('FINAL', "Final Cards", "The finished leaf cards"),
-               ('CLUMP_POINTS', "1 Clump Points", "Where clumps sit on the "
-                "volume: normal tick + line to the offset clump centre"),
+        name="Debug", description="Show one step of the leaf generator as "
+        "a wireframe overlay on top of the real leaves",
+        items=(('FINAL', "Off", "No debug overlay"),
+               ('CLUMP_POINTS', "1 Clump Points", "A diamond at every clump "
+                "centre"),
                ('CLUMPS', "2 Clumps", "The hemisphere clumps"),
-               ('CARD_POINTS', "3 Card Points", "Clumps + where each card "
-                "is placed (tick along the normal)"),
+               ('CARD_POINTS', "3 Card Points", "Clumps + a diamond where "
+                "each card is placed"),
                ('CARDS_FLAT', "4 Cards (flat normals)", "Cards without the "
                 "smoothed hemisphere normals"),
                ('NORMALS', "5 Normals", "Cards + a tick along every "
                 "smoothed normal")),
         default='FINAL')
+    leaf_method: bpy.props.EnumProperty(
+        name="Method", description="How the leaves are placed",
+        items=(('VOLUME', "Cards First", "Cards scattered on (and in) the "
+                "leaf volume or its clumps; twigs are optional connectors"),
+               ('TWIGS', "Twigs First", "Grow twigs from the branches into "
+                "the volume first, then put the leaves along each twig")),
+        default='VOLUME')
+    leaf_twig_seed: bpy.props.IntProperty(
+        name="Seed", description="Which spots get a twig and how the twigs "
+        "wiggle", default=7)
+    leaf_twig_amount: bpy.props.FloatProperty(
+        name="Amount", description="Share of the clump spots that get a "
+        "twig (1 = every one)", default=1.0, min=0.0, max=1.0,
+        subtype='FACTOR')
+    leaf_twig_leaves: bpy.props.IntProperty(
+        name="Leaves per Twig", default=12, min=1, soft_max=60)
+    leaf_twig_start: bpy.props.FloatProperty(
+        name="Start", description="Leaves start this far along the twig "
+        "(0 = at the branch, 1 = only at the tip)", default=0.35, min=0.0,
+        max=0.99, subtype='FACTOR')
+    leaf_twig_leaf_angle: bpy.props.FloatProperty(
+        name="Angle", description="Angle between a leaf and its twig",
+        default=0.7, min=0.0, max=math.pi / 2, subtype='ANGLE')
+    wood_twig_material_below: bpy.props.FloatProperty(
+        name="Small Branches", description="Skeleton branches thinner than "
+        "this (fraction of the trunk radius) also get the Twigs material. "
+        "0 = only the generated leaf twigs", default=0.0, min=0.0, max=1.0,
+        subtype='FACTOR')
     leaf_style: bpy.props.EnumProperty(
         name="Leaf Style", description="What one leaf looks like",
         items=(('CLUMPS', "Clumps (blob)", "Round clumps covered in "

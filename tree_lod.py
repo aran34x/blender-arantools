@@ -261,10 +261,6 @@ along the chosen axis"""
 
         res, _lc = _to.plan_leaves(tree, props, root)
         twigs = res["twigs"] if res else None
-        if props.leaf_debug != 'FINAL' and res is not None:
-            self.report({'ERROR'}, "Leaves are in a debug view: set "
-                        "Leaves → Show to 'Final Cards' first.")
-            return {'CANCELLED'}
         coll = _lod_collection(tree)
         leaves_mod = (_to.find_group_mod(leaves, _uv.GEONODE_LEAVES_NAME)
                       if leaves else None)

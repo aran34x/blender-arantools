@@ -149,10 +149,24 @@ rebuilds. Steps in `plan()`:
    Guides** makes `<Tree>_LeafGuides` (3D Curve) and enters Edit Mode with
    the Draw tool; the watcher syncs an edited guide curve
    (`update_from_editmode`) and treats guides as card-only (no wood build).
-4. Twigs (one per group) from the nearest skeleton point whose radius is
-   in [Attach Min, Attach Max]·trunk radius to the group CENTRE.
-`leaf_debug` writes one step instead of the cards. LOD generation refuses
-while a debug view is on. Cards carry FACE `card_id` (a crossed card / a
+4. Twigs (one per group × `Amount`, own `Seed`) from the nearest skeleton
+   point whose radius is in [Attach Min, Attach Max]·trunk radius to the
+   group CENTRE. Planned BEFORE the cards.
+**Method** `leaf_method`: VOLUME ("Cards First", above) or TWIGS ("Twigs
+First": groups = twig ends (UI: Twig Density / End Depth), twigs grown
+first, `Leaves per Twig` cards along each from `Start` to the tip, golden-
+angle spiral, `Angle` off the twig, blade in the twig/side plane facing up,
+pivot at base; soft normal = the twig's group sphere; then guides). The
+panel order and labels change with the method. Twigs are computed even
+with Twigs to Clumps off in TWIGS (then they're only kept out of the wood).
+**Materials**: `obj.arantools_mat_trunk / _twigs / _leaves` on the tree;
+wood slot 0 trunk, slot 1 twigs (`assign_material_indices`: leaf twigs +
+branches thinner than `wood_twig_material_below` × trunk). Clearing slots
+resets face indices, so `apply_materials` restores them.
+**Debug** views go to `<Tree>_LeafDebug` (wire overlay, in front, not
+rendered, `["arantools_leafdebug_of"]`); the leaves always stay final.
+**Volume signature** hashes the EVALUATED volume (modifiers count).
+Cards carry FACE `card_id` (a crossed card / a
 spray is one id; LOD Remove groups by it) and POINT `Leaf`.
 
 **Speed**: settings in `CARD_ONLY_PROPS` don't touch the wood; the

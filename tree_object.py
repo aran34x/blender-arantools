@@ -28,6 +28,7 @@ import time
 
 import bmesh
 import bpy
+import numpy as np
 from bpy.types import Operator
 
 from . import tree_branch as _tb
@@ -232,7 +233,7 @@ def tree_of(obj):
     if is_tree(obj):
         return obj
     for key in (WOOD_OF_KEY, _lg.VOLUME_OF_KEY, _lg.LEAVES_OF_KEY,
-                GUIDES_OF_KEY):
+                GUIDES_OF_KEY, LEAFDEBUG_OF_KEY):
         sk = obj.get(key)
         if is_tree(sk):
             return sk
@@ -374,7 +375,7 @@ def plan_leaves(tree, props, root, depsgraph=None, **over):
     dg = depsgraph or bpy.context.evaluated_depsgraph_get()
     cfg = _lg.LeafSettings(props, **over)
     segs = (_gen.skeleton_segments(tree, root, props.wood_thickness)
-            if cfg.connect else [])
+            if cfg.connect or cfg.method == 'TWIGS' else [])
     rad = tree.data.attributes.get("radius")
     trunk_r = (rad.data[root].value * props.wood_thickness
                if rad is not None and root < len(rad.data) else 1.0)
@@ -434,7 +435,7 @@ def _rebuild(tree, src, props, preview):
     vol = volume_of(tree)
     if vol is not None:
         lv = ensure_leaves_obj(tree)
-        _lg.write_leaves(lv.data, res, lcfg)
+        _write_leaf_outputs(tree, lv, res, lcfg)
         lv["arantools_clumps"] = res["n_clumps"]
         lv["arantools_cards"] = res["n_cards"]
         lv["arantools_twigs"] = len(twigs)
@@ -453,7 +454,87 @@ def _rebuild(tree, src, props, preview):
                 f"{len(twigs)} twigs.")
     elif leaves_obj_of(tree) is not None:
         hook_leaves(tree, leaves_obj_of(tree))
+    if vol is None:
+        _remove_debug_obj(tree)
+    apply_materials(tree)
     return msg, note
+
+
+LEAFDEBUG_OF_KEY = "arantools_leafdebug_of"
+
+
+def _debug_obj_of(tree):
+    for o in tree.children:
+        if o.get(LEAFDEBUG_OF_KEY) == tree:
+            return o
+    return None
+
+
+def _remove_debug_obj(tree):
+    o = _debug_obj_of(tree)
+    if o is not None:
+        me = o.data
+        bpy.data.objects.remove(o)
+        if me.users == 0:
+            bpy.data.meshes.remove(me)
+
+
+def _write_leaf_outputs(tree, lv, res, lcfg):
+    """Final cards into the leaves object; a debug view (if any) into its
+    own overlay object (wire, in front, never rendered)."""
+    _lg.write_leaves(lv.data, res, lcfg)
+    lv.update_tag()
+    if res.get("debug") is None:
+        _remove_debug_obj(tree)
+        return
+    dbg = _debug_obj_of(tree)
+    if dbg is None:
+        name = f"{tree.name}_LeafDebug"
+        dbg = bpy.data.objects.new(name, bpy.data.meshes.new(name))
+        for c in tree.users_collection:
+            c.objects.link(dbg)
+        dbg.parent = tree
+        dbg.matrix_parent_inverse.identity()
+        dbg[LEAFDEBUG_OF_KEY] = tree
+        dbg.display_type = 'WIRE'
+        dbg.show_in_front = True
+        dbg.hide_render = True
+        dbg.hide_select = True
+    _lg.write_debug(dbg.data, res)
+    dbg.update_tag()
+
+
+def apply_materials(tree):
+    """Put the picked Trunk / Twigs / Leaves materials on the wood (slot 0
+    trunk, slot 1 twigs) and the generated leaves. Untouched when none of
+    a part's pickers is set."""
+    mt = getattr(tree, "arantools_mat_trunk", None)
+    mw = getattr(tree, "arantools_mat_twigs", None)
+    ml = getattr(tree, "arantools_mat_leaves", None)
+    wood = tree.arantools_tree_wood
+    if wood is not None and (mt or mw):
+        want = [mt or mw, mw or mt]
+        if list(wood.data.materials) != want:
+            me = wood.data
+            # Clearing the slots resets every face's index: keep them.
+            idx = np.empty(len(me.polygons), dtype=np.int32)
+            me.polygons.foreach_get("material_index", idx)
+            me.materials.clear()
+            for m in want:
+                me.materials.append(m)
+            me.polygons.foreach_set("material_index", idx)
+            me.update()
+    lv = leaves_obj_of(tree)
+    if lv is not None and ml is not None \
+            and lv.get(_lg.LEAVES_OF_KEY) == tree:
+        if list(lv.data.materials) != [ml]:
+            lv.data.materials.clear()
+            lv.data.materials.append(ml)
+
+
+def _materials_update(self, context):
+    if is_tree(self):
+        apply_materials(self)
 
 
 def rebuild_leaves_only(tree, props):
@@ -470,7 +551,7 @@ def rebuild_leaves_only(tree, props):
         return False
     res, lcfg = plan_leaves(src, props, root)
     lv = ensure_leaves_obj(tree)
-    _lg.write_leaves(lv.data, res, lcfg)
+    _write_leaf_outputs(tree, lv, res, lcfg)
     lv["arantools_cards"] = res["n_cards"]
     lv["arantools_leaf_size"] = res["size"]
     return True
@@ -512,7 +593,8 @@ def _signature(obj, props):
         "wood_sides", "wood_subdiv", "wood_thickness", "wood_weld",
         "wood_flare", "wood_flare_length", "wood_uv_scale",
         "wood_weld_segments", "wood_spread_top", "wood_spread_bottom",
-        "wood_normal_blend", "wood_connect", "wood_weld_smooth"))
+        "wood_normal_blend", "wood_connect", "wood_weld_smooth",
+        "wood_twig_material_below"))
     leaf = tuple(getattr(props, k) for k in _lg.SIGNATURE_PROPS
                  if k not in _lg.CARD_ONLY_PROPS)
     cards = (tuple(getattr(props, k) for k in _lg.CARD_ONLY_PROPS),
@@ -520,10 +602,22 @@ def _signature(obj, props):
     vol = volume_of(obj)
     vsig = None
     if vol is not None:
-        vco = [0.0] * (len(vol.data.vertices) * 3)
-        vol.data.vertices.foreach_get("co", vco)
+        # The EVALUATED volume (modifiers / geonodes included), so changing
+        # a modifier's settings regrows the leaves too.
+        vco = b""
+        try:
+            ev = vol.evaluated_get(bpy.context.evaluated_depsgraph_get())
+            me = ev.to_mesh()
+            try:
+                arr = np.empty(len(me.vertices) * 3, dtype=np.float32)
+                me.vertices.foreach_get("co", arr)
+                vco = (len(me.polygons), arr.tobytes())
+            finally:
+                ev.to_mesh_clear()
+        except RuntimeError:
+            pass
         rel = obj.matrix_world.inverted() @ vol.matrix_world
-        vsig = (vol.name, tuple(vco), tuple(tuple(r) for r in rel),
+        vsig = (vol.name, vco, tuple(tuple(r) for r in rel),
                 len(vol.modifiers))
     # (everything that touches the skeleton / wood / twigs, card-only).
     return (hash((tuple(co), tuple(ed), gen, leaf, vsig,
@@ -1020,13 +1114,16 @@ class ARANTOOLS_OT_TreeLeafReseed(Operator):
     bl_options = {'REGISTER', 'UNDO'}
 
     target: bpy.props.EnumProperty(items=(('CLUMPS', "Clumps", ""),
-                                          ('CARDS', "Cards", "")))
+                                          ('CARDS', "Cards", ""),
+                                          ('TWIGS', "Twigs", "")))
 
     def execute(self, context):
         import random as _r
         p = context.scene.arantools_tree_branch
         if self.target == 'CLUMPS':
             p.leaf_clump_seed = _r.randint(0, 99999)
+        elif self.target == 'TWIGS':
+            p.leaf_twig_seed = _r.randint(0, 99999)
         else:
             p.leaf_card_seed = _r.randint(0, 99999)
         return {'FINISHED'}
@@ -1118,6 +1215,7 @@ skeleton, its attributes and the leaves mesh are kept"""
             if mesh.users == 0:
                 bpy.data.meshes.remove(mesh)
         tree.arantools_tree_wood = None
+        _remove_debug_obj(tree)
         lv = tree.arantools_tree_leaves
         if lv is not None and lv.get(_lg.LEAVES_OF_KEY) == tree:
             mesh = lv.data
@@ -1317,6 +1415,8 @@ def _leaf_head(box, tree, props):
                        f"{lv.get('arantools_cards', 0)} cards, "
                        f"{lv.get('arantools_twigs', 0)} twigs",
                   icon='CHECKMARK')
+    box.prop(tree, "arantools_mat_leaves", text="Material")
+    box.prop(props, "leaf_method", text="Method")
     box.prop(props, "leaf_style", text="Style")
     row = box.row(align=True)
     row.prop(props, "leaf_fit_tree")
@@ -1324,15 +1424,26 @@ def _leaf_head(box, tree, props):
         size = lv["arantools_leaf_size"]
         row.label(text=f"{size:.1f} m tree: sizes ×{size / _lg.REF_SIZE:.2f}")
     row = box.row()
-    row.prop(props, "leaf_debug", text="Show")
+    row.prop(props, "leaf_debug", text="Debug")
     if props.leaf_debug != 'FINAL':
-        box.label(text="Debug view: LODs / export use the final cards.",
-                  icon='ERROR')
+        box.label(text="Wire overlay on top of the leaves (not rendered).",
+                  icon='INFO')
 
     return True
 
 
 def _leaf_clumps(cb, props):
+    if props.leaf_method == 'TWIGS':
+        # Twigs First: the spots are the twig ends (Twigs section); the
+        # spheres only shade the leaves.
+        cb.label(text="Shading Spheres", icon='MESH_UVSPHERE')
+        col = cb.column(align=True)
+        col.prop(props, "leaf_clump_scale", text="Sphere Size")
+        r = col.row(align=True)
+        r.prop(props, "leaf_clump_size_min")
+        r.prop(props, "leaf_clump_size_max")
+        cb.prop(props, "leaf_smooth_normals")
+        return
     blob = props.leaf_style == 'CLUMPS'
     head = cb.row(align=True)
     head.label(text="Clumps (hemispheres)" if blob else
@@ -1365,34 +1476,46 @@ def _leaf_clumps(cb, props):
 
 def _leaf_cards(kb, props):
     head = kb.row(align=True)
-    head.label(text="Cards", icon='MESH_PLANE')
+    head.label(text="Leaves on Twigs" if props.leaf_method == 'TWIGS'
+               else "Cards", icon='MESH_PLANE')
     head.prop(props, "leaf_card_seed", text="")
     head.operator("arantools.tree_leaf_reseed", text="",
                   icon='FILE_REFRESH').target = 'CARDS'
     style = props.leaf_style
+    twigs = props.leaf_method == 'TWIGS'
     col = kb.column(align=True)
-    col.prop(props, "leaf_card_density",
-             text="Sprays / 10 m²" if style == 'SPRAYS' else "Density")
+    if twigs:
+        col.prop(props, "leaf_twig_leaves")
+        r = col.row(align=True)
+        r.prop(props, "leaf_twig_start")
+        r.prop(props, "leaf_twig_leaf_angle")
+    else:
+        col.prop(props, "leaf_card_density",
+                 text="Sprays / 10 m²" if style == 'SPRAYS' else "Density")
     col.prop(props, "leaf_card_scale")
     col.prop(props, "leaf_card_aspect")
-    if style in ('CLUMPS', 'CROSSED'):
+    if style == 'CROSSED' or (style == 'CLUMPS' and not twigs):
         col.prop(props, "leaf_quads_per_card")
         col.prop(props, "leaf_card_spread")
     if style == 'SPRAYS':
         col.prop(props, "leaf_spray_cards")
         col.prop(props, "leaf_spray_lift")
-    if style != 'CLUMPS':
+    if style != 'CLUMPS' or twigs:
         col.prop(props, "leaf_face_up")
+    if style != 'CLUMPS' and not twigs:
         col.prop(props, "leaf_fill_inside")
     col = kb.column(align=True)
     col.label(text="Randomness")
     r = col.row(align=True)
     r.prop(props, "leaf_card_scale_min")
     r.prop(props, "leaf_card_scale_max")
-    r = col.row(align=True)
-    r.prop(props, "leaf_card_depth_min")
-    r.prop(props, "leaf_card_depth_max")
+    if not twigs:
+        r = col.row(align=True)
+        r.prop(props, "leaf_card_depth_min")
+        r.prop(props, "leaf_card_depth_max")
     col.prop(props, "leaf_card_rot_random")
+    if twigs:
+        return          # shading lives in the Shading Spheres box
     col = kb.column(align=True)
     if style != 'CLUMPS':
         col.prop(props, "leaf_normal_source")
@@ -1415,14 +1538,36 @@ def _leaf_guides(gb, tree, props):
 
 
 def _leaf_twigs(tb, props):
-    tb.prop(props, "leaf_connect")
-    if props.leaf_connect:
+    first = props.leaf_method == 'TWIGS'
+    head = tb.row(align=True)
+    head.label(text="Twigs", icon='OUTLINER_OB_CURVES')
+    head.prop(props, "leaf_twig_seed", text="")
+    head.operator("arantools.tree_leaf_reseed", text="",
+                  icon='FILE_REFRESH').target = 'TWIGS'
+    if first:
         col = tb.column(align=True)
-        col.prop(props, "leaf_twig_radius")
-        col.prop(props, "leaf_twig_wiggle")
+        col.prop(props, "leaf_clump_density", text="Twig Density")
+        col.prop(props, "leaf_twig_amount")
         r = col.row(align=True)
-        r.prop(props, "leaf_attach_min")
-        r.prop(props, "leaf_attach_max")
+        r.prop(props, "leaf_clump_depth_min", text="End Depth Min")
+        r.prop(props, "leaf_clump_depth_max", text="Max")
+        tb.label(text="Twigs grow from the branches to spots in the "
+                 "volume;", icon='INFO')
+        tb.label(text="Depth < 0 ends them inside it.")
+        tb.prop(props, "leaf_connect", text="Show Twigs in the Wood")
+    else:
+        tb.prop(props, "leaf_connect")
+        if not props.leaf_connect:
+            return
+        tb.prop(props, "leaf_twig_amount")
+        tb.label(text="One twig per clump (× Amount).", icon='INFO')
+    col = tb.column(align=True)
+    col.prop(props, "leaf_twig_radius")
+    col.prop(props, "leaf_twig_wiggle")
+    col.label(text="Start on branches between (× trunk radius)")
+    r = col.row(align=True)
+    r.prop(props, "leaf_attach_min")
+    r.prop(props, "leaf_attach_max")
 
 
 def _leaf_flutter(box, tree):
@@ -1437,10 +1582,16 @@ def _draw_leaves_box(layout, tree, props):
     box = layout.column()
     if not _leaf_head(box, tree, props):
         return
-    _leaf_clumps(box.box(), props)
-    _leaf_cards(box.box(), props)
-    _leaf_guides(box.box(), tree, props)
-    _leaf_twigs(box.box(), props)
+    if props.leaf_method == 'TWIGS':
+        _leaf_twigs(box.box(), props)
+        _leaf_cards(box.box(), props)
+        _leaf_clumps(box.box(), props)
+        _leaf_guides(box.box(), tree, props)
+    else:
+        _leaf_clumps(box.box(), props)
+        _leaf_cards(box.box(), props)
+        _leaf_guides(box.box(), tree, props)
+        _leaf_twigs(box.box(), props)
     _leaf_flutter(box, tree)
 
 
@@ -1533,6 +1684,7 @@ def draw_tree_panel(layout, context):
         _wood_shape(layout, props)
         _wood_junctions(layout.box(), props)
         layout.prop(props, "wood_uv_scale")
+        _wood_materials(layout.box(), tree, props)
 
     elif tab == 'LEAVES':
         _draw_leaves_box(layout, tree, props)
@@ -1631,6 +1783,15 @@ def _card_taper(curve_name):
 def _card_wood(layout, tree, props, context):
     _wood_shape(layout, props)
     layout.prop(props, "wood_uv_scale")
+    _wood_materials(layout.box(), tree, props)
+
+
+def _wood_materials(box, tree, props):
+    box.label(text="Materials", icon='MATERIAL')
+    col = box.column(align=True)
+    col.prop(tree, "arantools_mat_trunk", text="Trunk")
+    col.prop(tree, "arantools_mat_twigs", text="Twigs")
+    box.prop(props, "wood_twig_material_below")
 
 
 def _card_leaves(layout, tree, props, context):
@@ -1671,7 +1832,7 @@ def window_cards(context):
         ("leaves", "Leaves", 'OUTLINER_OB_POINTCLOUD', _card_leaves),
     ]
     if volume_of(tree) is not None:
-        cards += [
+        leaf = [
             ("leaf_clumps", "Leaves: Clumps", 'MESH_UVSPHERE',
              lambda layout, tree, props, context: _leaf_clumps(layout, props)),
             ("leaf_cards", "Leaves: Cards", 'MESH_PLANE',
@@ -1682,6 +1843,10 @@ def window_cards(context):
             ("leaf_twigs", "Leaves: Twigs", 'OUTLINER_OB_CURVES',
              lambda layout, tree, props, context: _leaf_twigs(layout, props)),
         ]
+        if context.scene.arantools_tree_branch.leaf_method == 'TWIGS':
+            # Twigs First: twigs, leaves on them, shading, guides.
+            leaf = [leaf[3], leaf[1], leaf[0], leaf[2]]
+        cards += leaf
     cards += [("lods", "LODs", 'MOD_DECIM', _card_lods),
               ("advanced", "Advanced", 'PREFERENCES', _card_advanced)]
     # The main card is pinned: always top left.
@@ -1738,6 +1903,17 @@ def register():
         poll=_guides_poll,
         update=_guides_update,
     )
+    for attr, label, desc in (
+            ("arantools_mat_trunk", "Trunk Material",
+             "Material for the trunk and branches of the Wood"),
+            ("arantools_mat_twigs", "Twigs Material",
+             "Material for the leaf twigs (and small branches, see Small "
+             "Branches)"),
+            ("arantools_mat_leaves", "Leaves Material",
+             "Material for the generated leaf cards")):
+        setattr(bpy.types.Object, attr, bpy.props.PointerProperty(
+            name=label, description=desc, type=bpy.types.Material,
+            update=_materials_update))
     bpy.types.Object.arantools_tree_wood = bpy.props.PointerProperty(
         name="Wood Object",
         description="The generated wood mesh of this tree",
@@ -1751,6 +1927,9 @@ def unregister():
     del bpy.types.Object.arantools_tree_wood
     del bpy.types.Object.arantools_tree_leaf_volume
     del bpy.types.Object.arantools_tree_leaf_guides
+    for attr in ("arantools_mat_trunk", "arantools_mat_twigs",
+                 "arantools_mat_leaves"):
+        delattr(bpy.types.Object, attr)
     del bpy.types.Object.arantools_tree_leaves
     for cls in reversed(classes):
         bpy.utils.unregister_class(cls)
