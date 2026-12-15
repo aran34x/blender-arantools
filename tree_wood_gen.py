@@ -1081,6 +1081,14 @@ def assign_material_indices(mesh, g):
         fb = [pb[lv[i]] for i in ls]
     mesh.polygons.foreach_set(
         "material_index", [1 if (b >= n_sk or b in small) else 0 for b in fb])
+    # FACE bool: the leaf twigs (the Twigs / Trunk visibility view uses it).
+    tw = mesh.attributes.get(IS_TWIG_ATTR)
+    if tw is not None and (tw.domain != 'FACE' or tw.data_type != 'BOOLEAN'):
+        mesh.attributes.remove(tw)
+        tw = None
+    if tw is None:
+        tw = mesh.attributes.new(IS_TWIG_ATTR, 'BOOLEAN', 'FACE')
+    tw.data.foreach_set("value", [b >= n_sk for b in fb])
 
 
 # ============================================================================
@@ -1102,6 +1110,7 @@ def assign_material_indices(mesh, g):
 UNION_GROUP = "AranTools_WoodConnect2"   # 2: twigs bypass the union
 FAST_GROUP = "AranTools_WoodConnectFast"
 TWIG_ATTR = "_arantools_twig"           # FACE bool, removed after
+IS_TWIG_ATTR = "is_twig"                # FACE bool, kept (visibility view)
 OPERAND_ATTR = "_arantools_operand"     # FACE int, removed after
 SOLVERS = ('MANIFOLD', 'EXACT')         # tried in this order
 last_solver = None                      # solver of the last union (tests)

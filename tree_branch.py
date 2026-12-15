@@ -730,6 +730,18 @@ class ARANTOOLS_TreeBranch_Props(bpy.types.PropertyGroup):
     leaf_twig_dir_curves: bpy.props.FloatProperty(
         name="Curves", description="Twigs follow the direction guide "
         "curves", default=0.0, min=0.0, soft_max=1.0)
+    leaf_twig_levels: bpy.props.IntProperty(
+        name="Levels", description="Twigs that branch off twigs: 1 = one "
+        "twig per target; 2 = a parent twig per group of targets, children "
+        "branch off it to each target; 3 = once more", default=1, min=1,
+        max=3)
+    leaf_twig_split: bpy.props.IntProperty(
+        name="Split", description="About how many children branch off "
+        "each parent twig", default=3, min=2, soft_max=8, max=16)
+    leaf_twig_branch_from: bpy.props.FloatProperty(
+        name="Branch Off From", description="Children start between this "
+        "point of their parent and its tip", default=0.3, min=0.0,
+        max=0.95, subtype='FACTOR')
     leaf_attach_min: bpy.props.FloatProperty(
         name="Attach Min", description="Twigs only start on branch parts "
         "at least this thick (fraction of the trunk radius)",
