@@ -509,8 +509,9 @@ A **live preview** below the fields shows the exact name that will be applied be
 ### Prompt to Animation (Kimodo)
 
 Type what the character should do ("A person jogs forward, stops and looks
-around.") and get the motion written into
-your Auto-Rig Pro rig's current action, over the scene's frame range.
+around.") and get the motion on your Auto-Rig Pro rig, on a hidden layer
+under your own keys, over the scene's frame range. Takes are kept in the
+panel to pick from; Arm / Leg Spread fit it to wide characters.
 The motion comes from NVIDIA Kimodo running as a local server in its own
 Python (NVIDIA GPU needed); it is retargeted onto the ARP FK controls
 automatically, A-pose or T-pose rigs alike. A Kimodo BVH file can be

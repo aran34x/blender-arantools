@@ -48,7 +48,7 @@ import urllib.request
 import atexit
 
 import bpy
-from bpy.props import (BoolProperty, EnumProperty, FloatProperty,
+from bpy.props import (BoolProperty, CollectionProperty, EnumProperty, FloatProperty,
                        IntProperty,
                        PointerProperty, StringProperty)
 from bpy.types import Operator, PropertyGroup
@@ -112,8 +112,11 @@ def _build_bone_map():
         m += [
             (f"{S}Leg", [f"c_thigh_fk.{s}"], f"{S}Shin", [f"c_leg_fk.{s}"], True, False),
             (f"{S}Shin", [f"c_leg_fk.{s}"], f"{S}Foot", [f"c_foot_fk.{s}"], True, False),
-            (f"{S}Foot", [f"c_foot_fk.{s}"], f"{S}ToeBase", [f"c_toes_fk.{s}"], True, False),
-            (f"{S}ToeBase", [f"c_toes_fk.{s}"], f"{S}ToeEnd", [], True, False),
+            # feet: no direction match. Kimodo's rest foot is flat on the
+            # ground like ARP's, but the ankle->toe line slopes differently
+            # (matching it tilted the foot toe-up on high-ankle rigs)
+            (f"{S}Foot", [f"c_foot_fk.{s}"], f"{S}ToeBase", [f"c_toes_fk.{s}"], False, False),
+            (f"{S}ToeBase", [f"c_toes_fk.{s}"], f"{S}ToeEnd", [], False, False),
         ]
     return m
 
@@ -184,7 +187,45 @@ class ARANTOOLS_PG_KimodoPrefs(PropertyGroup):
         description="Where the Llama 3 text encoder runs (TEXT_ENCODER_DEVICE)")
 
 
+class ARANTOOLS_PG_KimodoTake(PropertyGroup):
+    label: StringProperty()
+    prompt: StringProperty()
+    path: StringProperty(subtype='FILE_PATH')
+
+
+def _set_key_blend(self, context):
+    ob = self.id_data
+    if ob is not None and ob.animation_data is not None:
+        ob.animation_data.action_blend_type = self.key_blend
+
+
+class ARANTOOLS_PG_KimodoFit(PropertyGroup):
+    """Per character (stored on the rig): how the motion is fitted to it."""
+    arm_spread: FloatProperty(
+        name="Arm Spread", subtype='ANGLE', default=0.0,
+        min=math.radians(-30), max=math.radians(45), step=100,
+        description="Turn the arms outward (or inward when negative), for wide "
+                    "characters whose arms go into the body. Saved on this rig")
+    leg_spread: FloatProperty(
+        name="Leg Spread", subtype='ANGLE', default=0.0,
+        min=math.radians(-20), max=math.radians(30), step=100,
+        description="Turn the legs outward (or inward when negative). The feet "
+                    "stay flat. Saved on this rig")
+
+
+    key_blend: EnumProperty(
+        name="Your Keys",
+        items=(('REPLACE', "Replace", "On the controls you key, your keys are used "
+                                      "instead of the generated motion"),
+               ('COMBINE', "Add On Top", "Your keys are added on top of the generated "
+                                         "motion: small tweaks to it")),
+        default='REPLACE', update=_set_key_blend,
+        description="How your own keys mix with the generated motion under them")
+
+
 class ARANTOOLS_PG_Kimodo(PropertyGroup):
+    takes: CollectionProperty(type=ARANTOOLS_PG_KimodoTake)
+    active_take: IntProperty(default=-1)
     prompt: StringProperty(
         name="Prompt", default="A person walks forward and waves with the right hand.",
         description="What the character should do. Several sentences (split on '.') "
@@ -194,8 +235,8 @@ class ARANTOOLS_PG_Kimodo(PropertyGroup):
         description="How long the first line lasts, in seconds")
     num_samples: IntProperty(
         name="Variations", default=1, min=1, max=8,
-        description="How many different takes to generate. The first goes into the "
-                    "rig's current action, the others become their own actions")
+        description="How many different takes to generate. They are kept in the "
+                    "panel's Takes list: click one to put it on the rig")
     seed: IntProperty(
         name="Seed", default=-1, min=-1,
         description="Same seed + same prompt = same motion. -1 = random every time")
@@ -532,6 +573,128 @@ def _write_curve(fc, frames, values):
     fc.update()
 
 
+# ============================================================================
+# Kimodo layer: the generated motion lives in a hidden action (name starts
+# with '.', so Blender leaves it out of the action lists) on an NLA track
+# under the artist's own action. Their keys and IK/FK settings stay theirs.
+# ============================================================================
+
+LAYER_TRACK = "Kimodo"
+
+
+def layer_name(tgt, action=None):
+    base = action.name if action is not None else tgt.name
+    return (".KM_" + base)[:63]
+
+
+def _new_layer_action(tgt, own):
+    """A fresh hidden action for the motion under `own` (the old one goes)."""
+    name = layer_name(tgt, own)
+    old = bpy.data.actions.get(name)
+    if old is not None:
+        bpy.data.actions.remove(old)
+    act = bpy.data.actions.new(name)
+    act.use_fake_user = True
+    return act
+
+
+def set_layer(tgt, act):
+    """Put `act` on the rig's Kimodo NLA track (one strip), or clear it."""
+    ad = tgt.animation_data or tgt.animation_data_create()
+    tr = ad.nla_tracks.get(LAYER_TRACK)
+    if tr is None:
+        if act is None:
+            return
+        tr = ad.nla_tracks.new()
+        tr.name = LAYER_TRACK
+    for strip in list(tr.strips):
+        tr.strips.remove(strip)
+    tr.mute = act is None
+    if act is None:
+        return
+    strip = tr.strips.new(act.name, int(act.frame_range[0]), act)
+    if hasattr(strip, "action_slot") and len(act.slots):
+        try:
+            strip.action_slot = act.slots[0]
+        except Exception:
+            pass
+    strip.blend_type = 'REPLACE'
+    strip.extrapolation = 'HOLD'
+
+
+def _watch_layers():
+    """The artist switched actions: show the Kimodo layer made for that
+    action (or none)."""
+    try:
+        for ob in bpy.data.objects:
+            ad = ob.animation_data if ob.type == 'ARMATURE' else None
+            tr = ad.nla_tracks.get(LAYER_TRACK) if ad is not None else None
+            if tr is None:
+                continue
+            want = bpy.data.actions.get(layer_name(ob, ad.action))
+            cur = tr.strips[0].action if len(tr.strips) else None
+            if want is not cur:
+                set_layer(ob, want)
+    except Exception:
+        pass
+    return 0.5
+
+
+def _spread_setup(tgt, names):
+    """Arm / Leg Spread of this rig: {control: angle} for the limbs to
+    swing outward, and the feet that keep their world rotation (flat)."""
+    fit = getattr(tgt, "arantools_kimodo_fit", None)
+    spread, keep = {}, set()
+    if fit is None:
+        return spread, keep
+    for side in ("l", "r"):
+        for bn, ang in ((f"c_arm_fk.{side}", fit.arm_spread),
+                        (f"c_thigh_fk.{side}", fit.leg_spread)):
+            b = tgt.data.bones.get(bn)
+            if b is None or bn not in names or abs(ang) < 1e-6:
+                continue
+            # ARP: left side is +X, the character faces -Y. Rotating about
+            # +Y moves a hanging limb toward -X, so the left side turns by -ang
+            spread[bn] = -ang if b.head_local.x > 0 else ang
+        if abs(fit.leg_spread) > 1e-6:
+            keep.add(f"c_foot_fk.{side}")
+    return spread, keep
+
+
+def _local_with_spread(tgt, pb, spread, keep_world, moved):
+    """pb's LOCAL matrix at this frame, with the spread rotations added.
+    `moved` collects, parents first, the rigid transform each bone got."""
+    mat = pb.matrix.copy()
+    par = pb.parent
+    pg = None   # transform the parent chain got
+    if par is not None:
+        for a in [par] + list(par.parent_recursive):
+            if a.name in moved:
+                pg = moved[a.name]
+                break
+    g = pg
+    if pb.name in spread:
+        r = Matrix.Rotation(spread[pb.name], 4, 'Y')
+        if par is not None:  # "outward" in the parent's current frame
+            d = (par.matrix.to_quaternion()
+                 @ par.bone.matrix_local.to_quaternion().inverted()).to_matrix().to_4x4()
+            r = d @ r @ d.inverted()
+        h = mat.translation
+        own = Matrix.Translation(h) @ r @ Matrix.Translation(-h)
+        g = own if pg is None else own @ pg
+    elif pb.name in keep_world:
+        g = Matrix.Identity(4) if pg is not None else None
+    if g is not None:
+        moved[pb.name] = g
+    world = (g if (g is not None and pb.name not in keep_world) else Matrix.Identity(4)) @ mat
+    if pg is None:
+        return tgt.convert_space(pose_bone=pb, matrix=world,
+                                 from_space='POSE', to_space='LOCAL')
+    pw = pg @ par.matrix
+    rel = par.bone.matrix_local.inverted() @ pb.bone.matrix_local
+    return (pw @ rel).inverted() @ world
+
+
 def _bake(context, tgt, pairs, frame_start, frame_end, action_name, into=None):
     """Visual-bake the constrained controls into a new action."""
     scene = context.scene
@@ -542,12 +705,13 @@ def _bake(context, tgt, pairs, frame_start, frame_end, action_name, into=None):
     order.sort(key=lambda pb: len(pb.parent_recursive))
     samples = {pb.name: [] for pb in order}
     prev = {}
+    spread, keep_world = _spread_setup(tgt, names)
     frames = list(range(int(frame_start), int(frame_end) + 1))
     for f in frames:
         scene.frame_set(f)
+        moved = {}  # bone -> extra rigid transform from Arm / Leg Spread
         for pb in order:
-            m = tgt.convert_space(pose_bone=pb, matrix=pb.matrix,
-                                  from_space='POSE', to_space='LOCAL')
+            m = _local_with_spread(tgt, pb, spread, keep_world, moved)
             loc, q, _sc = m.decompose()
             mode = pb.rotation_mode
             if mode == 'QUATERNION':
@@ -573,7 +737,7 @@ def _bake(context, tgt, pairs, frame_start, frame_end, action_name, into=None):
             if c:
                 pb.constraints.remove(c)
 
-    if into is not None:  # the rig's current action (slot kept)
+    if into is not None:  # the hidden Kimodo layer action
         action, slot = into
         tgt.animation_data.action = action
         if slot is not None and hasattr(tgt.animation_data, "action_slot"):
@@ -647,6 +811,7 @@ def retarget_bvh(context, filepath, tgt, action_name, in_place=False, keep_sourc
     helpers = []
     helper_of = {}   # target control -> helper empty
     nla_muted = []
+    switch_vals = {}
     try:
         k = _fit_source(src, tgt)
         pairs = _resolve_pairs(src, tgt)
@@ -692,7 +857,8 @@ def retarget_bvh(context, filepath, tgt, action_name, in_place=False, keep_sourc
         if old is not None:
             old.use_fake_user = True
         _assign_action(tgt, None)
-        into = (old, old_slot) if (into_current and old is not None) else None
+        layer_act = _new_layer_action(tgt, old) if into_current else None
+        into = (layer_act, None) if layer_act is not None else None
         for tr in ad.nla_tracks:
             if not tr.mute:
                 tr.mute = True
@@ -705,6 +871,7 @@ def retarget_bvh(context, filepath, tgt, action_name, in_place=False, keep_sourc
         for bn in _FK_SWITCH_BONES:
             pb = tgt.pose.bones.get(bn)
             if pb is not None and "ik_fk_switch" in pb.keys():
+                switch_vals[bn] = pb["ik_fk_switch"]
                 pb["ik_fk_switch"] = 1.0
 
         # --- constraints ----------------------------------------------------
@@ -725,6 +892,16 @@ def retarget_bvh(context, filepath, tgt, action_name, in_place=False, keep_sourc
                     c.use_offset = False
 
         action = _bake(context, tgt, pairs, f0, f1, action_name, into=into)
+        if layer_act is not None:
+            # the artist's own action back on top, untouched; the motion
+            # plays under it from the hidden Kimodo layer
+            ad.action = old
+            if old is not None and old_slot is not None and hasattr(ad, "action_slot"):
+                try:
+                    ad.action_slot = old_slot
+                except Exception:
+                    pass
+            set_layer(tgt, layer_act)
         info = (f"{len(pairs)} controls, frames {f0}-{f1}, scale {k:.3f}")
         return action, info
     finally:
@@ -738,6 +915,10 @@ def retarget_bvh(context, filepath, tgt, action_name, in_place=False, keep_sourc
             bpy.data.objects.remove(e, do_unlink=True)
         for tr in nla_muted:
             tr.mute = False
+        for bn, v in switch_vals.items():  # the artist's IK/FK as it was
+            pb = tgt.pose.bones.get(bn)
+            if pb is not None:
+                pb["ik_fk_switch"] = v
         if keep_source:
             src.hide_set(True)
             src.hide_render = True
@@ -803,7 +984,7 @@ def prompt_and_duration(st, scene=None):
 
 
 class ARANTOOLS_OT_KimodoGenerate(Operator):
-    """Send the prompt to Kimodo and write the motion into the Auto-Rig Pro rig's current action. Runs in the background (Esc cancels)"""
+    """Send the prompt to Kimodo and put the motion on the Auto-Rig Pro rig, on a hidden layer under your own keys. Runs in the background (Esc cancels)"""
     bl_idname = "arantools.kimodo_generate"
     bl_label = "Generate Motion"
     bl_options = {'REGISTER', 'UNDO'}
@@ -944,8 +1125,49 @@ def _fit_timeline(context, action, on, f1=None):
         context.scene.frame_set(context.scene.frame_start)
 
 
+MAX_TAKES = 12
+
+
+def takes_folder():
+    for base in (kimodo_setup.chosen_root(), tempfile.gettempdir()):
+        if not base:
+            continue
+        folder = os.path.join(base, "takes") if base != tempfile.gettempdir() \
+            else os.path.join(base, "arantools_kimodo")
+        try:
+            os.makedirs(folder, exist_ok=True)
+            return folder
+        except OSError:
+            continue
+    return tempfile.gettempdir()
+
+
+def apply_take(context, index, tgt=None):
+    """Put take `index` on the rig: on its hidden Kimodo layer, under the
+    artist's current action (left untouched). Returns (ok, message)."""
+    st = context.scene.arantools_kimodo
+    tgt = tgt or _target(context)
+    if not (0 <= index < len(st.takes)):
+        return False, "no such take"
+    take = st.takes[index]
+    if not is_arp_rig(tgt):
+        return False, "pick the Auto-Rig Pro rig first"
+    if not os.path.isfile(bpy.path.abspath(take.path)):
+        return False, f"{take.label}: its file is gone ({take.path})"
+    name = _action_name(take.prompt or "Kimodo", 0, 1)
+    try:
+        act, info = retarget_bvh(context, bpy.path.abspath(take.path), tgt, name,
+                                 in_place=st.in_place, keep_source=st.keep_source,
+                                 into_current=True)
+    except Exception as exc:
+        return False, str(exc)
+    st.active_take = index
+    _fit_timeline(context, act, st.fit_timeline)
+    return True, f"{take.label} is on {tgt.name}. {info}"
+
+
 def apply_result(context, job):
-    """Main thread: write the returned BVHs and retarget each onto the rig.
+    """Main thread: save the returned BVHs as takes, put the first on the rig.
     Returns (ok, message)."""
     st = context.scene.arantools_kimodo
     tgt = bpy.data.objects.get(job["target"])
@@ -953,37 +1175,70 @@ def apply_result(context, job):
     bvhs = res.get("bvh") or []
     if tgt is None or not bvhs:
         return False, "no rig or no motion returned"
-    folder = os.path.join(tempfile.gettempdir(), "arantools_kimodo")
-    os.makedirs(folder, exist_ok=True)
-    first, info, slot = None, "", None
-    try:
-        for i, text in enumerate(bvhs):
-            name = _action_name(prompt_and_duration(st, context.scene)[0] or "Kimodo",
-                                i, len(bvhs))
-            path = os.path.join(folder, f"{name}_{int(time.time())}.bvh")
-            with open(path, "w", encoding="utf-8", newline="\n") as fh:
-                fh.write(text)
-            # take 1 goes into the rig's current action; extra takes
-            # become their own actions to pick from
-            act, info = retarget_bvh(context, path, tgt, name,
-                                     in_place=st.in_place, keep_source=st.keep_source,
-                                     into_current=(i == 0))
-            if first is None:
-                first = act
-                slot = getattr(tgt.animation_data, "action_slot", None)
-    except Exception as exc:
-        return False, str(exc)
-    tgt.animation_data.action = first
-    if slot is not None and hasattr(tgt.animation_data, "action_slot"):
-        try:
-            tgt.animation_data.action_slot = slot
-        except Exception:
-            pass
-    _fit_timeline(context, first, st.fit_timeline)
-    msg = (f"Done in {res.get('seconds', 0):.0f} s, in {first.name}"
-           + (f" (other takes: {len(bvhs) - 1} new actions)" if len(bvhs) > 1 else "")
-           + f". {info}")
-    return True, msg
+    folder = takes_folder()
+    prompt = prompt_and_duration(st, context.scene)[0] or "Kimodo"
+    stamp = time.strftime("%Y%m%d_%H%M%S")
+    words = _action_name(prompt, 0, 1)[3:] or "Motion"
+    first = len(st.takes)
+    for i, text in enumerate(bvhs):
+        path = os.path.join(folder, f"{stamp}_{words}_{i + 1}.bvh")
+        with open(path, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(text)
+        t = st.takes.add()
+        t.path = path
+        t.prompt = prompt
+        t.label = f"{(prompt[:40] + '...') if len(prompt) > 40 else prompt}" + \
+            (f"  ({i + 1}/{len(bvhs)})" if len(bvhs) > 1 else "")
+    # newest on top, at most MAX_TAKES kept
+    for k in range(len(bvhs)):
+        st.takes.move(first + k, k)
+    while len(st.takes) > MAX_TAKES:
+        st.takes.remove(len(st.takes) - 1)
+    ok, msg = apply_take(context, 0, tgt)
+    if not ok:
+        return False, msg
+    extra = (f" {len(bvhs)} takes in the Takes list: click one to see it."
+             if len(bvhs) > 1 else "")
+    return True, f"Done in {res.get('seconds', 0):.0f} s.{extra}"
+
+
+class ARANTOOLS_OT_KimodoUseTake(Operator):
+    """Put this take on the rig (on the Kimodo layer under your own keys)"""
+    bl_idname = "arantools.kimodo_use_take"
+    bl_label = "Use Take"
+    bl_options = {'REGISTER', 'UNDO'}
+    index: IntProperty()
+
+    @classmethod
+    def poll(cls, context):
+        return _state["job"] is None
+
+    def execute(self, context):
+        ok, msg = apply_take(context, self.index)
+        _state["status"] = msg
+        self.report({'INFO'} if ok else {'ERROR'}, msg)
+        return {'FINISHED'} if ok else {'CANCELLED'}
+
+
+class ARANTOOLS_OT_KimodoTakeRemove(Operator):
+    """Forget this take (deletes its file)"""
+    bl_idname = "arantools.kimodo_take_remove"
+    bl_label = "Remove Take"
+    index: IntProperty()
+
+    def execute(self, context):
+        st = context.scene.arantools_kimodo
+        if 0 <= self.index < len(st.takes):
+            try:
+                os.remove(bpy.path.abspath(st.takes[self.index].path))
+            except OSError:
+                pass
+            st.takes.remove(self.index)
+            if st.active_take == self.index:
+                st.active_take = -1
+            elif st.active_take > self.index:
+                st.active_take -= 1
+        return {'FINISHED'}
 
 
 class ARANTOOLS_OT_KimodoRetargetFile(Operator, ImportHelper):
@@ -1010,7 +1265,7 @@ class ARANTOOLS_OT_KimodoRetargetFile(Operator, ImportHelper):
             self.report({'ERROR'}, str(exc))
             return {'CANCELLED'}
         _fit_timeline(context, act, st.fit_timeline)
-        _state["status"] = f"Retargeted into {act.name}. {info}"
+        _state["status"] = f"Retargeted onto {tgt.name}. {info}"
         self.report({'INFO'}, _state["status"])
         return {'FINISHED'}
 
@@ -1241,6 +1496,19 @@ def draw_inline(layout, context):
         col.label(text="Pick the Auto-Rig Pro armature", icon='INFO')
     elif not is_arp_rig(tgt):
         col.label(text=f"{tgt.name} is not an Auto-Rig Pro rig", icon='ERROR')
+    else:
+        # per character: fit the motion to its body (saved on the rig)
+        fit = tgt.arantools_kimodo_fit
+        row = col.row(align=True)
+        row.prop(fit, "arm_spread")
+        row.prop(fit, "leg_spread")
+        has_take = 0 <= st.active_take < len(st.takes)
+        sub = row.row(align=True)
+        sub.enabled = has_take
+        op = sub.operator(ARANTOOLS_OT_KimodoUseTake.bl_idname, text="",
+                          icon='FILE_REFRESH')
+        op.index = st.active_take if has_take else 0
+        col.prop(fit, "key_blend", expand=True)
 
     layout.prop(st, "prompt", text="")
     n = len(prompt_lines(st))
@@ -1284,6 +1552,19 @@ def draw_inline(layout, context):
     if _state["status"]:
         _wrap(layout, _state["status"], icon='INFO')
 
+    if len(st.takes):
+        box = layout.box()
+        box.label(text="Takes (click one to put it on the rig)", icon='ACTION')
+        col = box.column(align=True)
+        for i, take in enumerate(st.takes):
+            row = col.row(align=True)
+            on = i == st.active_take
+            row.operator(ARANTOOLS_OT_KimodoUseTake.bl_idname, text=take.label,
+                         icon='RADIOBUT_ON' if on else 'RADIOBUT_OFF',
+                         depress=on).index = i
+            row.operator(ARANTOOLS_OT_KimodoTakeRemove.bl_idname, text="",
+                         icon='X').index = i
+
     adv = layout.column()
     adv.prop(st, "show_advanced", icon='TRIA_DOWN' if st.show_advanced else 'TRIA_RIGHT',
              emboss=False)
@@ -1310,7 +1591,11 @@ def draw_inline(layout, context):
 
 classes = [
     ARANTOOLS_PG_KimodoPrefs,
+    ARANTOOLS_PG_KimodoTake,
+    ARANTOOLS_PG_KimodoFit,
     ARANTOOLS_PG_Kimodo,
+    ARANTOOLS_OT_KimodoUseTake,
+    ARANTOOLS_OT_KimodoTakeRemove,
     ARANTOOLS_OT_KimodoGenerate,
     ARANTOOLS_OT_KimodoRetargetFile,
     ARANTOOLS_OT_KimodoStartServer,
@@ -1325,7 +1610,10 @@ def register():
     for c in classes:
         bpy.utils.register_class(c)
     bpy.types.Scene.arantools_kimodo = PointerProperty(type=ARANTOOLS_PG_Kimodo)
+    bpy.types.Object.arantools_kimodo_fit = PointerProperty(type=ARANTOOLS_PG_KimodoFit)
     bpy.app.timers.register(_startup_check, first_interval=2.0)
+    if not bpy.app.timers.is_registered(_watch_layers):
+        bpy.app.timers.register(_watch_layers, first_interval=1.0, persistent=True)
     # not saved in the .blend: the installer writes it to Hugging Face's own token file
     bpy.types.WindowManager.arantools_kimodo_token = StringProperty(
         name="Hugging Face Token", subtype='PASSWORD', options={'SKIP_SAVE'},
@@ -1334,7 +1622,10 @@ def register():
 
 
 def unregister():
+    if bpy.app.timers.is_registered(_watch_layers):
+        bpy.app.timers.unregister(_watch_layers)
     for attr, owner in (("arantools_kimodo", bpy.types.Scene),
+                        ("arantools_kimodo_fit", bpy.types.Object),
                         ("arantools_kimodo_token", bpy.types.WindowManager)):
         if hasattr(owner, attr):
             delattr(owner, attr)

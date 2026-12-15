@@ -61,10 +61,25 @@ Steps 1 to 5 above run while you wait for the approval.
 3. The length comes from the scene's frame range, shared evenly by the
    lines.
 4. **Generate Motion**. If Kimodo isn't running it starts by itself in the
-   background (5-10 minutes the first time). Esc cancels. The motion is
-   written into the rig's current action, over the frame range. With
-   **Variations** > 1 the extra takes become their own actions
-   (`KM_<prompt words>_02`, ...).
+   background (5-10 minutes the first time). Esc cancels.
+
+Where the motion goes: a hidden action (`.KM_<your action>`, the dot keeps
+it out of Blender's action lists) on an NLA track called **Kimodo**, under
+your own action. Your action, its keys and its IK/FK switches are never
+touched. **Your Keys: Replace** = on the controls you key, your keys win;
+**Add On Top** = your keys are added to the generated motion as tweaks.
+Switch to another action and its own Kimodo layer (if any) shows instead.
+Note: the motion is on the FK controls; a limb you key to IK follows your
+IK controls instead.
+
+**Takes**: every generated motion (each Variation too) is kept in the
+panel's Takes list (files in `<drive>:\AranTools\Kimodo\takes`); click
+one to put it on the rig, X forgets it.
+
+**Arm Spread / Leg Spread** (saved per rig): turn the arms / legs outward
+for wide characters whose limbs go into the body; the feet stay flat. The
+refresh button next to them puts the current take on again with the new
+values, no new generation needed.
 
 Kimodo stays loaded, also across Blender restarts (More > Keep Kimodo
 Loaded), until you press its pause button or it has been idle for a few
