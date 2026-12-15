@@ -635,10 +635,17 @@ def write_mesh(mesh, g):
         a = mesh.attributes.new("weld_n", 'FLOAT_VECTOR', 'POINT')
         a.data.foreach_set("vector",
                            [c for n in g["normals"] for c in n])
-        joined = connect_mesh(mesh)
+        joined = connect_mesh(mesh, _union_key(g, n_sk))
         if joined:
             _finish_connected(mesh, g.get("weld_smooth", 3),
                               g.get("weld_rings", 3))
+            # A cached union carries the max Z of the build it came from.
+            uv2 = mesh.uv_layers.get("UVMap2")
+            if uv2 is not None:
+                d = [0.0] * (len(mesh.loops) * 2)
+                uv2.uv.foreach_get("vector", d)
+                d[1::2] = [max_z] * len(mesh.loops)
+                uv2.uv.foreach_set("vector", d)
         ta = mesh.attributes.get(TWIG_ATTR)
         if ta is not None:
             mesh.attributes.remove(ta)
@@ -694,12 +701,131 @@ def _union_group(solver):
     return ng
 
 
-def connect_mesh(mesh):
+# Union cache: the skeleton's union result (twigs left out) keyed by a hash
+# of everything that goes into it. Changing only leaf settings (twigs, the
+# tree's max Z) reuses it: the twigs are joined to the cached union instead
+# of running the slow EXACT boolean again.
+_UNION_CACHE = {}          # key → name of a mesh datablock (no users)
+_UNION_CACHE_MAX = 3
+CACHE_GROUP = "AranTools_WoodConnectCached"
+
+
+def _union_key(g, n_sk):
+    """Hash of the skeleton part of g (twig verts / faces come last)."""
+    ids = g["point"]["branch_id"]
+    nv = next((i for i, b in enumerate(ids) if b >= n_sk), len(ids))
+    fb = g["face_branch"]
+    nf = next((i for i, b in enumerate(fb) if b >= n_sk), len(fb))
+    pt = g["point"]
+    h = (tuple(tuple(v) for v in g["verts"][:nv]),
+         tuple(tuple(f) for f in g["faces"][:nf]),
+         tuple(tuple(tuple(c) for c in f) for f in g["uv"][:nf]),
+         tuple(tuple(pt[k][:nv]) for k in sorted(pt)),
+         tuple(tuple(n) for n in g["normals"][:nv]), tuple(fb[:nf]))
+    return hash(h)
+
+
+def _cached_union(key):
+    name = _UNION_CACHE.get(key)
+    me = bpy.data.meshes.get(name) if name else None
+    if me is None:
+        _UNION_CACHE.pop(key, None)
+    return me
+
+
+def _store_union(key, new):
+    """Keep a copy of the union result minus the twig faces."""
+    me = new.copy()
+    me.name = "_arantools_union_cache"
+    bm = bmesh.new()
+    bm.from_mesh(me)
+    lay = bm.faces.layers.bool.get(TWIG_ATTR)
+    if lay is not None:
+        bmesh.ops.delete(bm, geom=[f for f in bm.faces if f[lay]],
+                         context='FACES')
+    bm.to_mesh(me)
+    bm.free()
+    _UNION_CACHE[key] = me.name
+    while len(_UNION_CACHE) > _UNION_CACHE_MAX:
+        old = _UNION_CACHE.pop(next(iter(_UNION_CACHE)))
+        om = bpy.data.meshes.get(old)
+        if om is not None and om.users == 0:
+            bpy.data.meshes.remove(om)
+
+
+def _cache_group(cache_obj):
+    ng = bpy.data.node_groups.get(CACHE_GROUP)
+    if ng is None:
+        ng = bpy.data.node_groups.new(CACHE_GROUP, 'GeometryNodeTree')
+        ng.interface.new_socket("Geometry", in_out='INPUT',
+                                socket_type='NodeSocketGeometry')
+        ng.interface.new_socket("Geometry", in_out='OUTPUT',
+                                socket_type='NodeSocketGeometry')
+        gi = ng.nodes.new('NodeGroupInput')
+        go = ng.nodes.new('NodeGroupOutput')
+        na = ng.nodes.new('GeometryNodeInputNamedAttribute')
+        na.data_type = 'BOOLEAN'
+        na.inputs['Name'].default_value = TWIG_ATTR
+        sep = ng.nodes.new('GeometryNodeSeparateGeometry')
+        sep.domain = 'FACE'
+        oi = ng.nodes.new('GeometryNodeObjectInfo')
+        oi.name = "cache"
+        oi.transform_space = 'ORIGINAL'
+        join = ng.nodes.new('GeometryNodeJoinGeometry')
+        ng.links.new(gi.outputs[0], sep.inputs['Geometry'])
+        ng.links.new(na.outputs['Attribute'], sep.inputs['Selection'])
+        ng.links.new(oi.outputs['Geometry'], join.inputs[0])
+        ng.links.new(sep.outputs['Selection'], join.inputs[0])
+        ng.links.new(join.outputs[0], go.inputs[0])
+    ng.nodes["cache"].inputs['Object'].default_value = cache_obj
+    return ng
+
+
+def _eval_with_group(mesh, group_fn):
+    """Evaluate a temp object (mesh + one geonode modifier) → new mesh."""
+    tmp = bpy.data.objects.new("_arantools_connect_tmp", mesh)
+    bpy.context.scene.collection.objects.link(tmp)
+    try:
+        mod = tmp.modifiers.new("connect", 'NODES')
+        mod.node_group = group_fn()
+        dg = bpy.context.evaluated_depsgraph_get()
+        dg.update()
+        return bpy.data.meshes.new_from_object(
+            tmp.evaluated_get(dg), preserve_all_data_layers=True,
+            depsgraph=dg)
+    finally:
+        bpy.data.objects.remove(tmp)
+
+
+def _join_cached(mesh, cached):
+    cobj = bpy.data.objects.new("_arantools_union_cache_obj", cached)
+    bpy.context.scene.collection.objects.link(cobj)
+    try:
+        new = _eval_with_group(mesh, lambda: _cache_group(cobj))
+    finally:
+        ng = bpy.data.node_groups.get(CACHE_GROUP)
+        if ng is not None:
+            ng.nodes["cache"].inputs['Object'].default_value = None
+        bpy.data.objects.remove(cobj)
+    bm = bmesh.new()
+    bm.from_mesh(new)
+    bm.to_mesh(mesh)
+    bm.free()
+    bpy.data.meshes.remove(new)
+
+
+def connect_mesh(mesh, key=None):
     """Boolean-union the mesh with itself (every branch tube merged into
     its parent where they overlap). Face-corner data (all UVs, the color)
     and point attributes are carried over by the boolean. EXACT solver
     with Self Intersection (MANIFOLD can't union a mesh with itself).
-    Returns True when the branch count of loose parts went down."""
+    Returns True when the branch count of loose parts went down.
+    key: _union_key() of the skeleton part; a cached union with the same
+    key is reused (only the twigs are joined)."""
+    cached = _cached_union(key) if key is not None else None
+    if cached is not None:
+        _join_cached(mesh, cached)
+        return True
     n_before = len(mesh.polygons)
     parts_before = _count_parts(mesh)
     for solver in ('EXACT',):
@@ -717,6 +843,8 @@ def connect_mesh(mesh):
             bpy.data.objects.remove(tmp)
         ok = (len(new.polygons) > n_before * 0.3
               and _count_parts(new) < parts_before)
+        if ok and key is not None:
+            _store_union(key, new)
         if ok:
             bm = bmesh.new()
             bm.from_mesh(new)

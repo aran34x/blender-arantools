@@ -1,40 +1,55 @@
 """
-Leaf generator — a Python port of the artist's BS_LeafGenerator geonode
-(BS_TreeTemplate.blend), driven by a guide volume.
+Leaf generator — started as a Python port of the artist's BS_LeafGenerator
+geonode (BS_TreeTemplate.blend), driven by a guide volume. Vectorised with
+numpy (a few thousand cards build in a few hundredths of a second).
 
 The guide volume (e.g. `Cube` + "⛰ Subdivide") says WHERE the leaves go.
-It is hidden; this module fills it in steps that mirror the old geonode:
+It is shown as a wireframe; this module fills it in steps:
 
- 1. CLUMP TEMPLATE — a UV sphere (32 × 16, radius 1) with every vertex
-    below Z = Hemisphere deleted (0 = half dome, 0.64 = small cap,
-    -1 = full sphere).
- 2. CLUMPS — points scattered on the volume surface (Clump Density per
-    m²). Each clump is the template aligned to the surface normal, scaled
-    by Clump Scale × random(Size Min, Size Max), moved along the normal by
-    random(Depth Min, Depth Max) and rotated by a random euler within
-    ±Rotation Random (radians, local space).
- 3. CARDS — points scattered on the clump surfaces (Card Density per
-    10 m², the old /10). A card is 1–3 crossed 1 × 1 quads (Quads per
-    Card): the 2nd turned Spread × 90° about X, the 3rd Spread × 90°
-    about Y. Each card is aligned to the clump surface, scaled by Card
-    Scale × random(Scale Min, Scale Max), moved along the normal by
-    random(Depth Min, Depth Max), rotated within ±Rotation Random.
- 4. NORMALS — every card vertex gets a custom normal mixing the quad's
-    own normal with its clump's sphere normal (Smooth Normals; old
-    SmoothFullBushNormals) → each clump shades as one soft hemisphere.
- 5. TWIGS (Connect to Branches) — one twig per clump, from the nearest
+ 0. FIT TO TREE (Fit to Tree Size, on by default) — every length below
+    (clump / card size and depth, twig radius and wiggle) is read as
+    "for a REF_SIZE-metre tree" and scaled by the tree's bounding box
+    (skeleton + volume, largest side) / REF_SIZE; the densities are
+    divided by that factor² so a big tree gets the SAME number of leaves
+    as a small one (bigger cards, not more of them → speed stays put).
+ 1. GROUPS (old "clumps") — points scattered on the volume surface
+    (Clump Density per m²), each aligned to the surface normal, scaled by
+    Clump Scale × random(Size Min, Size Max), moved along the normal by
+    random(Depth Min, Depth Max), rotated within ±Rotation Random. Every
+    style uses them as the twig targets; only the Clumps style draws them.
+ 2. LEAVES, by Leaf Style:
+      CLUMPS  — the old "blob": each group is a hemisphere (unit UV sphere
+                cut at Z = Hemisphere); cards (Card Density per 10 m² of
+                hemisphere) sit on it, 1–3 crossed quads each.
+      SINGLE  — one flat card per leaf, straight on the volume surface
+                (Card Density per 10 m² of volume), facing out (Face Up
+                tilts them toward the sky).
+      CROSSED — like Single, but 2–3 crossed quads per leaf.
+      SPRAYS  — a fan of Cards per Spray leaves radiating from one point
+                on the volume, lifted by Spray Lift (like the leaves at
+                the end of a twig).
+    Cards are Aspect wide × 1 tall, × Card Scale × random(Scale Min, Max),
+    moved along the normal by random(Depth Min, Depth Max), rotated within
+    ±Rotation Random.
+ 3. NORMALS — every card corner gets a custom normal mixing the quad's own
+    normal with a "soft" normal (Smooth Normals): the clump's sphere
+    normal for Clumps. The other styles place the cards on the RAW volume
+    and take the soft normal from Normals From: CLUMPS = the sphere of the
+    nearest group (the groups act as invisible normal spheres), SURFACE =
+    the volume's own smooth normal → the foliage shades as soft masses.
+ 4. TWIGS (Twigs to Clumps) — one twig per group, from the nearest
     skeleton point whose radius is inside the Attach range (fraction of
-    the trunk radius) to the clump CENTRE. Tapered with the old radius
+    the trunk radius) to the group CENTRE. Tapered with the old radius
     curve, wiggled with a bell-shaped random offset. Handed to
     tree_wood_gen as extra branches (real wood with the normal encoding).
 
-Clumps and cards have separate seeds so either can be re-rolled alone.
+Groups and cards have separate seeds so either can be re-rolled alone.
 
 Debug (leaf_debug) writes an intermediate step into the leaves object
 instead of the cards: CLUMP_POINTS (surface point + normal tick + line to
-the offset clump centre), CLUMPS (the hemispheres), CARD_POINTS (clumps +
-card sample ticks), CARDS_FLAT (cards, plain normals), NORMALS (cards +
-a tick along every custom normal).
+the offset group centre), CLUMPS (the hemispheres), CARD_POINTS (clumps for
+the Clumps style + card sample ticks), CARDS_FLAT (cards, plain normals),
+NORMALS (cards + a tick along every custom normal).
 
 Everything is in the TREE's local space; the leaves object is parented to
 the tree (origin = tree origin, which the Leaves UV geonode's RELATIVE
@@ -42,45 +57,53 @@ sampling needs).
 """
 
 import math
-import random
-from bisect import bisect_left
 
-from mathutils import Euler, Matrix, Vector
-from mathutils.geometry import intersect_point_line
+import numpy as np
 
 LEAVES_OF_KEY = "arantools_leaves_of"     # on the generated leaves object
 VOLUME_OF_KEY = "arantools_volume_of"     # on the guide volume
 MAX_CLUMPS = 2000
-MAX_CARDS = 60000
+MAX_CARDS = 40000          # leaves (a crossed card / spray counts once)
+MAX_QUADS = 120000
+REF_SIZE = 10.0            # Fit to Tree: the settings are for a 10 m tree
 
 # Old geonode radius curve along a connector twig (Float Curve node).
 _TWIG_TAPER = ((0.0, 1.0), (0.218, 0.562), (0.555, 0.437),
                (0.845, 0.262), (1.0, 0.0))
 _TWIG_SEGMENTS = 8
 
+STYLES = ('CLUMPS', 'SINGLE', 'CROSSED', 'SPRAYS')
+
 
 class LeafSettings:
     _MAP = {
+        "style": ("leaf_style", 'SINGLE'),
+        "fit": ("leaf_fit_tree", True),
         "clump_seed": ("leaf_clump_seed", 89),
-        "clump_density": ("leaf_clump_density", 0.031),
-        "clump_scale": ("leaf_clump_scale", 2.414),
+        "clump_density": ("leaf_clump_density", 0.4),
+        "clump_scale": ("leaf_clump_scale", 1.2),
         "hemisphere": ("leaf_hemisphere_cut", 0.636),
         "clump_size_min": ("leaf_clump_size_min", 0.871),
         "clump_size_max": ("leaf_clump_size_max", 1.0),
-        "clump_depth_min": ("leaf_clump_depth_min", -3.511),
-        "clump_depth_max": ("leaf_clump_depth_max", 0.19),
+        "clump_depth_min": ("leaf_clump_depth_min", -1.5),
+        "clump_depth_max": ("leaf_clump_depth_max", 0.1),
         "clump_rot": ("leaf_clump_rot_random", 0.486),
         "card_seed": ("leaf_card_seed", 89),
-        "card_density": ("leaf_card_density", 5.812),
-        "card_scale": ("leaf_card_scale", 2.556),
+        "card_density": ("leaf_card_density", 30.0),
+        "card_scale": ("leaf_card_scale", 0.9),
         "card_scale_min": ("leaf_card_scale_min", 1.012),
         "card_scale_max": ("leaf_card_scale_max", 1.0),
-        "card_depth_min": ("leaf_card_depth_min", -1.134),
-        "card_depth_max": ("leaf_card_depth_max", 0.154),
+        "card_depth_min": ("leaf_card_depth_min", -0.4),
+        "card_depth_max": ("leaf_card_depth_max", 0.1),
         "card_rot": ("leaf_card_rot_random", 0.673),
+        "aspect": ("leaf_card_aspect", 1.0),
+        "face_up": ("leaf_face_up", 0.0),
         "quads": ("leaf_quads_per_card", 3),
         "spread": ("leaf_card_spread", 1.0),
+        "spray_cards": ("leaf_spray_cards", 5),
+        "spray_lift": ("leaf_spray_lift", 0.3),
         "smooth": ("leaf_smooth_normals", 0.973),
+        "normal_src": ("leaf_normal_source", 'CLUMPS'),
         "connect": ("leaf_connect", True),
         "twig_radius": ("leaf_twig_radius", 0.05),
         "twig_wiggle": ("leaf_twig_wiggle", 0.5),
@@ -97,78 +120,151 @@ class LeafSettings:
 
 
 SIGNATURE_PROPS = tuple(p for p, _d in LeafSettings._MAP.values())
+# Settings that only change the cards (not the groups / twigs → not the
+# wood). Used by the watcher to skip the wood when only these moved.
+CARD_ONLY_PROPS = (
+    "leaf_style", "leaf_card_seed", "leaf_card_density", "leaf_card_scale",
+    "leaf_card_scale_min", "leaf_card_scale_max", "leaf_card_depth_min",
+    "leaf_card_depth_max", "leaf_card_rot_random", "leaf_card_aspect",
+    "leaf_face_up", "leaf_quads_per_card", "leaf_card_spread",
+    "leaf_spray_cards", "leaf_spray_lift", "leaf_smooth_normals",
+    "leaf_normal_source",
+    "leaf_hemisphere_cut", "leaf_debug")
 
 
 # ============================================================================
-# Helpers
+# Vector helpers (numpy, row vectors)
 # ============================================================================
 
-def _perp(n):
-    a = Vector((0, 0, 1)) if abs(n.z) < 0.9 else Vector((1, 0, 0))
-    t = a - n * a.dot(n)
-    return t.normalized()
+def _norm(v):
+    ln = np.linalg.norm(v, axis=-1, keepdims=True)
+    return v / np.maximum(ln, 1e-12)
 
 
-def _frame(n):
-    """3x3 rotation whose Z = n (like Distribute Points on Faces)."""
-    z = n.normalized()
-    x = _perp(z)
-    y = z.cross(x)
-    return Matrix((x, y, z)).transposed()
+def _frames(n):
+    """(N,3,3) rotations whose Z column = n (like Distribute Points on
+    Faces): columns x, y, z."""
+    z = _norm(n)
+    a = np.zeros_like(z)
+    side = np.abs(z[:, 2]) < 0.9
+    a[side, 2] = 1.0
+    a[~side, 0] = 1.0
+    x = _norm(a - z * np.sum(a * z, axis=1, keepdims=True))
+    y = np.cross(z, x)
+    return np.stack((x, y, z), axis=2)
 
 
-def _rand_euler(rng, amount):
-    return Euler((rng.uniform(-amount, amount), rng.uniform(-amount, amount),
-                  rng.uniform(-amount, amount))).to_matrix()
+def _rot_x(a):
+    c, s = np.cos(a), np.sin(a)
+    o, z = np.ones_like(a), np.zeros_like(a)
+    return np.stack((np.stack((o, z, z), -1), np.stack((z, c, -s), -1),
+                     np.stack((z, s, c), -1)), -2)
 
 
-def _area_sampler(tris):
-    cum, total = [], 0.0
-    for t in tris:
-        total += t[-1]
-        cum.append(total)
-    return cum, total
+def _rot_y(a):
+    c, s = np.cos(a), np.sin(a)
+    o, z = np.ones_like(a), np.zeros_like(a)
+    return np.stack((np.stack((c, z, s), -1), np.stack((z, o, z), -1),
+                     np.stack((-s, z, c), -1)), -2)
 
 
-def _pick(rng, tris, cum, total):
-    k = min(bisect_left(cum, rng.uniform(0.0, total)), len(tris) - 1)
-    a, b, c = tris[k][0], tris[k][1], tris[k][2]
-    r1, r2 = rng.random(), rng.random()
-    if r1 + r2 > 1:
-        r1, r2 = 1 - r1, 1 - r2
-    return k, a + (b - a) * r1 + (c - a) * r2
+def _rot_z(a):
+    c, s = np.cos(a), np.sin(a)
+    o, z = np.ones_like(a), np.zeros_like(a)
+    return np.stack((np.stack((c, -s, z), -1), np.stack((s, c, z), -1),
+                     np.stack((z, z, o), -1)), -2)
 
+
+def _rand_euler(rng, n, amount):
+    """(N,3,3) random XYZ euler rotations within ±amount (Rz·Ry·Rx, like
+    mathutils Euler.to_matrix)."""
+    e = rng.uniform(-amount, amount, (n, 3)) if amount > 0 else \
+        np.zeros((n, 3))
+    return _rot_z(e[:, 2]) @ _rot_y(e[:, 1]) @ _rot_x(e[:, 0])
+
+
+def _uniform(rng, n, lo, hi):
+    return rng.uniform(min(lo, hi), max(lo, hi), n) if hi != lo else \
+        np.full(n, float(lo))
+
+
+def _bary(rng, n):
+    r1, r2 = rng.random(n), rng.random(n)
+    flip = r1 + r2 > 1
+    r1[flip], r2[flip] = 1 - r1[flip], 1 - r2[flip]
+    return r1, r2
+
+
+def _sample_tris(rng, n, a, b, c, area):
+    """n area-weighted random points on triangles (a, b, c: (T,3)).
+    Returns (triangle index, r1, r2, point)."""
+    cum = np.cumsum(area)
+    k = np.minimum(np.searchsorted(cum, rng.random(n) * cum[-1]),
+                   len(area) - 1)
+    r1, r2 = _bary(rng, n)
+    p = a[k] + (b[k] - a[k]) * r1[:, None] + (c[k] - a[k]) * r2[:, None]
+    return k, r1, r2, p
+
+
+def _mat4(m):
+    return np.array([[m[i][j] for j in range(4)] for i in range(4)])
+
+
+# ============================================================================
+# Inputs
+# ============================================================================
 
 def _volume_tris(tree, volume, depsgraph):
+    """The evaluated volume in tree space: dict of (T,3) arrays a, b, c
+    (corners), na, nb, nc (smooth vertex normals), fn (face normal) and
+    area (T,)."""
     ev = volume.evaluated_get(depsgraph)
     me = ev.to_mesh()
     try:
         me.calc_loop_triangles()
-        to_tree = tree.matrix_world.inverted() @ volume.matrix_world
-        nmat = to_tree.to_3x3().inverted().transposed()
-        co = [to_tree @ v.co for v in me.vertices]
-        tris = []
-        for lt in me.loop_triangles:
-            a, b, c = (co[i] for i in lt.vertices)
-            area = (b - a).cross(c - a).length * 0.5
-            if area > 1e-12:
-                tris.append((a, b, c, (nmat @ lt.normal).normalized(), area))
+        nv, nt = len(me.vertices), len(me.loop_triangles)
+        if nt == 0:
+            return None
+        co = np.empty(nv * 3)
+        me.vertices.foreach_get("co", co)
+        vn = np.empty(nv * 3)
+        me.vertex_normals.foreach_get("vector", vn)
+        tri = np.empty(nt * 3, dtype=np.int64)
+        me.loop_triangles.foreach_get("vertices", tri)
     finally:
         ev.to_mesh_clear()
-    return tris
+    m = _mat4(tree.matrix_world.inverted() @ volume.matrix_world)
+    co = co.reshape(-1, 3) @ m[:3, :3].T + m[:3, 3]
+    nmat = np.linalg.inv(m[:3, :3]).T
+    vn = _norm(vn.reshape(-1, 3) @ nmat.T)
+    tri = tri.reshape(-1, 3)
+    a, b, c = co[tri[:, 0]], co[tri[:, 1]], co[tri[:, 2]]
+    cr = np.cross(b - a, c - a)
+    area = np.linalg.norm(cr, axis=1) * 0.5
+    ok = area > 1e-12
+    return {"a": a[ok], "b": b[ok], "c": c[ok], "fn": _norm(cr[ok]),
+            "na": vn[tri[ok, 0]], "nb": vn[tri[ok, 1]], "nc": vn[tri[ok, 2]],
+            "area": area[ok], "co": co}
+
+
+_TEMPLATE_CACHE = {}
 
 
 def hemisphere_template(cut, segments=32, rings=16):
     """Unit UV sphere with every vertex below Z = cut deleted (faces using
-    a deleted vertex go too). Returns (verts, faces)."""
-    verts = [Vector((0, 0, 1))]
+    a deleted vertex go too). Returns (verts (V,3) array, faces list)."""
+    key = (round(cut, 6), segments, rings)
+    hit = _TEMPLATE_CACHE.get(key)
+    if hit is not None:
+        return hit
+    verts = [(0.0, 0.0, 1.0)]
     for r in range(1, rings):
         phi = math.pi * r / rings
         z, s = math.cos(phi), math.sin(phi)
         for k in range(segments):
             th = 2 * math.pi * k / segments
-            verts.append(Vector((s * math.cos(th), s * math.sin(th), z)))
-    verts.append(Vector((0, 0, -1)))
+            verts.append((s * math.cos(th), s * math.sin(th), z))
+    verts.append((0.0, 0.0, -1.0))
     bottom = len(verts) - 1
     faces = []
     for k in range(segments):
@@ -181,7 +277,7 @@ def hemisphere_template(cut, segments=32, rings=16):
     last = 1 + (rings - 2) * segments
     for k in range(segments):
         faces.append((last + k, bottom, last + (k + 1) % segments))
-    keep = [v.z >= cut - 1e-6 for v in verts]
+    keep = [v[2] >= cut - 1e-6 for v in verts]
     remap, out_v = {}, []
     for i, v in enumerate(verts):
         if keep[i]:
@@ -189,7 +285,20 @@ def hemisphere_template(cut, segments=32, rings=16):
             out_v.append(v)
     out_f = [tuple(remap[i] for i in f) for f in faces
              if all(keep[i] for i in f)]
-    return out_v, out_f
+    res = (np.array(out_v, dtype=float).reshape(-1, 3), out_f)
+    _TEMPLATE_CACHE[key] = res
+    return res
+
+
+def _template_tris(tv, tf):
+    tris = [(f[0], f[j], f[j + 1]) for f in tf for j in range(1, len(f) - 1)]
+    if not tris:
+        return None
+    t = np.array(tris)
+    a, b, c = tv[t[:, 0]], tv[t[:, 1]], tv[t[:, 2]]
+    area = np.linalg.norm(np.cross(b - a, c - a), axis=1) * 0.5
+    ok = area > 1e-12
+    return a[ok], b[ok], c[ok], area[ok]
 
 
 def _taper(t):
@@ -200,185 +309,298 @@ def _taper(t):
     return 0.0
 
 
+def tree_size(vol, segs):
+    """Largest side of the bounding box of the volume + skeleton (tree
+    space)."""
+    pts = [vol["co"]] if vol is not None else []
+    if segs:
+        pts.append(np.array([tuple(s[2]) for s in segs]
+                            + [tuple(s[3]) for s in segs], dtype=float))
+    if not pts:
+        return REF_SIZE
+    p = np.concatenate(pts)
+    return float(max(np.max(p.max(0) - p.min(0)), 1e-3))
+
+
 # ============================================================================
 # Planner
 # ============================================================================
 
+def _quad_corners(aspect, base=False):
+    w = 0.5 * aspect
+    y0, y1 = (0.0, 1.0) if base else (-0.5, 0.5)
+    return np.array(((-w, y0, 0), (w, y0, 0), (w, y1, 0), (-w, y1, 0)),
+                    dtype=float)
+
+
+def _build_cards(pos, R, s, quad_rots, corners):
+    """Quads for cards at pos (N,3), rotation R (N,3,3), size s (N).
+    quad_rots: (Q,3,3). Returns verts (N,Q,4,3), face normals (N,Q,3)."""
+    qc = np.einsum('qij,kj->qki', quad_rots, corners)          # (Q,4,3)
+    v = pos[:, None, None, :] + s[:, None, None, None] * \
+        np.einsum('nij,qkj->nqki', R, qc)
+    fn = np.einsum('nij,qj->nqi', R, quad_rots[:, :, 2])
+    return v, fn
+
+
 def plan(tree, volume, segs, trunk_r, cfg, depsgraph):
     """Run every step. Returns a dict with clumps, cards, twigs and the
     debug geometry for cfg.debug."""
-    out = {"clumps": [], "cards": [], "twigs": [], "debug": None,
-           "n_clumps": 0, "n_cards": 0}
-    tris = _volume_tris(tree, volume, depsgraph)
-    if not tris:
+    out = {"clumps": None, "cards": None, "twigs": [], "debug": None,
+           "n_clumps": 0, "n_cards": 0, "unit": 1.0, "size": 0.0}
+    vol = _volume_tris(tree, volume, depsgraph)
+    if vol is None:
         return out
-    cum, total = _area_sampler(tris)
+    size = tree_size(vol, segs)
+    unit = size / REF_SIZE if cfg.fit else 1.0
+    out["unit"], out["size"] = unit, size
+    vtotal = float(vol["area"].sum())
 
-    # ── 1 + 2: clumps ─────────────────────────────────────────────────
-    tv, tf = hemisphere_template(cfg.hemisphere)
-    rng = random.Random(cfg.clump_seed)
-    n_clumps = min(MAX_CLUMPS, int(round(cfg.clump_density * total)))
-    clumps = []
-    for _ in range(n_clumps):
-        k, p = _pick(rng, tris, cum, total)
-        n = tris[k][3]
-        R0 = _frame(n)
-        s = cfg.clump_scale * rng.uniform(cfg.clump_size_min,
-                                          cfg.clump_size_max)
-        depth = rng.uniform(cfg.clump_depth_min, cfg.clump_depth_max)
-        rot = R0 @ _rand_euler(rng, cfg.clump_rot)
-        center = p + n * depth
-        clumps.append({"surface": p, "normal": n, "center": center,
-                       "rot": rot, "scale": s})
+    # ── 1: groups (clumps) ────────────────────────────────────────────
+    rng = np.random.default_rng(int(cfg.clump_seed) & 0x7fffffff)
+    n_cl = int(min(MAX_CLUMPS, round(cfg.clump_density / unit ** 2
+                                     * vtotal)))
+    if n_cl > 0:
+        k, _r1, _r2, p = _sample_tris(rng, n_cl, vol["a"], vol["b"],
+                                      vol["c"], vol["area"])
+        n = vol["fn"][k]
+        s = cfg.clump_scale * unit * _uniform(rng, n_cl, cfg.clump_size_min,
+                                              cfg.clump_size_max)
+        depth = _uniform(rng, n_cl, cfg.clump_depth_min,
+                         cfg.clump_depth_max) * unit
+        rot = _frames(n) @ _rand_euler(rng, n_cl, cfg.clump_rot)
+        clumps = {"surface": p, "normal": n, "center": p + n * depth[:, None],
+                  "rot": rot, "scale": s}
+    else:
+        clumps = {"surface": np.zeros((0, 3)), "normal": np.zeros((0, 3)),
+                  "center": np.zeros((0, 3)), "rot": np.zeros((0, 3, 3)),
+                  "scale": np.zeros(0)}
     out["clumps"] = clumps
-    out["n_clumps"] = len(clumps)
+    out["n_clumps"] = n_cl
 
-    # Realized clump triangles (for card sampling) per clump.
-    ctris = []
-    for ci, c in enumerate(clumps):
-        M = c["rot"] * c["scale"]
-        wv = [c["center"] + M @ v for v in tv]
-        for f in tf:
-            for j in range(1, len(f) - 1):
-                a, b, d = wv[f[0]], wv[f[j]], wv[f[j + 1]]
-                area = (b - a).cross(d - a).length * 0.5
-                if area > 1e-12:
-                    ctris.append((a, b, d, ci, area))
-        c["verts"] = wv
+    # ── 2 + 3: cards ──────────────────────────────────────────────────
+    out["cards"] = _plan_cards(cfg, unit, vol, vtotal, clumps)
+    out["n_cards"] = out["cards"]["n"]
 
-    # ── 3 + 4: cards ──────────────────────────────────────────────────
-    cards = []
-    if ctris:
-        ccum, ctotal = _area_sampler(ctris)
-        crng = random.Random(cfg.card_seed * 7919 + 13)
-        n_cards = min(MAX_CARDS,
-                      int(round(cfg.card_density / 10.0 * ctotal)))
-        quad_rots = [Matrix.Identity(3)]
-        if cfg.quads > 1:
-            quad_rots.append(Euler((math.pi / 2 * cfg.spread, 0, 0))
-                             .to_matrix())
-        if cfg.quads > 2:
-            quad_rots.append(Euler((0, math.pi / 2 * cfg.spread, 0))
-                             .to_matrix())
-        corners = (Vector((-0.5, -0.5, 0)), Vector((0.5, -0.5, 0)),
-                   Vector((0.5, 0.5, 0)), Vector((-0.5, 0.5, 0)))
-        for _ in range(n_cards):
-            k, p = _pick(crng, ctris, ccum, ctotal)
-            ci = ctris[k][3]
-            c = clumps[ci]
-            n = (p - c["center"])
-            n = n.normalized() if n.length_squared > 1e-12 else c["normal"]
-            R0 = _frame(n)
-            s = cfg.card_scale * crng.uniform(cfg.card_scale_min,
-                                              cfg.card_scale_max)
-            depth = crng.uniform(cfg.card_depth_min, cfg.card_depth_max)
-            R = R0 @ _rand_euler(crng, cfg.card_rot)
-            pos = p + n * depth
-            quads = []
-            for qr in quad_rots:
-                M = R @ qr
-                vs = [pos + (M @ v) * s for v in corners]
-                fn = (M @ Vector((0, 0, 1))).normalized()
-                quads.append((vs, fn))
-            cards.append({"pos": pos, "sample": p, "normal": n,
-                          "clump": ci, "quads": quads, "size": s})
-    out["cards"] = cards
-    out["n_cards"] = len(cards)
-
-    # ── 5: twigs to the clump centres ─────────────────────────────────
-    twigs = []
-    if cfg.connect and segs:
-        lo, hi = cfg.attach_min * trunk_r, cfg.attach_max * trunk_r
-        allowed = [s for s in segs
-                   if max(s[4], s[5]) >= lo and min(s[4], s[5]) <= hi]
-        trng = random.Random(cfg.clump_seed * 31 + 7)
-        for c in clumps:
-            target = c["center"]
-            best = None
-            for bid, depth, a, b, ra, rb in (allowed or segs):
-                q, f = intersect_point_line(target, a, b)
-                f = max(0.0, min(1.0, f))
-                q = a.lerp(b, f)
-                d = (target - q).length_squared
-                if best is None or d < best[0]:
-                    best = (d, bid, depth, q, a, b, ra + (rb - ra) * f)
-            _, bid, depth, q, a, b, pr = best
-            L = (target - q).length
-            if L < 1e-3:
-                continue
-            r0 = min(cfg.twig_radius, pr * 0.6) if pr > 0 else cfg.twig_radius
-            side = Vector((trng.uniform(-1, 1), trng.uniform(-1, 1),
-                           trng.uniform(-0.3, 1)))
-            path = []
-            for i in range(_TWIG_SEGMENTS + 1):
-                t = i / _TWIG_SEGMENTS
-                bell = math.sin(math.pi * t) * 0.7
-                pos = q.lerp(target, t) + side * (bell * cfg.twig_wiggle)
-                path.append((pos, r0 * _taper(t), t))
-            twigs.append({"parent_id": bid, "depth": depth + 1,
-                          "path": path, "radius": r0,
-                          "seg_a": a, "seg_b": b, "parent_r": pr})
-    out["twigs"] = twigs
+    # ── 4: twigs to the group centres ─────────────────────────────────
+    if cfg.connect and segs and n_cl:
+        out["twigs"] = _plan_twigs(cfg, unit, segs, trunk_r,
+                                   clumps["center"])
 
     # ── Debug geometry ────────────────────────────────────────────────
     if cfg.debug != 'FINAL':
-        out["debug"] = _debug_geometry(cfg.debug, clumps, tf, cards, cfg)
+        out["debug"] = _debug_geometry(cfg, out)
     return out
 
 
-def card_normals(card, clumps, smooth):
-    """Per corner custom normals of one card: mix(quad normal, clump
-    sphere normal at the corner, smooth)."""
-    c = clumps[card["clump"]]
-    res = []
-    for vs, fn in card["quads"]:
-        for v in vs:
-            sn = v - c["center"]
-            sn = sn.normalized() if sn.length_squared > 1e-12 else fn
-            res.append(fn.lerp(sn, smooth).normalized())
-    return res
+def _plan_cards(cfg, unit, vol, vtotal, clumps):
+    crng = np.random.default_rng((int(cfg.card_seed) * 7919 + 13)
+                                 & 0x7fffffff)
+    style = cfg.style if cfg.style in STYLES else 'CLUMPS'
+    empty = {"n": 0, "verts": np.zeros((0, 1, 4, 3)),
+             "normals": np.zeros((0, 1, 4, 3)), "sample": np.zeros((0, 3)),
+             "dir": np.zeros((0, 3)), "size": np.zeros(0)}
+    dens = cfg.card_density / 10.0 / unit ** 2
+    if style == 'CLUMPS':
+        tv, tf = hemisphere_template(cfg.hemisphere)
+        tt = _template_tris(tv, tf)
+        nc = len(clumps["scale"])
+        if tt is None or nc == 0:
+            return empty
+        ta, tb, tc, tarea = tt
+        weights = clumps["scale"] ** 2 * tarea.sum()
+        n = int(min(MAX_CARDS, round(dens * weights.sum())))
+        if n <= 0:
+            return empty
+        ci = np.minimum(np.searchsorted(np.cumsum(weights),
+                                        crng.random(n) * weights.sum()),
+                        nc - 1)
+        _k, _r1, _r2, pl = _sample_tris(crng, n, ta, tb, tc, tarea)
+        rot = clumps["rot"][ci]
+        nrm = _norm(np.einsum('nij,nj->ni', rot, pl))
+        sample = clumps["center"][ci] + clumps["scale"][ci, None] * \
+            np.einsum('nij,nj->ni', rot, pl)
+        soft_center = clumps["center"][ci]
+    else:
+        n = int(min(MAX_CARDS, round(dens * vtotal)))
+        if n <= 0:
+            return empty
+        k, r1, r2, sample = _sample_tris(crng, n, vol["a"], vol["b"],
+                                         vol["c"], vol["area"])
+        r0 = 1.0 - r1 - r2
+        nrm = _norm(vol["na"][k] * r0[:, None] + vol["nb"][k] * r1[:, None]
+                    + vol["nc"][k] * r2[:, None])
+        soft_center = None
+        cc = clumps["center"]
+        if cfg.normal_src == 'CLUMPS' and len(cc):
+            # Nearest group sphere: its normal is blended in below.
+            near = np.empty(n, dtype=np.int64)
+            for c0 in range(0, n, 2048):
+                d = np.sum((sample[c0:c0 + 2048, None, :] - cc[None]) ** 2,
+                           axis=2)
+                near[c0:c0 + 2048] = np.argmin(d, axis=1)
+            soft_center = cc[near]
+    soft_n = nrm
+    face = nrm
+    if cfg.face_up > 0:
+        face = _norm(nrm * (1 - cfg.face_up)
+                     + np.array((0, 0, 1.0)) * cfg.face_up)
+    s = cfg.card_scale * unit * _uniform(crng, n, cfg.card_scale_min,
+                                         cfg.card_scale_max)
+    depth = _uniform(crng, n, cfg.card_depth_min, cfg.card_depth_max) * unit
+    pos = sample + nrm * depth[:, None]
+    R = _frames(face) @ _rand_euler(crng, n, cfg.card_rot)
+
+    aspect = max(0.05, cfg.aspect)
+    if style == 'SPRAYS':
+        k_sp = max(1, int(cfg.spray_cards))
+        theta = (2 * math.pi * np.arange(k_sp) / k_sp)
+        lift = cfg.spray_lift * math.pi / 2       # Y axis toward +Z
+        quad_rots = _rot_z(theta) @ _rot_x(np.full(k_sp, lift))
+        corners = _quad_corners(aspect, base=True)
+    else:
+        q = 1 if style == 'SINGLE' else max(1, min(3, int(cfg.quads)))
+        if style == 'CROSSED':
+            q = max(2, q)
+        rots = [np.eye(3)]
+        if q > 1:
+            rots.append(_rot_x(np.array([math.pi / 2 * cfg.spread]))[0])
+        if q > 2:
+            rots.append(_rot_y(np.array([math.pi / 2 * cfg.spread]))[0])
+        quad_rots = np.array(rots)
+        corners = _quad_corners(aspect)
+    nq = len(quad_rots)
+    if n * nq > MAX_QUADS:
+        keep = max(1, MAX_QUADS // nq)
+        pos, R, s, sample, nrm, soft_n = (pos[:keep], R[:keep], s[:keep],
+                                          sample[:keep], nrm[:keep],
+                                          soft_n[:keep])
+        if soft_center is not None:
+            soft_center = soft_center[:keep]
+        n = keep
+    verts, fn = _build_cards(pos, R, s, quad_rots, corners)
+    # Custom normals: mix(quad normal, soft normal, Smooth Normals).
+    fnc = np.broadcast_to(fn[:, :, None, :], verts.shape)
+    if soft_center is not None:
+        sn = _norm(verts - soft_center[:, None, None, :])
+    else:
+        sn = np.broadcast_to(soft_n[:, None, None, :], verts.shape)
+    t = float(cfg.smooth)
+    normals = _norm(fnc * (1 - t) + sn * t)
+    return {"n": n, "verts": verts, "normals": normals, "flat": fn,
+            "sample": sample, "dir": nrm, "size": s}
 
 
-def _debug_geometry(mode, clumps, tf, cards, cfg):
-    verts, edges, faces = [], [], []
+def _plan_twigs(cfg, unit, segs, trunk_r, centers):
+    lo, hi = cfg.attach_min * trunk_r, cfg.attach_max * trunk_r
+    allowed = [s for s in segs
+               if max(s[4], s[5]) >= lo and min(s[4], s[5]) <= hi] or segs
+    A = np.array([tuple(s[2]) for s in allowed], dtype=float)
+    B = np.array([tuple(s[3]) for s in allowed], dtype=float)
+    RA = np.array([s[4] for s in allowed], dtype=float)
+    RB = np.array([s[5] for s in allowed], dtype=float)
+    AB = B - A
+    L2 = np.maximum(np.sum(AB * AB, axis=1), 1e-18)
+    best_i = np.empty(len(centers), dtype=np.int64)
+    best_f = np.empty(len(centers))
+    for c0 in range(0, len(centers), 256):
+        P = centers[c0:c0 + 256]
+        f = np.clip(np.einsum('psk,sk->ps', P[:, None, :] - A[None], AB)
+                    / L2, 0.0, 1.0)
+        Q = A[None] + AB[None] * f[..., None]
+        d = np.sum((P[:, None, :] - Q) ** 2, axis=2)
+        i = np.argmin(d, axis=1)
+        best_i[c0:c0 + 256] = i
+        best_f[c0:c0 + 256] = f[np.arange(len(P)), i]
+    trng = np.random.default_rng((int(cfg.clump_seed) * 31 + 7) & 0x7fffffff)
+    side = np.stack((trng.uniform(-1, 1, len(centers)),
+                     trng.uniform(-1, 1, len(centers)),
+                     trng.uniform(-0.3, 1, len(centers))), axis=1)
+    from mathutils import Vector
+    twigs = []
+    twig_r = cfg.twig_radius * unit
+    wiggle = cfg.twig_wiggle * unit
+    for ci, target in enumerate(centers):
+        si, f = best_i[ci], best_f[ci]
+        bid, depth = allowed[si][0], allowed[si][1]
+        a, b = allowed[si][2], allowed[si][3]
+        q = A[si] + AB[si] * f
+        pr = RA[si] + (RB[si] - RA[si]) * f
+        L = float(np.linalg.norm(target - q))
+        if L < 1e-3 * unit:
+            continue
+        r0 = min(twig_r, pr * 0.6) if pr > 0 else twig_r
+        path = []
+        for i in range(_TWIG_SEGMENTS + 1):
+            t = i / _TWIG_SEGMENTS
+            bell = math.sin(math.pi * t) * 0.7
+            p = q + (target - q) * t + side[ci] * (bell * wiggle)
+            path.append((Vector(p), r0 * _taper(t), t))
+        twigs.append({"parent_id": bid, "depth": depth + 1, "path": path,
+                      "radius": r0, "seg_a": a, "seg_b": b,
+                      "parent_r": float(pr)})
+    return twigs
 
-    def line(a, b):
-        i = len(verts)
-        verts.extend((a, b))
-        edges.append((i, i + 1))
+
+# ============================================================================
+# Debug views
+# ============================================================================
+
+def _debug_geometry(cfg, res):
+    """(verts (V,3) array, edges (E,2) array, quads / faces list)."""
+    cl, cd = res["clumps"], res["cards"]
+    vparts, eparts, faces = [], [], []
+    count = [0]
+
+    def lines(a, b):
+        if not len(a):
+            return
+        i0 = count[0]
+        m = len(a)
+        v = np.empty((m * 2, 3))
+        v[0::2], v[1::2] = a, b
+        vparts.append(v)
+        eparts.append(i0 + np.arange(m * 2).reshape(-1, 2))
+        count[0] += m * 2
+
+    def quads(v):
+        i0 = count[0]
+        v = v.reshape(-1, 3)
+        vparts.append(v)
+        faces.extend((i0 + np.arange(len(v)).reshape(-1, 4)).tolist())
+        count[0] += len(v)
 
     def add_clumps():
-        for c in clumps:
-            base = len(verts)
-            verts.extend(c["verts"])
-            faces.extend(tuple(base + i for i in f) for f in tf)
+        tv, tf = hemisphere_template(cfg.hemisphere)
+        for c in range(len(cl["scale"])):
+            i0 = count[0]
+            vparts.append(cl["center"][c] + cl["scale"][c] *
+                          (tv @ cl["rot"][c].T))
+            faces.extend(tuple(i0 + i for i in f) for f in tf)
+            count[0] += len(tv)
 
+    mode = cfg.debug
     if mode == 'CLUMP_POINTS':
-        for c in clumps:
-            tick = max(0.3, c["scale"] * 0.3)
-            line(c["surface"], c["surface"] + c["normal"] * tick)
-            line(c["surface"], c["center"])
+        tick = np.maximum(0.3 * res["unit"], cl["scale"] * 0.3)[:, None]
+        lines(cl["surface"], cl["surface"] + cl["normal"] * tick)
+        lines(cl["surface"], cl["center"])
     elif mode == 'CLUMPS':
         add_clumps()
     elif mode == 'CARD_POINTS':
-        add_clumps()
-        for cd in cards:
-            line(cd["sample"], cd["sample"] + cd["normal"] * 0.4 * cd["size"])
+        if cfg.style == 'CLUMPS':
+            add_clumps()
+        lines(cd["sample"], cd["sample"] + cd["dir"] *
+              (0.4 * cd["size"])[:, None])
     elif mode in ('CARDS_FLAT', 'NORMALS'):
-        for cd in cards:
-            for vs, _fn in cd["quads"]:
-                i = len(verts)
-                verts.extend(vs)
-                faces.append((i, i + 1, i + 2, i + 3))
+        quads(cd["verts"])
         if mode == 'NORMALS':
-            for cd in cards:
-                ns = card_normals(cd, clumps, cfg.smooth)
-                k = 0
-                for vs, _fn in cd["quads"]:
-                    for v in vs:
-                        line(v, v + ns[k] * 0.3 * cd["size"])
-                        k += 1
-    return verts, edges, faces
+            v = cd["verts"].reshape(-1, 3)
+            nn = cd["normals"].reshape(-1, 3)
+            sz = np.repeat(cd["size"], cd["verts"].shape[1] * 4)
+            lines(v, v + nn * (0.3 * sz)[:, None])
+    v = np.concatenate(vparts) if vparts else np.zeros((0, 3))
+    e = np.concatenate(eparts) if eparts else np.zeros((0, 2), dtype=int)
+    return v, e, faces
 
 
 # ============================================================================
@@ -394,6 +616,8 @@ def _clear(mesh):
                 mesh.attributes.remove(a)
             except RuntimeError:
                 pass
+    for uv in list(mesh.uv_layers):
+        mesh.uv_layers.remove(uv)
 
 
 def write_leaves(mesh, result, cfg):
@@ -402,30 +626,33 @@ def write_leaves(mesh, result, cfg):
     _clear(mesh)
     if result["debug"] is not None:
         v, e, f = result["debug"]
-        if v:
-            mesh.from_pydata([tuple(x) for x in v], e, f)
+        if len(v):
+            mesh.from_pydata(v.tolist(), e.tolist(), f)
         mesh.update()
         return
     cards = result["cards"]
-    if not cards:
+    if cards is None or cards["n"] == 0:
         mesh.update()
         return
-    verts, faces, card_id = [], [], []
-    for ci, cd in enumerate(cards):
-        for vs, _fn in cd["quads"]:
-            i = len(verts)
-            verts.extend(tuple(x) for x in vs)
-            faces.append((i, i + 1, i + 2, i + 3))
-            card_id.append(ci)
-    mesh.from_pydata(verts, [], faces)
+    V = cards["verts"]
+    n, q = V.shape[0], V.shape[1]
+    nf = n * q
+    nv = nf * 4
+    mesh.vertices.add(nv)
+    mesh.vertices.foreach_set("co", V.reshape(-1).astype(np.float32))
+    mesh.loops.add(nv)
+    mesh.loops.foreach_set("vertex_index", np.arange(nv, dtype=np.int32))
+    mesh.polygons.add(nf)
+    mesh.polygons.foreach_set("loop_start",
+                              np.arange(0, nv, 4, dtype=np.int32))
+    mesh.polygons.foreach_set("loop_total", np.full(nf, 4, dtype=np.int32))
+    mesh.update(calc_edges=True)
     layer = mesh.uv_layers.new(name="UVMap")
-    layer.uv.foreach_set("vector", [0, 0, 1, 0, 1, 1, 0, 1] * len(faces))
+    layer.uv.foreach_set("vector", np.tile(
+        np.array((0, 0, 1, 0, 1, 1, 0, 1), dtype=np.float32), nf))
     a = mesh.attributes.new("card_id", 'INT', 'FACE')
-    a.data.foreach_set("value", card_id)
+    a.data.foreach_set("value", np.repeat(np.arange(n, dtype=np.int32), q))
     a = mesh.attributes.new("Leaf", 'BOOLEAN', 'POINT')
-    a.data.foreach_set("value", [True] * len(verts))
-    normals = []
-    for cd in cards:
-        normals += card_normals(cd, result["clumps"], cfg.smooth)
-    mesh.normals_split_custom_set(normals)
+    a.data.foreach_set("value", np.ones(nv, dtype=bool))
+    mesh.normals_split_custom_set(cards["normals"].reshape(-1, 3))
     mesh.update()

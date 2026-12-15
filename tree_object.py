@@ -393,6 +393,7 @@ def _rebuild(tree, src, props, preview):
         lv["arantools_clumps"] = res["n_clumps"]
         lv["arantools_cards"] = res["n_cards"]
         lv["arantools_twigs"] = len(twigs)
+        lv["arantools_leaf_size"] = res["size"]
         hook_leaves(tree, lv)
         vol[_lg.VOLUME_OF_KEY] = tree
         # The volume stays visible as a wireframe so it can be edited while
@@ -408,6 +409,26 @@ def _rebuild(tree, src, props, preview):
     elif leaves_obj_of(tree) is not None:
         hook_leaves(tree, leaves_obj_of(tree))
     return msg, note
+
+
+def rebuild_leaves_only(tree, props):
+    """Only card settings changed: rewrite the leaf cards, leave the
+    skeleton and the wood alone (the twigs don't depend on the cards)."""
+    vol = volume_of(tree)
+    if vol is None:
+        return False
+    if tree.mode == 'EDIT':
+        return False
+    src = tree
+    root, _note = _resolve_root(src.data)
+    if root is None:
+        return False
+    res, lcfg = plan_leaves(src, props, root)
+    lv = ensure_leaves_obj(tree)
+    _lg.write_leaves(lv.data, res, lcfg)
+    lv["arantools_cards"] = res["n_cards"]
+    lv["arantools_leaf_size"] = res["size"]
+    return True
 
 
 # ============================================================================
@@ -447,7 +468,9 @@ def _signature(obj, props):
         "wood_flare", "wood_flare_length", "wood_uv_scale",
         "wood_weld_segments", "wood_spread_top", "wood_spread_bottom",
         "wood_normal_blend", "wood_connect", "wood_weld_smooth"))
-    leaf = tuple(getattr(props, k) for k in _lg.SIGNATURE_PROPS)
+    leaf = tuple(getattr(props, k) for k in _lg.SIGNATURE_PROPS
+                 if k not in _lg.CARD_ONLY_PROPS)
+    cards = tuple(getattr(props, k) for k in _lg.CARD_ONLY_PROPS)
     vol = volume_of(obj)
     vsig = None
     if vol is not None:
@@ -456,8 +479,10 @@ def _signature(obj, props):
         rel = obj.matrix_world.inverted() @ vol.matrix_world
         vsig = (vol.name, tuple(vco), tuple(tuple(r) for r in rel),
                 len(vol.modifiers))
-    return hash((tuple(co), tuple(ed), gen, leaf, vsig,
-                 _tb.get_root_vert_index(mesh), tuple(curves)))
+    # (everything that touches the skeleton / wood / twigs, card-only).
+    return (hash((tuple(co), tuple(ed), gen, leaf, vsig,
+                  _tb.get_root_vert_index(mesh), tuple(curves))),
+            hash(cards))
 
 
 def remember(obj, props):
@@ -499,6 +524,13 @@ def _watch():
         if old is None:
             _last_sig[skey] = sig     # first look (load / Edit Mode entered)
             return 0.25
+        if (old != sig and not editing and isinstance(old, tuple)
+                and old[0] == sig[0] and key not in _pending):
+            # Only card settings moved: the wood stays, cards are instant.
+            if rebuild_leaves_only(tree, props):
+                _last_sig[skey] = sig
+                _redraw(ctx)
+                return 0.05
         if old != sig:
             # Still changing (drag, slider): fast preview, full build later.
             if editing:
@@ -1167,6 +1199,12 @@ def _leaf_head(box, tree, props):
                        f"{lv.get('arantools_cards', 0)} cards, "
                        f"{lv.get('arantools_twigs', 0)} twigs",
                   icon='CHECKMARK')
+    box.prop(props, "leaf_style", text="Style")
+    row = box.row(align=True)
+    row.prop(props, "leaf_fit_tree")
+    if lv is not None and props.leaf_fit_tree and "arantools_leaf_size" in lv:
+        size = lv["arantools_leaf_size"]
+        row.label(text=f"{size:.1f} m tree: sizes ×{size / _lg.REF_SIZE:.2f}")
     row = box.row()
     row.prop(props, "leaf_debug", text="Show")
     if props.leaf_debug != 'FINAL':
@@ -1177,15 +1215,21 @@ def _leaf_head(box, tree, props):
 
 
 def _leaf_clumps(cb, props):
+    blob = props.leaf_style == 'CLUMPS'
     head = cb.row(align=True)
-    head.label(text="Clumps (hemispheres)", icon='MESH_UVSPHERE')
+    head.label(text="Clumps (hemispheres)" if blob else
+               "Clump Spheres (normals, twig ends)", icon='MESH_UVSPHERE')
     head.prop(props, "leaf_clump_seed", text="")
     head.operator("arantools.tree_leaf_reseed", text="",
                   icon='FILE_REFRESH').target = 'CLUMPS'
     col = cb.column(align=True)
     col.prop(props, "leaf_clump_density")
     col.prop(props, "leaf_clump_scale")
-    col.prop(props, "leaf_hemisphere_cut")
+    if blob:
+        col.prop(props, "leaf_hemisphere_cut")
+    else:
+        cb.label(text="Invisible: they only shade the cards and")
+        cb.label(text="give the twigs somewhere to grow to.")
     col = cb.column(align=True)
     col.label(text="Randomness")
     r = col.row(align=True)
@@ -1204,11 +1248,20 @@ def _leaf_cards(kb, props):
     head.prop(props, "leaf_card_seed", text="")
     head.operator("arantools.tree_leaf_reseed", text="",
                   icon='FILE_REFRESH').target = 'CARDS'
+    style = props.leaf_style
     col = kb.column(align=True)
-    col.prop(props, "leaf_card_density")
+    col.prop(props, "leaf_card_density",
+             text="Sprays / 10 m²" if style == 'SPRAYS' else "Density")
     col.prop(props, "leaf_card_scale")
-    col.prop(props, "leaf_quads_per_card")
-    col.prop(props, "leaf_card_spread")
+    col.prop(props, "leaf_card_aspect")
+    if style in ('CLUMPS', 'CROSSED'):
+        col.prop(props, "leaf_quads_per_card")
+        col.prop(props, "leaf_card_spread")
+    if style == 'SPRAYS':
+        col.prop(props, "leaf_spray_cards")
+        col.prop(props, "leaf_spray_lift")
+    if style != 'CLUMPS':
+        col.prop(props, "leaf_face_up")
     col = kb.column(align=True)
     col.label(text="Randomness")
     r = col.row(align=True)
@@ -1218,7 +1271,10 @@ def _leaf_cards(kb, props):
     r.prop(props, "leaf_card_depth_min")
     r.prop(props, "leaf_card_depth_max")
     col.prop(props, "leaf_card_rot_random")
-    kb.prop(props, "leaf_smooth_normals")
+    col = kb.column(align=True)
+    if style != 'CLUMPS':
+        col.prop(props, "leaf_normal_source")
+    col.prop(props, "leaf_smooth_normals")
 
 
 

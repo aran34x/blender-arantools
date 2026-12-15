@@ -116,29 +116,40 @@ LODs pass overrides through `GenSettings(props, sides=…, subdiv=…,
 prune=…)`; `prune` drops branches thinner at their base than that
 fraction of the trunk radius, plus their descendants.
 
-## Leaves (tree_leaves_gen.py) — port of the artist's BS_LeafGenerator
+## Leaves (tree_leaves_gen.py) — started as a port of BS_LeafGenerator
 
 Reference: geonode `BS_LeafGenerator` in
-`A:/Unreal Projects/Bird_Simulator/3D/Trees/Tree_Template_1/BS_TreeTemplate.blend`
-(defaults = its modifier values on `Tree_Leaves`). Picking a Leaf Volume
-hides it and rebuilds. Steps in `plan()`:
-1. Clump template: UV sphere 32×16 r=1, verts below Z = `Hemisphere`
-   deleted.
-2. Clumps on the EVALUATED volume (`Density` /m²): aligned to the
-   surface normal, scale × random(size min,max), moved along the normal
-   random(depth min,max), random euler ±rot. Own seed.
-3. Cards on the clump surfaces (`Density` per 10 m², the old /10): 1–3
-   crossed 1×1 quads (2nd turned Spread·90° about X, 3rd about Y), scale
-   / depth / rotation randomness. Own seed.
-4. Custom normals: mix(quad normal, clump sphere normal, Smooth Normals).
-5. Twigs (one per clump) from the nearest skeleton point whose radius is
-   in [Attach Min, Attach Max]·trunk radius to the clump CENTRE; old
-   radius taper curve, bell-shaped wiggle; 4 sides; passed to the wood
-   generator as extra branches.
-`leaf_debug` writes one step instead of the cards (clump points,
-clumps, card points, flat cards, normal ticks). LOD generation refuses
-while a debug view is on. Cards carry FACE `card_id` (LOD Remove groups
-crossed quads by it) and POINT `Leaf`.
+`A:/Unreal Projects/Bird_Simulator/3D/Trees/Tree_Template_1/BS_TreeTemplate.blend`.
+Vectorised with numpy. Picking a Leaf Volume shows it as a wireframe and
+rebuilds. Steps in `plan()`:
+0. **Fit to Tree Size** (`leaf_fit_tree`, default on): every length is
+   "for a 10 m tree" (`REF_SIZE`) and scaled by the largest side of the
+   skeleton + volume bounding box; densities ÷ that factor², so the leaf
+   COUNT doesn't grow with the tree (speed stays predictable).
+1. Groups ("clumps", `Density` /m²) on the EVALUATED volume: aligned to
+   the normal, scale × random(size min,max), moved along the normal,
+   random euler ±rot. Own seed. Every style uses them as twig targets.
+2. Cards by `leaf_style`: CLUMPS (old blob: hemisphere per group, cut at
+   `Hemisphere`, cards on it), SINGLE (default: 1 quad on the RAW volume
+   surface), CROSSED (2–3 crossed quads on the volume), SPRAYS (fan of
+   `Cards per Spray` quads from one point, `Lift`). `Aspect`, `Face Up`.
+   `Density` per 10 m² of the surface they sit on. Own seed.
+3. Custom normals: mix(quad normal, soft normal, Smooth Normals). Soft =
+   clump sphere normal (CLUMPS), else `leaf_normal_source`: nearest
+   group's sphere (invisible normal spheres) or the volume's smooth normal.
+4. Twigs (one per group) from the nearest skeleton point whose radius is
+   in [Attach Min, Attach Max]·trunk radius to the group CENTRE.
+`leaf_debug` writes one step instead of the cards. LOD generation refuses
+while a debug view is on. Cards carry FACE `card_id` (a crossed card / a
+spray is one id; LOD Remove groups by it) and POINT `Leaf`.
+
+**Speed**: settings in `CARD_ONLY_PROPS` don't touch the wood; the
+watcher's signature is (wood part, card part) and a card-only change only
+rewrites the leaves (`rebuild_leaves_only`, ~0.02 s). The wood's EXACT
+union result (twigs excluded) is cached in `tree_wood_gen._UNION_CACHE`
+keyed by a hash of the skeleton part of the generator output; a leaf/twig
+change joins the new twigs to the cached union (GN Object Info + Join)
+instead of re-running the boolean, then rewrites UVMap2.V = max Z.
 
 ## LODs (tree_lod.py)
 

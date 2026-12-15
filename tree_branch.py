@@ -383,7 +383,7 @@ class ARANTOOLS_TreeBranch_Props(bpy.types.PropertyGroup):
                ('LODS', "LODs", "", 'MOD_DECIM', 3)),
         default='SKELETON',
     )
-    # ── Leaves (tree_leaves_gen; defaults = the old BS_LeafGenerator) ──
+    # ── Leaves (tree_leaves_gen; sizes are for a 10 m tree, Fit to Tree) ──
     leaf_debug: bpy.props.EnumProperty(
         name="Show", description="Show one step of the leaf generator "
         "instead of the final cards",
@@ -398,14 +398,53 @@ class ARANTOOLS_TreeBranch_Props(bpy.types.PropertyGroup):
                ('NORMALS', "5 Normals", "Cards + a tick along every "
                 "smoothed normal")),
         default='FINAL')
+    leaf_style: bpy.props.EnumProperty(
+        name="Leaf Style", description="What one leaf looks like",
+        items=(('CLUMPS', "Clumps (blob)", "Round clumps covered in "
+                "crossed cards (the original look)", 'MESH_UVSPHERE', 0),
+               ('SINGLE', "Single Cards", "One flat card per leaf, spread "
+                "over the volume surface", 'MESH_PLANE', 1),
+               ('CROSSED', "Crossed Cards", "2-3 crossed cards per leaf, "
+                "spread over the volume surface", 'MESH_GRID', 2),
+               ('SPRAYS', "Sprays", "A fan of leaf cards coming out of "
+                "one point, like the end of a twig", 'OUTLINER_OB_FORCE_FIELD',
+                3)),
+        default='SINGLE')
+    leaf_fit_tree: bpy.props.BoolProperty(
+        name="Fit to Tree Size", description="Read every leaf size as if the "
+        "tree were 10 m tall and scale it to this tree's bounding box; the "
+        "leaf count stays the same whatever the tree's size (bigger tree = "
+        "bigger cards, not more of them)", default=True)
+    leaf_card_aspect: bpy.props.FloatProperty(
+        name="Aspect", description="Card width / height (1 = square, "
+        "0.5 = tall and narrow)", default=1.0, min=0.05, soft_max=3.0)
+    leaf_face_up: bpy.props.FloatProperty(
+        name="Face Up", description="Turn the cards from facing out of the "
+        "volume toward facing the sky", default=0.0, min=0.0, max=1.0,
+        subtype='FACTOR')
+    leaf_normal_source: bpy.props.EnumProperty(
+        name="Normals From", description="Where the soft normal blended "
+        "into the cards comes from (Smooth Normals sets how much)",
+        items=(('CLUMPS', "Clump Spheres", "The nearest clump sphere: the "
+                "clumps are invisible and only shape the shading"),
+               ('SURFACE', "Volume Surface", "The volume mesh's own smooth "
+                "normal")),
+        default='CLUMPS')
+    leaf_spray_cards: bpy.props.IntProperty(
+        name="Cards per Spray", description="Leaf cards in each spray",
+        default=5, min=1, max=16)
+    leaf_spray_lift: bpy.props.FloatProperty(
+        name="Lift", description="How far the spray's cards rise out of the "
+        "surface (0 = flat star, 1 = straight out)", default=0.3, min=0.0,
+        max=1.0, subtype='FACTOR')
     leaf_clump_seed: bpy.props.IntProperty(name="Seed", default=89)
     leaf_clump_density: bpy.props.FloatProperty(
         name="Density", description="Clumps per square metre of the leaf "
-        "volume surface", default=0.031, min=0.0, soft_max=2.0,
+        "volume surface", default=0.4, min=0.0, soft_max=2.0,
         precision=3)
     leaf_clump_scale: bpy.props.FloatProperty(
         name="Scale", description="Clump (hemisphere) radius",
-        default=2.414, min=0.01, soft_max=10.0)
+        default=1.2, min=0.01, soft_max=10.0)
     leaf_hemisphere_cut: bpy.props.FloatProperty(
         name="Hemisphere", description="Keep the sphere above this height: "
         "0 = half dome, 0.6 = small cap, -1 = full sphere",
@@ -416,9 +455,9 @@ class ARANTOOLS_TreeBranch_Props(bpy.types.PropertyGroup):
                                          min=0.0, soft_max=3.0)
     leaf_clump_depth_min: bpy.props.FloatProperty(
         name="Depth Min", description="Move along the surface normal "
-        "(negative = into the volume)", default=-3.511, soft_min=-10,
+        "(negative = into the volume)", default=-1.5, soft_min=-10,
         soft_max=10)
-    leaf_clump_depth_max: bpy.props.FloatProperty(name="Depth Max", default=0.19,
+    leaf_clump_depth_max: bpy.props.FloatProperty(name="Depth Max", default=0.1,
                                           soft_min=-10, soft_max=10)
     leaf_clump_rot_random: bpy.props.FloatProperty(
         name="Rotation Random", description="Random rotation per clump "
@@ -426,16 +465,16 @@ class ARANTOOLS_TreeBranch_Props(bpy.types.PropertyGroup):
     leaf_card_seed: bpy.props.IntProperty(name="Seed", default=89)
     leaf_card_density: bpy.props.FloatProperty(
         name="Density", description="Cards per 10 square metres of clump "
-        "surface", default=5.812, min=0.0, soft_max=100.0)
-    leaf_card_scale: bpy.props.FloatProperty(name="Scale", default=2.556, min=0.01,
+        "surface", default=30.0, min=0.0, soft_max=100.0)
+    leaf_card_scale: bpy.props.FloatProperty(name="Scale", default=0.9, min=0.01,
                                      soft_max=10.0)
     leaf_card_scale_min: bpy.props.FloatProperty(name="Scale Min", default=1.012,
                                          min=0.0, soft_max=3.0)
     leaf_card_scale_max: bpy.props.FloatProperty(name="Scale Max", default=1.0,
                                          min=0.0, soft_max=3.0)
-    leaf_card_depth_min: bpy.props.FloatProperty(name="Depth Min", default=-1.134,
+    leaf_card_depth_min: bpy.props.FloatProperty(name="Depth Min", default=-0.4,
                                          soft_min=-5, soft_max=5)
-    leaf_card_depth_max: bpy.props.FloatProperty(name="Depth Max", default=0.154,
+    leaf_card_depth_max: bpy.props.FloatProperty(name="Depth Max", default=0.1,
                                          soft_min=-5, soft_max=5)
     leaf_card_rot_random: bpy.props.FloatProperty(name="Rotation Random", default=0.673,
                                           min=0.0, soft_max=3.15)
