@@ -1125,7 +1125,8 @@ def _signature(obj, props):
         ed = [v.index for e in bm.edges for v in e.verts]
         kl = bm.edges.layers.bool.get(_gen.KNOB_ATTR)
         tl = bm.edges.layers.bool.get(_gen.TWISTER_ATTR)
-        knobs = (tuple(e.index for e in bm.edges
+        knobs = (_knob_vals_bm(bm),
+                 tuple(e.index for e in bm.edges
                        if _mark_flag(e, 'KNOB', kl)),
                  tuple(e.index for e in bm.edges
                        if _mark_flag(e, 'TWISTER', tl)))
@@ -1134,7 +1135,8 @@ def _signature(obj, props):
         mesh.vertices.foreach_get("co", co)
         ed = [0] * (len(mesh.edges) * 2)
         mesh.edges.foreach_get("vertices", ed)
-        knobs = (tuple(np.nonzero(_knob_mask(mesh))[0].tolist()),
+        knobs = (_knob_vals_mesh(mesh),
+                 tuple(np.nonzero(_knob_mask(mesh))[0].tolist()),
                  tuple(np.nonzero(_knob_mask(mesh, 'TWISTER'))[0].tolist()))
     curves = []
     for label in (_tb.CURVE_TRUNK, _tb.CURVE_BRANCH, _tb.CURVE_ROOT):
@@ -2931,6 +2933,63 @@ def _wood_twist(box, props):
     box.prop(props, "wood_variety_seed")
 
 
+def _knob_vals_mesh(me):
+    out = []
+    for name in (_gen.KNOB_SIZE_ATTR, _gen.KNOB_STUB_ATTR):
+        a = me.attributes.get(name)
+        if a is not None and a.domain == 'EDGE':
+            v = np.zeros(len(me.edges), dtype=np.float32)
+            a.data.foreach_get("value", v)
+            out.append(hash(v.tobytes()))
+    return tuple(out)
+
+
+def _knob_vals_bm(bm):
+    out = []
+    for name in (_gen.KNOB_SIZE_ATTR, _gen.KNOB_STUB_ATTR):
+        lay = bm.edges.layers.float.get(name)
+        if lay is not None:
+            out.append(hash(tuple(e[lay] for e in bm.edges)))
+    return tuple(out)
+
+
+def _sel_knob_edges(create=None):
+    """Edit Mode skeleton: (bmesh, selected knob edges, layer of `create`
+    made if missing)."""
+    obj = bpy.context.edit_object
+    if obj is None or obj.type != 'MESH' or not obj.get("arantools_tree"):
+        return None, [], None
+    bm = bmesh.from_edit_mesh(obj.data)
+    lay = None
+    if create is not None:
+        # Make the layer BEFORE collecting edges: a new layer frees the
+        # BMEdge references taken earlier.
+        lay = bm.edges.layers.float.get(create) \
+            or bm.edges.layers.float.new(create)
+    kl = bm.edges.layers.bool.get(_gen.KNOB_ATTR)
+    edges = [e for e in bm.edges if e.select and _mark_flag(e, 'KNOB', kl)]
+    return bm, edges, lay
+
+
+def _knob_get(name):
+    _bm, edges, _l = _sel_knob_edges()
+    if not edges:
+        return 1.0
+    lay = _bm.edges.layers.float.get(name)
+    v = edges[0][lay] if lay is not None else 0.0
+    return v if v > 0 else 1.0
+
+
+def _knob_set(name, value):
+    bm, edges, lay = _sel_knob_edges(create=name)
+    if not edges or lay is None:
+        return
+    for e in edges:
+        e[lay] = value
+    bmesh.update_edit_mesh(bpy.context.edit_object.data,
+                           loop_triangles=False, destructive=False)
+
+
 def _knob_mask(me, kind='KNOB'):
     """Object Mode: bool per edge, the kind's attribute or display flag
     (knob: seam, twister: sharp)."""
@@ -2979,6 +3038,19 @@ def _skeleton_knobs(layout, tree):
                      icon='RESTRICT_SELECT_OFF').kind = kind
     box.label(text="Knob = cut stub (red), Twister = braided "
               "strands (cyan).", icon='INFO')
+    # Per-knob size: the selected knob edges (Edit Mode).
+    if tree.mode == 'EDIT':
+        _bm, edges, _l = _sel_knob_edges()
+        if edges:
+            wm = bpy.context.window_manager
+            col = box.column(align=True)
+            col.label(text=f"Selected knob(s): {len(edges)}",
+                      icon='MESH_CONE')
+            col.prop(wm, "arantools_knob_size")
+            col.prop(wm, "arantools_knob_stub")
+        else:
+            box.label(text="Select a knob edge to set its own size.",
+                      icon='RESTRICT_SELECT_OFF')
 
 
 def _wood_knobs(box, tree, props):
@@ -3361,6 +3433,19 @@ classes = [
 def register():
     for cls in classes:
         bpy.utils.register_class(cls)
+    bpy.types.WindowManager.arantools_knob_size = bpy.props.FloatProperty(
+        name="Knob Radius ×", description="This knob's radius, × the "
+        "branch radius at the knob (Wood → Knob Shape scales it further). "
+        "Applies to the selected knob edges",
+        min=0.05, soft_max=4.0, default=1.0,
+        get=lambda self: _knob_get(_gen.KNOB_SIZE_ATTR),
+        set=lambda self, v: _knob_set(_gen.KNOB_SIZE_ATTR, v))
+    bpy.types.WindowManager.arantools_knob_stub = bpy.props.FloatProperty(
+        name="Stub Length ×", description="This knob's stub length, × the "
+        "Wood → Knob Shape Stub Length. Applies to the selected knob edges",
+        min=0.05, soft_max=4.0, default=1.0,
+        get=lambda self: _knob_get(_gen.KNOB_STUB_ATTR),
+        set=lambda self, v: _knob_set(_gen.KNOB_STUB_ATTR, v))
     bpy.types.Object.arantools_tree_leaves = bpy.props.PointerProperty(
         name="Leaves Object",
         description="The separate mesh your leaves are generated on. It "
@@ -3419,6 +3504,9 @@ def register():
 
 
 def unregister():
+    for name in ("arantools_knob_size", "arantools_knob_stub"):
+        if hasattr(bpy.types.WindowManager, name):
+            delattr(bpy.types.WindowManager, name)
     _stop_watcher()
     del bpy.types.Object.arantools_tree_wood
     del bpy.types.Object.arantools_tree_leaf_volume

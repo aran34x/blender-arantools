@@ -202,10 +202,14 @@ def _read_point_attr(mesh, name, default=0.0):
 
 
 KNOB_ATTR = "arantools_knob"     # EDGE bool on the skeleton
+# Per-knob overrides (EDGE float on the skeleton, set on the Skeleton tab
+# with the knob edge selected): × the Knob Shape values. 0 = not set = 1.
+KNOB_SIZE_ATTR = "arantools_knob_size"
+KNOB_STUB_ATTR = "arantools_knob_stub"
 TWISTER_ATTR = "arantools_twister"   # EDGE bool: branch = braided strands
 
 
-def _apply_knobs(branches, knob_edges):
+def _apply_knobs(branches, knob_edges, knob_vals=None):
     """A branch with a knob edge ends at that edge (its far vertex) in a
     knob; the rest of the branch and everything growing from it is cut.
     Sets b["knob"] (index of the vertex the knob radius is read from) and
@@ -229,6 +233,8 @@ def _apply_knobs(branches, knob_edges):
                 b["vert_indices"] = vi[:keep]
                 b["knob"] = chain[k] if k > 0 or b["entry_vert_idx"] < 0 \
                     else vi[0]
+                b["knob_mul"] = (knob_vals or {}).get(
+                    frozenset((chain[k], chain[k + 1])), (1.0, 1.0))
                 # Marked on the branch's first edge: the branch IS the
                 # knob (a stub), not a branch: no twigs / leaves on it, no
                 # twig material.
@@ -249,6 +255,16 @@ def read_skeleton(skel_obj, root_index):
     lay = bm.edges.layers.bool.get(KNOB_ATTR)
     knobs = {frozenset(v.index for v in e.verts) for e in bm.edges
              if e.seam or (lay is not None and e[lay])}
+    sl = bm.edges.layers.float.get(KNOB_SIZE_ATTR)
+    tl_ = bm.edges.layers.float.get(KNOB_STUB_ATTR)
+    knob_vals = {}
+    if sl is not None or tl_ is not None:
+        for e in bm.edges:
+            a = e[sl] if sl is not None else 0.0
+            b_ = e[tl_] if tl_ is not None else 0.0
+            if a > 0 or b_ > 0:
+                knob_vals[frozenset(v.index for v in e.verts)] = (
+                    a if a > 0 else 1.0, b_ if b_ > 0 else 1.0)
     # Twister edges: the attribute or "sharp" (drawn cyan in Edit Mode).
     tl = bm.edges.layers.bool.get(TWISTER_ATTR)
     sharp = bm.edges.layers.bool.get("sharp_edge")
@@ -256,7 +272,7 @@ def read_skeleton(skel_obj, root_index):
                 if (tl is not None and e[tl]) or not e.smooth
                 or (sharp is not None and e[sharp])}
     bm.free()
-    _apply_knobs(branches, knobs)
+    _apply_knobs(branches, knobs, knob_vals)
     if twisters:
         for b in branches:
             ch = ([b["entry_vert_idx"]] if b["entry_vert_idx"] >= 0
@@ -417,7 +433,7 @@ def _braid_radius(theta, strands, spread, pulse, s):
     return max(best, 0.15)
 
 
-def _knob_tail(path, r_k, seg, cfg, rng):
+def _knob_tail(path, r_k, seg, cfg, rng, stub_mul=1.0):
     """Replace the end of a knob branch: the marked edge is shortened to
     Stub Length × radius, the branch keeps at least the knob radius (no
     taper to a point), then a collar swelling to Swell × radius over
@@ -427,7 +443,7 @@ def _knob_tail(path, r_k, seg, cfg, rng):
     r_k = max(r_k, 1e-5) * jit
     cum = _cum_len(path)
     L = cum[-1]
-    stub = max(1e-4, getattr(cfg, "knob_stub", 3.0) * r_k
+    stub = max(1e-4, getattr(cfg, "knob_stub", 3.0) * stub_mul * r_k
                * (1.0 + cfg.knob_random * (rng.random() * 2 - 1)))
     if seg > stub and L > 1e-6:
         s_cut = max(L * 0.05, L - seg + stub)
@@ -523,6 +539,7 @@ def _atlas_islands(sk, cfg):
                          * (1.0 + cfg.tw_random)) * (1.0 + cfg.tw_pulse)
         if "knob" in b:
             isl.R = max(isl.R, rad[b["knob"]] * cfg.thickness * grow
+                        * b.get("knob_mul", (1.0, 1.0))[0]
                         * (1 + cfg.knob_random) * max(1.0, cfg.knob_swell))
         isl.n, isl.cl = 1, isl.L
         out[b["id"]] = isl
@@ -687,7 +704,9 @@ def generate(skel_obj, root_index, cfg, twigs=None):
                       "par_r": par_r, "parent_id": b["parent_id"],
                       "twister": bool(b.get("twister")),
                       "knob_r": (rad[b["knob"]] * cfg.thickness
+                                 * b.get("knob_mul", (1.0, 1.0))[0]
                                  if "knob" in b else None),
+                      "knob_stub": b.get("knob_mul", (1.0, 1.0))[1],
                       "knob_seg": ((co[b["vert_indices"][-1]]
                                     - co[b["knob"]]).length
                                    if "knob" in b else 0.0),
@@ -860,7 +879,7 @@ def generate(skel_obj, root_index, cfg, twigs=None):
         knob = it.get("knob_r") is not None and not is_twig
         if knob and len(path) >= 2:
             path = _knob_tail(path, it["knob_r"] * r_mul, it["knob_seg"],
-                              cfg, rng)
+                              cfg, rng, it.get("knob_stub", 1.0))
             cum = _cum_len(path)
 
         # Twister: enough rings to show the braid (≈16 per strand turn,
