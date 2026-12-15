@@ -777,7 +777,7 @@ class ARANTOOLS_OT_KimodoGenerate(Operator):
                 return {'CANCELLED'}
         job = {"done": False, "result": None, "error": "", "cancel": False,
                "t0": time.monotonic(), "target": _target(context).name,
-               "phase": "Generating" if ready else "Starting Kimodo (about a minute)"}
+               "phase": "Generating" if ready else "Loading Kimodo, 5-10 min once per Blender session"}
         _state["job"] = job
         _state["status"] = job["phase"] + "..."
 
@@ -1115,11 +1115,11 @@ def _server_line(layout, p):
         dev = " (no GPU, slow)" if h.get("device") == "cpu" else ""
         row.label(text="Kimodo: ready" + dev, icon='CHECKMARK')
     elif h is not None and h.get("state") == "loading":
-        row.label(text="Kimodo: starting...", icon='TIME')
+        row.label(text="Kimodo: loading (5-10 min after opening Blender)", icon='TIME')
     elif h is not None:
         row.label(text="Kimodo error: " + h.get("error", "")[:60], icon='ERROR')
     elif server_running() or (job and job.get("phase", "").startswith("Starting")):
-        row.label(text="Kimodo: starting...", icon='TIME')
+        row.label(text="Kimodo: loading (5-10 min after opening Blender)", icon='TIME')
     else:
         row.label(text="Kimodo: off (Generate starts it)", icon='RADIOBUT_OFF')
     if server_running():
