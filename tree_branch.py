@@ -443,6 +443,19 @@ class ARANTOOLS_TreeBranch_Props(bpy.types.PropertyGroup):
         name="Grow From Base", description="Cards start at their base "
         "point and grow outward (along the guides, if any) instead of being "
         "centred on it", default=False)
+    leaf_fill_inside: bpy.props.FloatProperty(
+        name="Fill Inside", description="Share of the cards scattered "
+        "through the inside of the volume instead of on its surface (the "
+        "volume must be closed)", default=0.0, min=0.0, max=1.0,
+        subtype='FACTOR')
+    leaf_clump_noise: bpy.props.FloatProperty(
+        name="Clump Noise", description="Make the clump hemispheres lumpy: "
+        "how far the noise pushes their surface in and out (fraction of "
+        "the clump radius)", default=0.0, min=0.0, soft_max=1.0)
+    leaf_clump_noise_scale: bpy.props.FloatProperty(
+        name="Noise Size", description="How many lumps across a clump "
+        "(bigger = smaller, busier lumps)", default=1.5, min=0.01,
+        soft_max=10.0)
     leaf_spray_cards: bpy.props.IntProperty(
         name="Cards per Spray", description="Leaf cards in each spray",
         default=5, min=1, max=16)

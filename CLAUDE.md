@@ -134,6 +134,10 @@ rebuilds. Steps in `plan()`:
    surface), CROSSED (2–3 crossed quads on the volume), SPRAYS (fan of
    `Cards per Spray` quads from one point, `Lift`). `Aspect`, `Face Up`.
    `Density` per 10 m² of the surface they sit on. Own seed.
+   `Fill Inside` (non-Clumps): that share of cards goes to random points
+   INSIDE the closed volume (BVH nearest-face test, no depth push).
+   `Clump Noise` / `Noise Size` (Clumps): radial 3D-noise bumps on the
+   hemispheres the cards are sampled on (debug Clumps view shows them).
 3. Custom normals: mix(quad normal, soft normal, Smooth Normals). Soft =
    clump sphere normal (CLUMPS), else `leaf_normal_source`: nearest
    group's sphere (invisible normal spheres) or the volume's smooth normal.

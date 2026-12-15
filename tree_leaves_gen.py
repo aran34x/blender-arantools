@@ -20,10 +20,15 @@ It is shown as a wireframe; this module fills it in steps:
  2. LEAVES, by Leaf Style:
       CLUMPS  — the old "blob": each group is a hemisphere (unit UV sphere
                 cut at Z = Hemisphere); cards (Card Density per 10 m² of
-                hemisphere) sit on it, 1–3 crossed quads each.
+                hemisphere) sit on it, 1–3 crossed quads each. Clump
+                Noise pushes the hemisphere in / out radially with 3D
+                noise (Noise Size = features per clump radius), so the
+                clumps get lumpy.
       SINGLE  — one flat card per leaf, straight on the volume surface
                 (Card Density per 10 m² of volume), facing out (Face Up
-                tilts them toward the sky).
+                tilts them toward the sky). Fill Inside moves that share
+                of the cards to random points INSIDE the (closed) volume
+                (BVH nearest-face test), shaded by the soft normal.
       CROSSED — like Single, but 2–3 crossed quads per leaf.
       SPRAYS  — a fan of Cards per Spray leaves radiating from one point
                 on the volume, lifted by Spray Lift (like the leaves at
@@ -120,6 +125,9 @@ class LeafSettings:
         "guide_strength": ("leaf_guide_strength", 1.0),
         "guide_reach": ("leaf_guide_reach", 0.0),
         "from_base": ("leaf_card_from_base", False),
+        "fill": ("leaf_fill_inside", 0.0),
+        "noise": ("leaf_clump_noise", 0.0),
+        "noise_scale": ("leaf_clump_noise_scale", 1.5),
     }
 
     def __init__(self, props, **over):
@@ -139,7 +147,8 @@ CARD_ONLY_PROPS = (
     "leaf_face_up", "leaf_quads_per_card", "leaf_card_spread",
     "leaf_spray_cards", "leaf_spray_lift", "leaf_smooth_normals",
     "leaf_normal_source", "leaf_guide_strength", "leaf_guide_reach",
-    "leaf_card_from_base",
+    "leaf_card_from_base", "leaf_fill_inside", "leaf_clump_noise",
+    "leaf_clump_noise_scale",
     "leaf_hemisphere_cut", "leaf_debug")
 
 
@@ -253,7 +262,8 @@ def _volume_tris(tree, volume, depsgraph):
     cr = np.cross(b - a, c - a)
     area = np.linalg.norm(cr, axis=1) * 0.5
     ok = area > 1e-12
-    return {"a": a[ok], "b": b[ok], "c": c[ok], "fn": _norm(cr[ok]),
+    return {"tri": tri[ok], "a": a[ok], "b": b[ok], "c": c[ok],
+            "fn": _norm(cr[ok]),
             "na": vn[tri[ok, 0]], "nb": vn[tri[ok, 1]], "nc": vn[tri[ok, 2]],
             "area": area[ok], "co": co}
 
@@ -299,6 +309,44 @@ def hemisphere_template(cut, segments=32, rings=16):
     res = (np.array(out_v, dtype=float).reshape(-1, 3), out_f)
     _TEMPLATE_CACHE[key] = res
     return res
+
+
+def _clump_noise(pl, ci, amount, freq):
+    """Radial noise factor (1 ± amount) at unit-hemisphere points pl
+    (N,3) of clumps ci (N,): lumpy clumps."""
+    if amount <= 0:
+        return np.ones(len(pl))
+    from mathutils import Vector, noise
+    off = (ci[:, None] * np.array((7.31, 3.17, 5.53))) % 97.0
+    q = pl * freq + off
+    v = np.fromiter((noise.noise(Vector(x)) for x in q), float, len(q))
+    return 1.0 + amount * v
+
+
+def _sample_inside(rng, n, vol):
+    """n random points inside the volume (closed mesh): rejection sampling
+    in its box, inside = behind the nearest face. Returns (points,
+    nearest-face normals)."""
+    from mathutils import Vector
+    from mathutils.bvhtree import BVHTree
+    co = vol["co"]
+    bvh = BVHTree.FromPolygons([tuple(v) for v in co], vol["tri"].tolist())
+    lo, hi = co.min(0), co.max(0)
+    pts, nrm = [], []
+    tries = 0
+    while len(pts) < n and tries < n * 40:
+        batch = rng.uniform(lo, hi, (max(64, (n - len(pts)) * 3), 3))
+        for p in batch:
+            tries += 1
+            v = Vector(p)
+            loc, nor, _i, _d = bvh.find_nearest(v)
+            if loc is not None and (v - loc).dot(nor) < 0:
+                pts.append(p)
+                nrm.append(tuple(nor))
+                if len(pts) >= n:
+                    break
+    return (np.array(pts, dtype=float).reshape(-1, 3),
+            _norm(np.array(nrm, dtype=float).reshape(-1, 3)))
 
 
 def _template_tris(tv, tf):
@@ -522,18 +570,30 @@ def _plan_cards(cfg, unit, vol, vtotal, clumps, gsegs=None):
         _k, _r1, _r2, pl = _sample_tris(crng, n, ta, tb, tc, tarea)
         rot = clumps["rot"][ci]
         nrm = _norm(np.einsum('nij,nj->ni', rot, pl))
+        bump = _clump_noise(pl, ci, cfg.noise, cfg.noise_scale)
         sample = clumps["center"][ci] + clumps["scale"][ci, None] * \
-            np.einsum('nij,nj->ni', rot, pl)
+            np.einsum('nij,nj->ni', rot, pl * bump[:, None])
         soft_center = clumps["center"][ci]
     else:
         n = int(min(MAX_CARDS, round(dens * vtotal)))
         if n <= 0:
             return empty
-        k, r1, r2, sample = _sample_tris(crng, n, vol["a"], vol["b"],
+        n_in = int(round(n * max(0.0, min(1.0, cfg.fill))))
+        n_sf = n - n_in
+        k, r1, r2, sample = _sample_tris(crng, n_sf, vol["a"], vol["b"],
                                          vol["c"], vol["area"])
         r0 = 1.0 - r1 - r2
         nrm = _norm(vol["na"][k] * r0[:, None] + vol["nb"][k] * r1[:, None]
                     + vol["nc"][k] * r2[:, None])
+        inside = np.zeros(n_sf, dtype=bool)
+        if n_in:
+            ip, inr = _sample_inside(crng, n_in, vol)
+            sample = np.concatenate((sample, ip))
+            nrm = np.concatenate((nrm, inr))
+            inside = np.concatenate((inside, np.ones(len(ip), dtype=bool)))
+            n = len(sample)
+            if n == 0:
+                return empty
         soft_center = None
         cc = clumps["center"]
         if cfg.normal_src == 'CLUMPS' and len(cc):
@@ -552,6 +612,8 @@ def _plan_cards(cfg, unit, vol, vtotal, clumps, gsegs=None):
     s = cfg.card_scale * unit * _uniform(crng, n, cfg.card_scale_min,
                                          cfg.card_scale_max)
     depth = _uniform(crng, n, cfg.card_depth_min, cfg.card_depth_max) * unit
+    if style != 'CLUMPS':
+        depth[inside] = 0.0           # already inside: no extra push
     pos = sample + nrm * depth[:, None]
     R = _frames(face) @ _rand_euler(crng, n, cfg.card_rot)
     if gsegs is not None and cfg.guide_strength > 0:
@@ -682,8 +744,10 @@ def _debug_geometry(cfg, res):
         tv, tf = hemisphere_template(cfg.hemisphere)
         for c in range(len(cl["scale"])):
             i0 = count[0]
+            bump = _clump_noise(tv, np.full(len(tv), c), cfg.noise,
+                                cfg.noise_scale)
             vparts.append(cl["center"][c] + cl["scale"][c] *
-                          (tv @ cl["rot"][c].T))
+                          ((tv * bump[:, None]) @ cl["rot"][c].T))
             faces.extend(tuple(i0 + i for i in f) for f in tf)
             count[0] += len(tv)
 

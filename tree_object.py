@@ -1345,6 +1345,9 @@ def _leaf_clumps(cb, props):
     col.prop(props, "leaf_clump_scale")
     if blob:
         col.prop(props, "leaf_hemisphere_cut")
+        r = col.row(align=True)
+        r.prop(props, "leaf_clump_noise")
+        r.prop(props, "leaf_clump_noise_scale")
     else:
         cb.label(text="Invisible: they only shade the cards and")
         cb.label(text="give the twigs somewhere to grow to.")
@@ -1380,6 +1383,7 @@ def _leaf_cards(kb, props):
         col.prop(props, "leaf_spray_lift")
     if style != 'CLUMPS':
         col.prop(props, "leaf_face_up")
+        col.prop(props, "leaf_fill_inside")
     col = kb.column(align=True)
     col.label(text="Randomness")
     r = col.row(align=True)
