@@ -56,18 +56,22 @@ Steps 1 to 5 above run while you wait for the approval.
 ## Use
 
 1. Pick the Auto-Rig Pro armature in **Rig** (or make it active).
-2. Type a prompt, e.g. `A person jogs forward, stops and looks around.`
-   Several sentences play one after another. **Seconds** is one length for
-   all sentences or one per sentence (`3 4 2`).
-3. **Generate Motion**. If Kimodo isn't running it starts by itself in the
-   background (about a minute the first time in a session; the play button
-   next to the status starts it early). Esc cancels. The result is a new
-   action on the rig, `KM_<prompt words>` (fake user, so it's kept). With
-   **Variations** > 1 every take is its own action (`..._01`, `..._02`)
-   and the first is put on the rig. The rig's previous action is kept.
+2. **Write Prompt** opens a window with a multi-line text box (Blender's
+   text editor). Write what the character should do, e.g.
+   `A person jogs forward, stops and looks around.` Each line is one part
+   of the motion, played in order. The text is saved in the .blend
+   (Text "Kimodo Prompt"); close the window whenever you like.
+3. The length comes from the scene's frame range, shared evenly by the
+   lines.
+4. **Generate Motion**. If Kimodo isn't running it starts by itself in the
+   background (5-10 minutes the first time). Esc cancels. The motion is
+   written into the rig's current action, over the frame range. With
+   **Variations** > 1 the extra takes become their own actions
+   (`KM_<prompt words>_02`, ...).
 
-Kimodo stays loaded until Blender closes or you press its pause button,
-which frees the graphics memory.
+Kimodo stays loaded, also across Blender restarts (More > Keep Kimodo
+Loaded), until you press its pause button or it has been idle for a few
+hours.
 
 **More > Retarget a Kimodo BVH...** does the same for a BVH you made with
 `kimodo_gen "prompt" --bvh --bvh_standard_tpose` or exported from Kimodo's

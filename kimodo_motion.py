@@ -48,7 +48,7 @@ import urllib.request
 import atexit
 
 import bpy
-from bpy.props import (BoolProperty, CollectionProperty, EnumProperty, FloatProperty,
+from bpy.props import (BoolProperty, EnumProperty, FloatProperty,
                        IntProperty,
                        PointerProperty, StringProperty)
 from bpy.types import Operator, PropertyGroup
@@ -184,18 +184,17 @@ class ARANTOOLS_PG_KimodoPrefs(PropertyGroup):
         description="Where the Llama 3 text encoder runs (TEXT_ENCODER_DEVICE)")
 
 
-class ARANTOOLS_PG_KimodoLine(PropertyGroup):
-    text: StringProperty(name="Then", description="What happens next")
-    seconds: FloatProperty(name="Seconds", default=3.0, min=0.5, max=60.0,
-                           description="How long this part lasts")
+PROMPT_TEXT = "Kimodo Prompt"
+DEFAULT_PROMPT = "A person walks forward and waves with the right hand."
 
 
 class ARANTOOLS_PG_Kimodo(PropertyGroup):
-    more_lines: CollectionProperty(type=ARANTOOLS_PG_KimodoLine)
-    prompt: StringProperty(
-        name="Prompt", default="A person walks forward and waves with the right hand.",
-        description="What the character should do. Several sentences (split on '.') "
-                    "play one after another")
+    # The prompt lives in a Text datablock (a real multi-line editor);
+    # this is only the starting text / the fallback for old files.
+    prompt: StringProperty(name="Prompt", default=DEFAULT_PROMPT)
+    prompt_text: PointerProperty(
+        type=bpy.types.Text, name="Prompt Text",
+        description="The text the prompt is written in")
     duration: StringProperty(
         name="Seconds", default="5",
         description="How long the first line lasts, in seconds")
@@ -792,12 +791,18 @@ def timeline_seconds(scene):
     return max(0.5, frames / fps), frames, fps
 
 
+def prompt_lines(st):
+    """Each non-empty line of the prompt text is one part of the motion."""
+    txt = st.prompt_text
+    raw = txt.as_string().splitlines() if txt is not None else [st.prompt]
+    return [t for t in (_clean_line(l) for l in raw) if t]
+
+
 def prompt_and_duration(st, scene=None):
     """The lines as Kimodo's prompt ('A. B. C.') and durations: the
     timeline's length in seconds, shared evenly by the lines."""
     scene = scene or bpy.context.scene
-    lines = [_clean_line(st.prompt)] + [_clean_line(l.text) for l in st.more_lines]
-    lines = [t for t in lines if t]
+    lines = prompt_lines(st)
     if not lines:
         return "", ""
     total = timeline_seconds(scene)[0]
@@ -805,29 +810,82 @@ def prompt_and_duration(st, scene=None):
     return " ".join(lines), " ".join(f"{each:.3f}" for _t in lines)
 
 
-class ARANTOOLS_OT_KimodoLineAdd(Operator):
-    """Add a line: what the character does next"""
-    bl_idname = "arantools.kimodo_line_add"
-    bl_label = "Add Line"
+def ensure_prompt_text(st):
+    """The prompt's Text datablock, created on first use (never in draw)."""
+    txt = st.prompt_text
+    if txt is None:
+        txt = bpy.data.texts.get(PROMPT_TEXT) or bpy.data.texts.new(PROMPT_TEXT)
+        if not txt.as_string().strip():
+            txt.from_string((st.prompt or DEFAULT_PROMPT) + "\n")
+        st.prompt_text = txt
+    return txt
+
+
+def _prompt_area(txt):
+    for win in bpy.context.window_manager.windows:
+        for area in win.screen.areas:
+            if area.type == 'TEXT_EDITOR' and area.spaces.active.text == txt:
+                return win, area
+    return None, None
+
+
+def _setup_text_space(area, txt):
+    space = area.spaces.active
+    space.text = txt
+    space.show_word_wrap = True
+    space.show_line_numbers = False
+    space.show_syntax_highlight = False
+    try:
+        space.font_size = 16
+    except Exception:
+        pass
+    space.top = 0
+
+
+class ARANTOOLS_OT_KimodoEditPrompt(Operator):
+    """Open a window to write the prompt in: a real multi-line text box. Each line is one part of the motion, played in order"""
+    bl_idname = "arantools.kimodo_edit_prompt"
+    bl_label = "Write Prompt"
 
     def execute(self, context):
-        context.scene.arantools_kimodo.more_lines.add()
-        return {'FINISHED'}
-
-
-class ARANTOOLS_OT_KimodoLineRemove(Operator):
-    """Remove this line"""
-    bl_idname = "arantools.kimodo_line_remove"
-    bl_label = "Remove Line"
-    index: IntProperty()
-
-    def execute(self, context):
-        context.scene.arantools_kimodo.more_lines.remove(self.index)
+        txt = ensure_prompt_text(context.scene.arantools_kimodo)
+        win, area = _prompt_area(txt)
+        if area is not None:
+            self.report({'INFO'}, "The prompt window is already open")
+            return {'FINISHED'}
+        before = set(context.window_manager.windows[:])
+        src = context.area
+        opened = False
+        # a new window holding only one area (a copy of this one), which
+        # then becomes the text editor
+        if src is not None:
+            try:
+                with context.temp_override(window=context.window, area=src,
+                                           region=next((r for r in src.regions
+                                                        if r.type == 'WINDOW'), None)):
+                    bpy.ops.screen.area_dupli('INVOKE_DEFAULT')
+                opened = True
+            except Exception:
+                opened = False
+        if not opened:
+            try:
+                bpy.ops.wm.window_new()
+            except Exception as ex:
+                self.report({'ERROR'}, f"Could not open a window: {ex}")
+                return {'CANCELLED'}
+        new = [w for w in context.window_manager.windows if w not in before]
+        if not new:
+            self.report({'ERROR'}, "Could not open a window")
+            return {'CANCELLED'}
+        win = new[-1]
+        area = max(win.screen.areas, key=lambda a: a.width * a.height)
+        area.type = 'TEXT_EDITOR'
+        _setup_text_space(area, txt)
         return {'FINISHED'}
 
 
 class ARANTOOLS_OT_KimodoGenerate(Operator):
-    """Send the prompt to the Kimodo server and put the motion on the Auto-Rig Pro rig as a new action. Runs in the background (Esc cancels)"""
+    """Send the prompt to Kimodo and write the motion into the Auto-Rig Pro rig's current action. Runs in the background (Esc cancels)"""
     bl_idname = "arantools.kimodo_generate"
     bl_label = "Generate Motion"
     bl_options = {'REGISTER', 'UNDO'}
@@ -843,7 +901,7 @@ class ARANTOOLS_OT_KimodoGenerate(Operator):
         p = prefs(context)
         prompt, duration = prompt_and_duration(st, context.scene)
         if not prompt:
-            self.report({'ERROR'}, "Type a prompt first")
+            self.report({'ERROR'}, "Write a prompt first (Write Prompt button)")
             return {'CANCELLED'}
         payload = {
             "prompt": prompt,
@@ -982,7 +1040,7 @@ def apply_result(context, job):
     first, info, slot = None, "", None
     try:
         for i, text in enumerate(bvhs):
-            name = _action_name(prompt_and_duration(st, context.scene)[0] or st.prompt,
+            name = _action_name(prompt_and_duration(st, context.scene)[0] or "Kimodo",
                                 i, len(bvhs))
             path = os.path.join(folder, f"{name}_{int(time.time())}.bvh")
             with open(path, "w", encoding="utf-8", newline="\n") as fh:
@@ -1266,32 +1324,22 @@ def draw_inline(layout, context):
     elif not is_arp_rig(tgt):
         col.label(text=f"{tgt.name} is not an Auto-Rig Pro rig", icon='ERROR')
 
-    # Blender has no multi-line text box: one box per line instead. Each line
-    # is one part of the motion, played in order, with its own length.
-    # A text box can't wrap either, so a long line is also shown in full
-    # (wrapped) under its box.
-    region = context.region
-    chars = 40
-    if region is not None:
-        chars = max(20, int(region.width / (7.0 * context.preferences.system.ui_scale)) - 4)
-    col = layout.column(align=True)
-    col.prop(st, "prompt", text="")
-    if len(st.prompt) > chars - 6:
-        _wrap(col.box(), st.prompt, width=chars)
-    for i, line in enumerate(st.more_lines):
-        row = col.row(align=True)
-        row.prop(line, "text", text="")
-        row.operator(ARANTOOLS_OT_KimodoLineRemove.bl_idname, text="", icon='X').index = i
-        if len(line.text) > chars - 6:
-            _wrap(col.box(), line.text, width=chars)
+    # The prompt is written in its own window (Blender's text editor): a
+    # panel can't hold a multi-line text box.
+    row = layout.row()
+    row.scale_y = 1.3
+    row.operator(ARANTOOLS_OT_KimodoEditPrompt.bl_idname, icon='TEXT')
+    n = len(prompt_lines(st))
     secs, frames, fps = timeline_seconds(context.scene)
-    n = 1 + sum(1 for l in st.more_lines if l.text.strip())
-    txt = f"Length: {secs:.1f} s ({frames} frames at {fps:g} fps, from the timeline)"
-    if n > 1:
-        txt = f"Length: {secs:.1f} s, {secs / n:.1f} s per line (from the timeline)"
-    layout.label(text=txt, icon='TIME')
+    if n == 0:
+        layout.label(text="No prompt written yet", icon='INFO')
+    elif n == 1:
+        layout.label(text=f"Length: {secs:.1f} s ({frames} frames at {fps:g} fps, "
+                          "from the timeline)", icon='TIME')
+    else:
+        layout.label(text=f"{n} lines, {secs / n:.1f} s each ({secs:.1f} s from the "
+                          "timeline)", icon='TIME')
     row = layout.row(align=True)
-    row.operator(ARANTOOLS_OT_KimodoLineAdd.bl_idname, text="Add Line", icon='ADD')
     row.prop(st, "num_samples")
     row = layout.row(align=True)
     row.prop(st, "seed")
@@ -1348,10 +1396,8 @@ def draw_inline(layout, context):
 
 classes = [
     ARANTOOLS_PG_KimodoPrefs,
-    ARANTOOLS_PG_KimodoLine,
     ARANTOOLS_PG_Kimodo,
-    ARANTOOLS_OT_KimodoLineAdd,
-    ARANTOOLS_OT_KimodoLineRemove,
+    ARANTOOLS_OT_KimodoEditPrompt,
     ARANTOOLS_OT_KimodoGenerate,
     ARANTOOLS_OT_KimodoRetargetFile,
     ARANTOOLS_OT_KimodoStartServer,
