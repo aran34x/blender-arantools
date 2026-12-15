@@ -126,6 +126,11 @@ for old files). Per branch, parent first:
   cap; trunk base capped, child bases open.
 - Every branch is its own island (the encoding needs one UVMap2.U per
   branch).
+- **Matched Bark UV** (`wood_uv_match`, default on; artist `UVMap` only):
+  one texel density for the tree (the trunk's: V = length / (2π·trunk_r·
+  UV scale), U spans 2π·r_base / that), V starts at the parent's V at the
+  junction (`uv_track`, nearest parent path point) and the U seam is
+  turned to the branch underside (−Z). Off = old per-branch wrap.
 
 Writes POINT `branch_t, branch_id, branch_depth, branch_base_x/y/z,
 radius` (Leaves UV samples these) and CORNER `UVMap` (bark: U around, V =
@@ -161,9 +166,18 @@ rebuilds. Steps in `plan()`:
    INSIDE the closed volume (BVH nearest-face test, no depth push).
    `Clump Noise` / `Noise Size` (Clumps): radial 3D-noise bumps on the
    hemispheres the cards are sampled on (debug Clumps view shows them).
-3. Custom normals: mix(quad normal, soft normal, Smooth Normals). Soft =
-   clump sphere normal (CLUMPS), else `leaf_normal_source`: nearest
-   group's sphere (invisible normal spheres) or the volume's smooth normal.
+3. **Normals** (panel block after Direction): mix(quad normal, soft
+   normal, Smooth Normals). Soft normal per vertex from
+   `leaf_normal_source`: CLUMPS (nearest group sphere; Twigs First: the
+   twig-end sphere), SURFACE (volume smooth normal at the nearest point,
+   BVH, `_surface_normals`), TWIG (radial from the twig / nearest skeleton
+   or twig axis, `_nearest_axis`), RANDOM (`Spheres` random centres inside
+   the volume, own seed), CENTER (volume bbox centre), MESH (a separate
+   Normals Mesh `obj.arantools_tree_normals_mesh`, `["arantools_normals_of"]`;
+   **New** copies the volume, wire, not rendered; its evaluated geometry is
+   in the watcher's card signature). `Noise` (`_noise_vec`, sums of sines)
+   wobbles any source. Clumps style (Cards First) always uses its
+   hemispheres.
 3b. **Direction Guides** (`obj.arantools_tree_leaf_guides`: Curve, hair
    Curves or edge mesh; `guide["arantools_guides_of"]` = tree): each card's
    local Y (a spray's Z) turns to the guides' TANGENT (segment direction,
@@ -223,11 +237,17 @@ rebuilds. Steps in `plan()`:
      (`_draw_tree_list`, `arantools.tree_pick`).
    `leaf_connect` is the Twigs block's on/off (twigs in the geometry at
    all).
-**Method** `leaf_method`: VOLUME ("Cards First", above) or TWIGS ("Twigs
+**Method** `leaf_method` (default TWIGS): VOLUME ("Cards First", above) or TWIGS ("Twigs
 First": groups = twig ends (UI: Twig Density / End Depth), twigs grown
 first, `Leaves per Twig` cards along each from `Start` to the tip, golden-
 angle spiral, `Angle` off the twig, blade in the twig/side plane facing up,
-pivot at base; soft normal = the twig's group sphere; then guides). The
+pivot at base; then guides). `Spread` (`leaf_spread`): TWIGS, VIRTUAL
+(+ `Virtual per Twig` invisible twigs off each twig, `_virtual_twigs`,
+never in the wood), FAN (only virtual twigs fanning from each tip),
+SCATTER (positions pushed up to `Radius`). `Leaves on Branches` adds the
+outermost skeleton branches (`_outer_branch_paths`, `Levels` 1-3: no
+children, + parents …) as extra holders split into twig-length pieces
+(`_branch_holders`). Holders carry their own `start`. The
 panel order and labels change with the method. Twigs are computed even
 with Twigs to Clumps off in TWIGS (then they're only kept out of the wood).
 **Materials**: `obj.arantools_mat_trunk / _twigs / _leaves` on the tree;

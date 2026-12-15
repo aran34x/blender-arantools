@@ -110,6 +110,14 @@ def guides_of(tree):
     return g if in_scene(g) else None
 
 
+NORMALS_OF_KEY = "arantools_normals_of"   # on the Normals Mesh
+
+
+def normals_mesh_of(tree):
+    m = getattr(tree, "arantools_tree_normals_mesh", None)
+    return m if in_scene(m) and m.type == 'MESH' else None
+
+
 def _guides_sig(tree, g):
     """Hash input for the guide curves (live edit included)."""
     if g is None:
@@ -235,7 +243,8 @@ def tree_of(obj):
     if is_tree(obj):
         return obj
     for key in (WOOD_OF_KEY, _lg.VOLUME_OF_KEY, _lg.LEAVES_OF_KEY,
-                GUIDES_OF_KEY, LEAFDEBUG_OF_KEY, WOODVIEW_OF_KEY):
+                GUIDES_OF_KEY, LEAFDEBUG_OF_KEY, WOODVIEW_OF_KEY,
+                NORMALS_OF_KEY):
         sk = obj.get(key)
         if is_tree(sk):
             return sk
@@ -385,8 +394,42 @@ def plan_leaves(tree, props, root, depsgraph=None, **over):
     rad = tree.data.attributes.get("radius")
     trunk_r = (rad.data[root].value * props.wood_thickness
                if rad is not None and root < len(rad.data) else 1.0)
+    if cfg.method == 'TWIGS' and cfg.on_branches:
+        cfg.branch_paths = _outer_branch_paths(
+            tree, root, props.wood_thickness, props.leaf_branch_levels)
     return _lg.plan(tree, vol, segs, trunk_r, cfg, dg,
-                    guides=guides_of(tree)), cfg
+                    guides=guides_of(tree),
+                    normals_obj=normals_mesh_of(tree)), cfg
+
+
+def _outer_branch_paths(tree, root, thickness, levels):
+    """Leaves on Branches: [(Vector, radius)] paths of the outermost
+    skeleton branches (no children = level 1, their parents = 2, ...)."""
+    try:
+        sk = _gen.read_skeleton(tree, root)
+    except Exception:
+        return []
+    br = sk["branches"]
+    co, rad = sk["co"], sk["radius"]
+    kids = {}
+    for b in br:
+        kids.setdefault(b["parent_id"], []).append(b["id"])
+    by_id = {b["id"]: b for b in br}
+    pick = {b["id"] for b in br if not kids.get(b["id"])
+            and b["parent_id"] >= 0}
+    ring = set(pick)
+    for _l in range(1, max(1, int(levels))):
+        ring = {by_id[i]["parent_id"] for i in ring
+                if by_id[i]["parent_id"] > 0}       # never the trunk (0)
+        pick |= ring
+    out = []
+    for i in sorted(pick):
+        b = by_id[i]
+        idx = list(b["vert_indices"])
+        if b["entry_vert_idx"] >= 0:
+            idx.insert(0, b["entry_vert_idx"])
+        out.append([(co[v].copy(), rad[v] * thickness) for v in idx])
+    return out
 
 
 class _EditProxy:
@@ -927,10 +970,15 @@ def _signature(obj, props):
     leaf = tuple(getattr(props, k) for k in _lg.SIGNATURE_PROPS
                  if k not in _lg.CARD_ONLY_PROPS)
     tgt = getattr(obj, "arantools_tree_leaf_target", None)
+    nm = normals_mesh_of(obj) if props.leaf_normal_source == 'MESH' \
+        else None
     cards = (tuple(getattr(props, k) for k in _lg.CARD_ONLY_PROPS),
              _guides_sig(obj, guides_of(obj)),
              tuple(tgt.matrix_world.translation) if tgt is not None
-             else None)
+             else None,
+             (nm.name, _volume_geometry_sig(nm),
+              tuple(tuple(r) for r in nm.matrix_world))
+             if nm is not None else None)
     if props.leaf_twig_dir_curves or props.leaf_twig_dir_point:
         leaf = leaf + cards[1:]     # guides / target steer the twigs too
     vol = volume_of(obj)
@@ -1602,6 +1650,42 @@ its shape and the leaf cards follow live"""
         return {'FINISHED'}
 
 
+class ARANTOOLS_OT_TreeMakeNormalsMesh(Operator):
+    """Make a Normals Mesh: a copy of the leaf volume that only shapes the
+leaf shading. Edit it freely (sculpt, smooth, inflate); the leaves keep
+their place and take their soft normals from it"""
+    bl_idname = "arantools.tree_make_normals_mesh"
+    bl_label = "Make Normals Mesh"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        t = tree_of(_tb.active_obj(context))
+        return t is not None and volume_of(t) is not None
+
+    def execute(self, context):
+        tree = tree_of(_tb.active_obj(context))
+        vol = volume_of(tree)
+        nm = vol.copy()
+        nm.data = vol.data.copy()
+        nm.name = f"{tree.name}_NormalsMesh"
+        for k in list(nm.keys()):
+            del nm[k]
+        nm[NORMALS_OF_KEY] = tree
+        for c in vol.users_collection:
+            c.objects.link(nm)
+        nm.display_type = 'WIRE'
+        nm.hide_render = True
+        tree.arantools_tree_normals_mesh = nm
+        context.scene.arantools_tree_branch.leaf_normal_source = 'MESH'
+        try:
+            nm.hide_set(False)
+        except RuntimeError:
+            pass
+        self.report({'INFO'}, f"{nm.name}: edit it to shape the shading")
+        return {'FINISHED'}
+
+
 class ARANTOOLS_OT_TreeDrawGuides(Operator):
     """Make an empty curve for Direction Guides and start drawing it: draw
 strokes in the direction the leaves should grow (each stroke's direction
@@ -1962,25 +2046,12 @@ def _leaf_head(box, tree, props):
 
 
 def _clumps_title(props):
-    if props.leaf_method == 'TWIGS':
-        return "Shading Spheres"
     if props.leaf_style == 'CLUMPS':
         return "Clumps"
     return "Clumps (hidden helpers)"
 
 
 def _leaf_clumps(cb, props):
-    if props.leaf_method == 'TWIGS':
-        # Twigs First: the spots are the twig ends (Twigs block); the
-        # spheres only shade the leaves.
-        cb.label(text="Invisible: they only shade the leaves.")
-        col = cb.column(align=True)
-        col.prop(props, "leaf_clump_scale", text="Sphere Size")
-        r = col.row(align=True)
-        r.prop(props, "leaf_clump_size_min")
-        r.prop(props, "leaf_clump_size_max")
-        cb.prop(props, "leaf_smooth_normals")
-        return
     blob = props.leaf_style == 'CLUMPS'
     if not blob:
         cb.label(text="Invisible in this style: they only shade")
@@ -2016,6 +2087,8 @@ def _leaf_cards(kb, props):
         r = col.row(align=True)
         r.prop(props, "leaf_twig_start")
         r.prop(props, "leaf_twig_leaf_angle")
+        _leaf_spread(kb, props)
+        col = kb.column(align=True)
     else:
         col.prop(props, "leaf_card_density",
                  text="Sprays / 10 m²" if style == 'SPRAYS' else "Density")
@@ -2043,14 +2116,63 @@ def _leaf_cards(kb, props):
     col.prop(props, "leaf_card_rot_random")
 
 
-def _leaf_shading(sb, props):
-    """Card normals (Cards First; Twigs First shades in Shading Spheres)."""
-    col = sb.column(align=True)
-    if props.leaf_style != 'CLUMPS':
-        col.prop(props, "leaf_normal_source")
-    else:
-        col.label(text="Normals come from each clump's hemisphere.")
-    col.prop(props, "leaf_smooth_normals")
+def _leaf_normals(nb, tree, props):
+    """Normals: where the soft normal comes from, how much it's used."""
+    twigs = props.leaf_method == 'TWIGS'
+    if props.leaf_style == 'CLUMPS' and not twigs:
+        nb.label(text="Clumps style: each clump's hemisphere.")
+        nb.prop(props, "leaf_smooth_normals")
+        return
+    nb.prop(props, "leaf_normal_source", text="From")
+    src = props.leaf_normal_source
+    col = nb.column(align=True)
+    if src == 'CLUMPS':
+        if twigs:
+            col.label(text="A sphere at every twig end.")
+            col.prop(props, "leaf_clump_scale", text="Sphere Size")
+            r = col.row(align=True)
+            r.prop(props, "leaf_clump_size_min")
+            r.prop(props, "leaf_clump_size_max")
+        else:
+            col.label(text="The clump spheres (Clumps block).")
+    elif src == 'RANDOM':
+        r = col.row(align=True)
+        r.prop(props, "leaf_normal_spheres")
+        r.prop(props, "leaf_normal_seed")
+    elif src == 'MESH':
+        r = col.row(align=True)
+        r.prop(tree, "arantools_tree_normals_mesh", text="")
+        r.operator("arantools.tree_make_normals_mesh", text="New",
+                   icon='ADD')
+        if normals_mesh_of(tree) is None:
+            col.label(text="Pick a mesh, or New copies the volume.",
+                      icon='INFO')
+    col = nb.column(align=True)
+    r = col.row(align=True)
+    r.prop(props, "leaf_normal_noise")
+    r.prop(props, "leaf_normal_noise_scale", text="Size")
+    if src != 'RANDOM' and props.leaf_normal_noise > 0:
+        col.prop(props, "leaf_normal_seed")
+    nb.prop(props, "leaf_smooth_normals")
+
+
+def _leaf_spread(kb, props):
+    """Twigs First: how leaves are spread around the twigs."""
+    kb.prop(props, "leaf_spread")
+    m = props.leaf_spread
+    col = kb.column(align=True)
+    if m in ('VIRTUAL', 'FAN'):
+        col.prop(props, "leaf_virtual_count")
+        r = col.row(align=True)
+        r.prop(props, "leaf_virtual_length")
+        r.prop(props, "leaf_virtual_angle")
+    elif m == 'SCATTER':
+        col.prop(props, "leaf_spread_radius")
+    r = kb.row(align=True)
+    r.prop(props, "leaf_on_branches")
+    sub = r.row(align=True)
+    sub.active = props.leaf_on_branches
+    sub.prop(props, "leaf_branch_levels", text="Levels")
 
 
 def _leaf_guides(gb, tree, props):
@@ -2237,11 +2359,11 @@ def _draw_leaves_box(layout, tree, props):
         if b is not None:
             _leaf_cards(b, props)
 
-    def shading():
-        _h, b = _stack_block(stack, props, "ui_leaf_shading", "Shading",
-                             'SHADING_RENDERED')
+    def normals():
+        _h, b = _stack_block(stack, props, "ui_leaf_shading", "Normals",
+                             'NORMALS_VERTEX')
         if b is not None:
-            _leaf_shading(b, props)
+            _leaf_normals(b, tree, props)
 
     def direction():
         _h, b = _stack_block(stack, props, "ui_leaf_direction", "Direction",
@@ -2250,9 +2372,9 @@ def _draw_leaves_box(layout, tree, props):
             _leaf_guides(b, tree, props)
 
     if first:
-        steps = (cards, clumps, direction)
+        steps = (cards, direction, normals)
     else:
-        steps = (clumps, cards, shading, direction)
+        steps = (clumps, cards, direction, normals)
         stack.label(text="Twigs: see the Twigs tab.", icon='OUTLINER_OB_CURVES')
     for step in steps:
         step()
@@ -2589,9 +2711,9 @@ def window_cards(context):
                  else "Leaves: Cards", 'MESH_PLANE',
                  lambda layout, tree, props, context:
                  _leaf_cards(layout, props))
-        shading = ("leaf_shading", "Leaves: Shading", 'SHADING_RENDERED',
+        normals = ("leaf_shading", "Leaves: Normals", 'NORMALS_VERTEX',
                    lambda layout, tree, props, context:
-                   _leaf_shading(layout, props))
+                   _leaf_normals(layout, tree, props))
         guides = ("leaf_guides", "Leaves: Direction", 'ORIENTATION_GIMBAL',
                   lambda layout, tree, props, context:
                   _leaf_guides(layout, tree, props))
@@ -2603,9 +2725,9 @@ def window_cards(context):
                 _twig_direction(layout, tree, props))
         cards += [twigs, tdir]
         if first:
-            cards += [kards, clumps, guides]
+            cards += [kards, guides, normals]
         else:
-            cards += [clumps, kards, shading, guides]
+            cards += [clumps, kards, guides, normals]
     cards += [("lods", "LODs", 'MOD_DECIM', _card_lods),
               ("advanced", "Advanced", 'PREFERENCES', _card_advanced)]
     # The main card is pinned: always top left.
@@ -2626,6 +2748,7 @@ classes = [
     ARANTOOLS_OT_TreeLeafReseed,
     ARANTOOLS_OT_TreeToggleVolume,
     ARANTOOLS_OT_TreeDrawGuides,
+    ARANTOOLS_OT_TreeMakeNormalsMesh,
     ARANTOOLS_OT_TreeTogglePart,
     ARANTOOLS_OT_TreePick,
     ARANTOOLS_OT_TreeRemove,
@@ -2675,6 +2798,12 @@ def register():
         setattr(bpy.types.Object, attr, bpy.props.PointerProperty(
             name=label, description=desc, type=bpy.types.Material,
             update=_materials_update))
+    bpy.types.Object.arantools_tree_normals_mesh = bpy.props.PointerProperty(
+        name="Normals Mesh", description="A mesh that only shapes the "
+                    "leaf shading (Normals From: Normals Mesh)",
+        type=bpy.types.Object,
+        poll=lambda self, o: o.type == 'MESH',
+    )
     bpy.types.Object.arantools_tree_leaf_target = bpy.props.PointerProperty(
         name="Target", description="Toward Point: the leaves point toward "
                     "(or away from) this object",
@@ -2694,6 +2823,7 @@ def unregister():
     del bpy.types.Object.arantools_tree_leaf_volume
     del bpy.types.Object.arantools_tree_leaf_guides
     del bpy.types.Object.arantools_tree_leaf_target
+    del bpy.types.Object.arantools_tree_normals_mesh
     for attr in ("arantools_mat_trunk", "arantools_mat_twigs",
                  "arantools_mat_leaves"):
         delattr(bpy.types.Object, attr)

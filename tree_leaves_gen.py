@@ -139,7 +139,7 @@ class LeafSettings:
         "fill": ("leaf_fill_inside", 0.0),
         "noise": ("leaf_clump_noise", 0.0),
         "noise_scale": ("leaf_clump_noise_scale", 1.5),
-        "method": ("leaf_method", 'VOLUME'),
+        "method": ("leaf_method", 'TWIGS'),
         "twig_seed": ("leaf_twig_seed", 7),
         "twig_amount": ("leaf_twig_amount", 1.0),
         "dir_branch": ("leaf_dir_branch", 0.0),
@@ -164,10 +164,21 @@ class LeafSettings:
         "twig_levels": ("leaf_twig_levels", 1),
         "twig_split": ("leaf_twig_split", 3),
         "twig_branch_from": ("leaf_twig_branch_from", 0.3),
+        "on_branches": ("leaf_on_branches", False),
+        "spread_mode": ("leaf_spread", 'TWIGS'),
+        "virt_count": ("leaf_virtual_count", 3),
+        "virt_length": ("leaf_virtual_length", 0.5),
+        "virt_angle": ("leaf_virtual_angle", 0.8),
+        "spread_radius": ("leaf_spread_radius", 0.3),
+        "normal_noise": ("leaf_normal_noise", 0.0),
+        "normal_noise_scale": ("leaf_normal_noise_scale", 1.0),
+        "normal_spheres": ("leaf_normal_spheres", 12),
+        "normal_seed": ("leaf_normal_seed", 3),
     }
 
     def __init__(self, props, **over):
         self.target = None        # Toward Point target (tree space)
+        self.branch_paths = None  # Leaves on Branches: [[(Vector, r)]]
         for attr, (prop, default) in self._MAP.items():
             setattr(self, attr, getattr(props, prop, default))
         for k, v in over.items():
@@ -188,7 +199,11 @@ CARD_ONLY_PROPS = (
     "leaf_clump_noise_scale", "leaf_method", "leaf_twig_leaves",
     "leaf_twig_start", "leaf_twig_leaf_angle", "leaf_dir_branch",
     "leaf_dir_up", "leaf_dir_point",
-    "leaf_hemisphere_cut", "leaf_debug")
+    "leaf_hemisphere_cut", "leaf_debug", "leaf_on_branches",
+    "leaf_branch_levels", "leaf_spread", "leaf_virtual_count",
+    "leaf_virtual_length", "leaf_virtual_angle", "leaf_spread_radius",
+    "leaf_normal_noise", "leaf_normal_noise_scale",
+    "leaf_normal_spheres", "leaf_normal_seed")
 
 
 # ============================================================================
@@ -534,7 +549,8 @@ def _build_cards(pos, R, s, quad_rots, corners):
     return v, fn
 
 
-def plan(tree, volume, segs, trunk_r, cfg, depsgraph, guides=None):
+def plan(tree, volume, segs, trunk_r, cfg, depsgraph, guides=None,
+         normals_obj=None):
     """Run every step. Returns a dict with clumps, cards, twigs and the
     debug geometry for cfg.debug. guides: the Direction Guides object."""
     out = {"clumps": None, "cards": None, "twigs": [], "debug": None,
@@ -593,8 +609,14 @@ def plan(tree, volume, segs, trunk_r, cfg, depsgraph, guides=None):
     out["twig_paths"] = twigs
 
     out["n_guides"] = 0 if gsegs is None else len(gsegs[0])
+    nvol = None
+    if cfg.normal_src == 'MESH' and normals_obj is not None:
+        try:
+            nvol = _volume_tris(tree, normals_obj, depsgraph)
+        except Exception as e:     # a broken normals mesh never stops a build
+            print("arantools leaves: normals mesh skipped:", e)
     out["cards"] = _plan_cards(cfg, unit, vol, vtotal, clumps, gsegs, twigs,
-                               segs)
+                               segs, nvol)
     out["n_cards"] = out["cards"]["n"]
 
     # ── Debug geometry ────────────────────────────────────────────────
@@ -612,7 +634,9 @@ def _place_on_twigs(cfg, unit, crng, twigs):
     paths = np.array([[tuple(p) for p, _r, _t in tw["path"]]
                       for tw in twigs], dtype=float)          # (T,S,3)
     nt, ns = paths.shape[0], paths.shape[1]
-    start = max(0.0, min(0.99, cfg.twig_start))
+    start = np.clip(np.array([tw.get("start", cfg.twig_start)
+                              for tw in twigs], dtype=float), 0.0, 0.99
+                    )[:, None]
     j = np.arange(per)
     t = start + (1 - start) * (j[None, :] + 0.5 +
                                crng.uniform(-0.35, 0.35, (nt, per))) / per
@@ -697,7 +721,7 @@ def _direction_mix(cfg, unit, pos, gsegs, segs, twig_t):
 
 
 def _plan_cards(cfg, unit, vol, vtotal, clumps, gsegs=None, twigs=None,
-                segs=None):
+                segs=None, nvol=None):
     crng = np.random.default_rng((int(cfg.card_seed) * 7919 + 13)
                                  & 0x7fffffff)
     style = cfg.style if cfg.style in STYLES else 'CLUMPS'
@@ -708,12 +732,27 @@ def _plan_cards(cfg, unit, vol, vtotal, clumps, gsegs=None, twigs=None,
     twig_mode = cfg.method == 'TWIGS'
     twig_t = None
     if twig_mode:
-        placed = _place_on_twigs(cfg, unit, crng,
-                                 [tw for tw in (twigs or ())
-                                  if tw.get("leaf", True)])
+        holders = [tw for tw in (twigs or ()) if tw.get("leaf", True)]
+        if cfg.on_branches and cfg.branch_paths:
+            holders = holders + _branch_holders(cfg, unit, holders)
+        mode = cfg.spread_mode
+        if mode in ('VIRTUAL', 'FAN') and holders:
+            vrng = np.random.default_rng((int(cfg.card_seed) * 613 + 29)
+                                         & 0x7fffffff)
+            virt = _virtual_twigs(cfg, vrng, holders, fan=mode == 'FAN')
+            holders = virt if mode == 'FAN' else holders + virt
+        placed = _place_on_twigs(cfg, unit, crng, holders)
         if placed is None:
             return empty
         pos, R, sample, nrm, soft_center, twig_t = placed
+        if cfg.spread_mode == 'SCATTER' and cfg.spread_radius > 0:
+            srng = np.random.default_rng((int(cfg.card_seed) * 331 + 3)
+                                         & 0x7fffffff)
+            d = _norm(srng.normal(size=pos.shape))
+            d *= (srng.random(len(pos)) ** (1 / 3) * cfg.spread_radius
+                  * unit)[:, None]
+            pos = pos + d
+            sample = sample + d
         n = len(pos)
         if n > MAX_CARDS:
             pos, R, sample, nrm, soft_center, twig_t = (
@@ -825,14 +864,201 @@ def _plan_cards(cfg, unit, vol, vtotal, clumps, gsegs=None, twigs=None,
     verts, fn = _build_cards(pos, R, s, quad_rots, corners)
     # Custom normals: mix(quad normal, soft normal, Smooth Normals).
     fnc = np.broadcast_to(fn[:, :, None, :], verts.shape)
-    if soft_center is not None:
-        sn = _norm(verts - soft_center[:, None, None, :])
-    else:
-        sn = np.broadcast_to(soft_n[:, None, None, :], verts.shape)
+    src = cfg.normal_src
+    if style == 'CLUMPS' and not twig_mode:
+        src = 'CLUMPS'                  # the blob's own hemispheres
+    sn = None
+    if src == 'SURFACE' or (src == 'MESH' and nvol is not None):
+        sn = _surface_normals(nvol if src == 'MESH' else vol,
+                              verts.reshape(-1, 3)).reshape(verts.shape)
+    elif src == 'TWIG':
+        if twig_mode and twig_t is not None:
+            base, axis = pos, twig_t
+        else:
+            base, axis = _nearest_axis(pos, segs, twigs)
+        if base is not None:
+            d = verts - base[:, None, None, :]
+            if axis is not None:
+                ax = axis[:, None, None, :]
+                d = d - ax * np.sum(d * ax, axis=-1, keepdims=True)
+            sn = _norm(d)
+    elif src == 'RANDOM' and vol is not None:
+        nrng = np.random.default_rng((int(cfg.normal_seed) * 104729 + 5)
+                                     & 0x7fffffff)
+        cen, _nn = _sample_inside(nrng, max(1, int(cfg.normal_spheres)),
+                                  vol)
+        if len(cen):
+            d = np.sum((pos[:, None, :] - cen[None]) ** 2, axis=2)
+            sn = _norm(verts - cen[np.argmin(d, axis=1)][:, None, None, :])
+    elif src == 'CENTER' and vol is not None:
+        c = (vol["co"].min(0) + vol["co"].max(0)) * 0.5
+        sn = _norm(verts - c)
+    if sn is None:
+        if soft_center is not None:
+            sn = _norm(verts - soft_center[:, None, None, :])
+        else:
+            sn = np.broadcast_to(soft_n[:, None, None, :], verts.shape)
+    if cfg.normal_noise > 0:
+        sn = _norm(sn + _noise_vec(verts, cfg.normal_noise_scale * unit,
+                                   int(cfg.normal_seed))
+                   * float(cfg.normal_noise))
     t = float(cfg.smooth)
     normals = _norm(fnc * (1 - t) + sn * t)
     return {"n": n, "verts": verts, "normals": normals, "flat": fn,
             "sample": sample, "dir": nrm, "size": s}
+
+
+def _surface_normals(meshd, pts):
+    """Smooth normal of the nearest point on a mesh (_volume_tris dict),
+    per point (N,3)."""
+    from mathutils import Vector
+    from mathutils.bvhtree import BVHTree
+    if meshd is None or not len(pts):
+        return _norm(pts)
+    bvh = meshd.get("_bvh")
+    if bvh is None:
+        bvh = BVHTree.FromPolygons([tuple(v) for v in meshd["co"]],
+                                   meshd["tri"].tolist())
+        meshd["_bvh"] = bvh
+    idx = np.zeros(len(pts), dtype=np.int64)
+    loc = np.array(pts, dtype=float)
+    for i, p in enumerate(pts):
+        l_, _n, k, _d = bvh.find_nearest(Vector(p))
+        if k is not None:
+            idx[i] = k
+            loc[i] = l_
+    a, b, c = meshd["a"][idx], meshd["b"][idx], meshd["c"][idx]
+    v0, v1, v2 = b - a, c - a, loc - a
+    d00 = np.sum(v0 * v0, 1)
+    d01 = np.sum(v0 * v1, 1)
+    d11 = np.sum(v1 * v1, 1)
+    d20 = np.sum(v2 * v0, 1)
+    d21 = np.sum(v2 * v1, 1)
+    den = np.maximum(d00 * d11 - d01 * d01, 1e-18)
+    w1 = (d11 * d20 - d01 * d21) / den
+    w2 = (d00 * d21 - d01 * d20) / den
+    w0 = 1.0 - w1 - w2
+    return _norm(meshd["na"][idx] * w0[:, None] + meshd["nb"][idx]
+                 * w1[:, None] + meshd["nc"][idx] * w2[:, None])
+
+
+def _nearest_axis(pts, segs, twigs):
+    """Nearest point on the skeleton / twig axes and the axis direction
+    there, per point. (None, None) without any."""
+    A, B = [], []
+    for sg in segs or ():
+        A.append(tuple(sg[2]))
+        B.append(tuple(sg[3]))
+    for tw in twigs or ():
+        ps = [tuple(p) for p, _r, _t in tw["path"]]
+        A.extend(ps[:-1])
+        B.extend(ps[1:])
+    if not A:
+        return None, None
+    A = np.array(A, dtype=float)
+    B = np.array(B, dtype=float)
+    AB = B - A
+    L2 = np.maximum(np.sum(AB * AB, axis=1), 1e-18)
+    base = np.empty((len(pts), 3))
+    axis = np.empty((len(pts), 3))
+    for c0 in range(0, len(pts), 256):
+        P = pts[c0:c0 + 256]
+        f = np.clip(np.einsum('psk,sk->ps', P[:, None, :] - A[None], AB)
+                    / L2, 0.0, 1.0)
+        Q = A[None] + AB[None] * f[..., None]
+        i = np.argmin(np.sum((P[:, None, :] - Q) ** 2, axis=2), axis=1)
+        base[c0:c0 + 256] = Q[np.arange(len(P)), i]
+        axis[c0:c0 + 256] = AB[i]
+    return base, _norm(axis)
+
+
+def _noise_vec(pts, scale, seed):
+    """Smooth pseudo-noise vector field (sums of sines), deterministic."""
+    rng = np.random.default_rng((seed * 7907 + 11) & 0x7fffffff)
+    p = pts / max(scale, 1e-6)
+    out = np.zeros(pts.shape)
+    for _o in range(3):
+        W = rng.normal(size=(3, 3))
+        ph = rng.uniform(0, 2 * math.pi, 3)
+        out += np.sin(p @ W + ph)
+    return out / 3.0
+
+
+def _virtual_twigs(cfg, rng, holders, fan=False):
+    """Invisible twigs for the leaves only (never in the wood). VIRTUAL:
+    Count per holder, from random points along it (Start → tip); FAN: all
+    from its tip, spread in a cone. Each leaves its holder at up to Angle,
+    Length × the holder's length."""
+    from mathutils import Vector
+    ns = len(holders[0]["path"])
+    per = max(1, int(cfg.virt_count))
+    ang = float(cfg.virt_angle)
+    out = []
+    for tw in holders:
+        P = np.array([tuple(p) for p, _r, _t in tw["path"]], dtype=float)
+        seg = np.linalg.norm(np.diff(P, axis=0), axis=1)
+        L = float(seg.sum())
+        if L < 1e-6:
+            continue
+        r_tip = float(tw["path"][-1][1])
+        r_mid = float(tw["path"][len(P) // 2][1])
+        for _j in range(per):
+            u = 1.0 if fan else rng.uniform(
+                max(0.0, min(0.95, tw.get("start", cfg.twig_start))), 1.0)
+            x = u * (ns - 1)
+            i0 = min(int(x), ns - 2)
+            f = x - i0
+            q = P[i0] + (P[i0 + 1] - P[i0]) * f
+            t = _norm((P[i0 + 1] - P[i0])[None])[0]
+            side = _norm(np.cross(t, rng.normal(size=3))[None])[0]
+            a = rng.uniform(0.3, 1.0) * ang
+            d = t * math.cos(a) + side * math.sin(a)
+            ln = L * max(0.02, cfg.virt_length) * rng.uniform(0.7, 1.0)
+            r0 = max(r_tip, r_mid * 0.5)
+            path = [(Vector(tuple(q + d * ln * k / (ns - 1))),
+                     r0 * (1 - k / (ns - 1)), k / (ns - 1))
+                    for k in range(ns)]
+            out.append({"path": path, "leaf": True, "start": 0.0,
+                        "virtual": True})
+    return out
+
+
+def _branch_holders(cfg, unit, twigs):
+    """Leaves on Branches: the outermost skeleton branches as extra
+    leaf holders shaped like twigs (same point count), long ones split
+    into twig-sized pieces."""
+    from mathutils import Vector
+    ns = (len(twigs[0]["path"]) if twigs
+          else max(2, int(cfg.twig_segments)) + 1)
+    if twigs:
+        lens = [sum((twigs[i]["path"][k + 1][0] - twigs[i]["path"][k][0])
+                    .length for k in range(ns - 1))
+                for i in range(len(twigs))]
+        piece = max(1e-3, float(np.mean(lens)))
+    else:
+        piece = 1.5 * unit
+    out = []
+    for bp in cfg.branch_paths:
+        P = np.array([tuple(p) for p, _r in bp], dtype=float)
+        Rr = np.array([r for _p, r in bp], dtype=float)
+        if len(P) < 2:
+            continue
+        seg = np.linalg.norm(np.diff(P, axis=0), axis=1)
+        cum = np.concatenate(([0.0], np.cumsum(seg)))
+        L = cum[-1]
+        if L < 1e-6:
+            continue
+        k = max(1, int(round(L / piece)))
+        for j in range(k):
+            s0, s1 = L * j / k, L * (j + 1) / k
+            ss = np.linspace(s0, s1, ns)
+            pts = np.stack([np.interp(ss, cum, P[:, d]) for d in range(3)],
+                           axis=1)
+            rr = np.interp(ss, cum, Rr)
+            out.append({"path": [(Vector(tuple(pts[i])), float(rr[i]),
+                                  i / (ns - 1)) for i in range(ns)],
+                        "leaf": True, "start": 0.0, "branch": True})
+    return out
 
 
 def _vec(p):
