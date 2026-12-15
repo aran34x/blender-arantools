@@ -550,9 +550,12 @@ def _build_cards(pos, R, s, quad_rots, corners):
 
 
 def plan(tree, volume, segs, trunk_r, cfg, depsgraph, guides=None,
-         normals_obj=None):
+         normals_obj=None, twigs_from=None):
     """Run every step. Returns a dict with clumps, cards, twigs and the
-    debug geometry for cfg.debug. guides: the Direction Guides object."""
+    debug geometry for cfg.debug. guides: the Direction Guides object.
+    twigs_from: the twigs of an earlier plan (its "twig_paths") to use
+    instead of growing them again — for a change that only touches the
+    cards, where the twigs can't have moved."""
     out = {"clumps": None, "cards": None, "twigs": [], "debug": None,
            "n_clumps": 0, "n_cards": 0, "unit": 1.0, "size": 0.0}
     vol = _volume_tris(tree, volume, depsgraph)
@@ -595,7 +598,9 @@ def plan(tree, volume, segs, trunk_r, cfg, depsgraph, guides=None,
         except Exception as e:      # a broken guide must never stop a build
             print("arantools leaves: guides skipped:", e)
     twigs = []
-    if (cfg.connect or cfg.method == 'TWIGS') and segs and n_cl:
+    if twigs_from is not None:
+        twigs = twigs_from
+    elif (cfg.connect or cfg.method == 'TWIGS') and segs and n_cl:
         trng = np.random.default_rng((int(cfg.twig_seed) * 31 + 7)
                                      & 0x7fffffff)
         ends = clumps["center"]
@@ -1197,35 +1202,43 @@ def _grow_twigs(cfg, unit, allowed, centers, trng, gsegs=None, r_scale=1.0):
                 to_end = _norm(to_end * (1 - w[:, None]) + g * w[:, None])
             pos = pos + to_end * step
             back[:, i] = pos
-    for ci, target in enumerate(centers):
-        si, f = best_i[ci], best_f[ci]
-        bid, depth = allowed[si][0], allowed[si][1]
-        a, b = allowed[si][2], allowed[si][3]
-        q = A[si] + AB[si] * f
-        pr = RA[si] + (RB[si] - RA[si]) * f
-        d = (target - q) * max(0.02, float(len_mul[ci]))
-        L = float(np.linalg.norm(d))
-        if L < 1e-3 * unit:
-            continue
-        # Sideways away from the parent branch (for Out).
-        ax = AB[si] / math.sqrt(L2[si])
-        rad = d - ax * float(d @ ax)
-        rn = float(np.linalg.norm(rad))
-        rad = rad / rn if rn > 1e-9 else np.zeros(3)
-        r0 = twig_r * float(r_mul[ci])
-        r0 = min(r0, pr * 0.6) if pr > 0 else r0
-        path = []
-        for i in range(nseg + 1):
-            t = i / nseg
-            p = (back[ci, i]
-                 + side[ci] * (math.sin(math.pi * waves * t) * 0.7 * wiggle)
-                 + up * (L * (cfg.twig_arc * 0.5 * math.sin(math.pi * t)
-                              - cfg.twig_droop * t * t))
-                 + rad * (L * cfg.twig_out * 6.75 * t * (1 - t) ** 2))
-            path.append((Vector(p), r0 * (_taper(t) * (1 - tip) + tip), t))
-        twigs.append({"parent_id": bid, "depth": depth + 1, "path": path,
-                      "radius": r0, "seg_a": _vec(a), "seg_b": _vec(b),
-                      "parent_r": float(pr), "ci": ci})
+    # Every twig's path at once (a numpy 3-vector sum per path point in a
+    # Python loop was most of the twig planning). Same arithmetic, in the
+    # same order, as the loop it replaces.
+    pr_all = RA[best_i] + (RB[best_i] - RA[best_i]) * best_f
+    L_all = np.sqrt(np.sum(d_all * d_all, axis=1))
+    # Sideways away from the parent branch (for Out).
+    ax = AB[best_i] / np.sqrt(L2[best_i])[:, None]
+    rad = d_all - ax * np.sum(d_all * ax, axis=1)[:, None]
+    rn = np.sqrt(np.sum(rad * rad, axis=1))
+    rad = np.where((rn > 1e-9)[:, None],
+                   rad / np.maximum(rn, 1e-300)[:, None], 0.0)
+    r0_all = twig_r * r_mul
+    r0_all = np.where(pr_all > 0, np.minimum(r0_all, pr_all * 0.6), r0_all)
+    ts = [i / nseg for i in range(nseg + 1)]
+    w_side = np.array([math.sin(math.pi * waves * t) * 0.7 * wiggle
+                       for t in ts])
+    w_up = np.array([cfg.twig_arc * 0.5 * math.sin(math.pi * t)
+                     - cfg.twig_droop * t * t for t in ts])
+    t_a = np.array(ts)
+    w_out = (L_all[:, None] * cfg.twig_out * 6.75 * t_a[None, :]
+             * np.array([(1 - t) ** 2 for t in ts])[None, :])
+    pts = (back + side[:, None, :] * w_side[None, :, None]
+           + up[None, None, :] * (L_all[:, None] * w_up[None, :])[:, :, None]
+           + rad[:, None, :] * w_out[:, :, None])
+    radii = r0_all[:, None] * np.array(
+        [_taper(t) * (1 - tip) + tip for t in ts])[None, :]
+    keep = np.nonzero(L_all >= 1e-3 * unit)[0].tolist()
+    pts_l, radii_l = pts.tolist(), radii.tolist()
+    si_l, pr_l, r0_l = best_i.tolist(), pr_all.tolist(), r0_all.tolist()
+    for ci in keep:
+        seg = allowed[si_l[ci]]
+        twigs.append({"parent_id": seg[0], "depth": seg[1] + 1,
+                      "path": [(Vector(p), r, t) for p, r, t
+                               in zip(pts_l[ci], radii_l[ci], ts)],
+                      "radius": r0_l[ci], "seg_a": _vec(seg[2]),
+                      "seg_b": _vec(seg[3]), "parent_r": pr_l[ci],
+                      "ci": ci})
     return twigs
 
 
@@ -1365,5 +1378,6 @@ def write_leaves(mesh, result, cfg):
     a.data.foreach_set("value", np.repeat(np.arange(n, dtype=np.int32), q))
     a = mesh.attributes.new("Leaf", 'BOOLEAN', 'POINT')
     a.data.foreach_set("value", np.ones(nv, dtype=bool))
-    mesh.normals_split_custom_set(cards["normals"].reshape(-1, 3))
+    # (.tolist(): far faster for Blender to read than a 2-D numpy array)
+    mesh.normals_split_custom_set(cards["normals"].reshape(-1, 3).tolist())
     mesh.update()
