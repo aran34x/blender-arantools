@@ -370,16 +370,141 @@ class ARANTOOLS_TreeBranch_Props(bpy.types.PropertyGroup):
         "(SpeedTree: Light Seam Reduction)", default=0.85, min=0.0,
         max=1.0, subtype='FACTOR')
     wood_uv_match: bpy.props.BoolProperty(
-        name="Matched Bark UV", description="Same bark texture size on "
-        "every branch (the trunk's), grain continuing from the parent at "
-        "each junction, and the UV seam turned underneath. Off: every "
-        "branch wraps the texture once (old)", default=True)
+        name="Continue from Parent", description="Hide junction seams: "
+        "each branch's bark V starts where its parent's is at the junction "
+        "(the grain runs on) and its UV seam is turned to the underside. "
+        "Use World Size too for the same texture size everywhere. "
+        "Replaces Random Offset on branches", default=True)
     wood_uv_scale: bpy.props.FloatProperty(
-        name="Bark UV Scale",
+        name="Along",
         description="Bark texture repeat along the branch: 1 = one tile "
                     "per circumference of the branch base",
         default=1.0, min=0.01, soft_max=10.0,
     )
+    # ── Wood UVs (bark UVMap + sculpt atlas UVMap4) ──
+    wood_uv_mode: bpy.props.EnumProperty(
+        name="Bark Length", description="How the bark texture repeats "
+        "along a branch",
+        items=(('RELATIVE', "Per Branch", "Tiles follow each branch's "
+                "thickness: one tile per base circumference (× Along). "
+                "Thin branches repeat more often, texels stay square"),
+               ('ABSOLUTE', "World Size", "One tile every Tile Length "
+                "metres on every branch: the same texel size on trunk "
+                "and branches")),
+        default='RELATIVE')
+    wood_uv_tile: bpy.props.FloatProperty(
+        name="Tile Length", description="World Size: metres of bark per "
+        "texture tile along the branch", default=1.0, min=0.01,
+        soft_max=20.0, subtype='DISTANCE')
+    wood_uv_around: bpy.props.IntProperty(
+        name="Around", description="Texture tiles around each branch",
+        default=1, min=1, soft_max=8)
+    wood_uv_offset_u: bpy.props.FloatProperty(
+        name="Offset U", description="Shift the bark around the branch "
+        "(moves the seam in the texture)", default=0.0, soft_min=-1.0,
+        soft_max=1.0)
+    wood_uv_offset_v: bpy.props.FloatProperty(
+        name="Offset V", description="Shift the bark along the branch",
+        default=0.0, soft_min=-1.0, soft_max=1.0)
+    wood_uv_random: bpy.props.FloatProperty(
+        name="Random Offset", description="Shift every branch's bark by a "
+        "random amount (0..this, U and V) so branches don't all start on "
+        "the same part of the texture", default=0.0, min=0.0, max=1.0,
+        subtype='FACTOR')
+    wood_atlas_pad: bpy.props.IntProperty(
+        name="Island Padding", description="Sculpt atlas (UVMap4): gap "
+        "between islands, in pixels of a 2048 map", default=12, min=2,
+        max=64)
+    ui_wood_uvs: bpy.props.BoolProperty(
+        name="UVs", description="Show or hide these settings",
+        default=True)
+    # ── Variety (per-branch randomness, trunk + branches) ──
+    wood_radius_random: bpy.props.FloatProperty(
+        name="Thickness Random", description="Every branch gets a random "
+        "thickness: ± this fraction", default=0.0, min=0.0, max=0.9,
+        subtype='FACTOR')
+    wood_wobble: bpy.props.FloatProperty(
+        name="Gnarl", description="Bend the branches with a smooth 3D "
+        "noise, in trunk radii. Junctions move together, so nothing "
+        "tears apart", default=0.0, min=0.0, soft_max=3.0)
+    wood_wobble_size: bpy.props.FloatProperty(
+        name="Gnarl Size", description="Length of the bends, in metres",
+        default=2.0, min=0.01, soft_max=20.0, subtype='DISTANCE')
+    wood_oval: bpy.props.FloatProperty(
+        name="Oval", description="Squash the cross-section into an oval "
+        "(real trunks are rarely round); each branch turned at random",
+        default=0.0, min=0.0, max=0.6, subtype='FACTOR')
+    wood_oval_random: bpy.props.FloatProperty(
+        name="Oval Random", description="How much Oval changes from "
+        "branch to branch", default=0.5, min=0.0, max=1.0,
+        subtype='FACTOR')
+    wood_variety_seed: bpy.props.IntProperty(
+        name="Seed", description="Variation of Thickness Random, Gnarl, "
+        "Oval and the knobs", default=0, min=0)
+    # ── Knobs (skeleton edges marked with Mark Knob) ──
+    wood_knob_length: bpy.props.FloatProperty(
+        name="Knob Length", description="Length of the swollen collar at "
+        "the cut end, in branch radii", default=1.2, min=0.0, soft_max=5.0)
+    wood_knob_stub: bpy.props.FloatProperty(
+        name="Stub Length", description="The marked edge is cut down to "
+        "at most this many radii (how far the knob sticks out)",
+        default=3.0, min=0.2, soft_max=20.0)
+    wood_knob_swell: bpy.props.FloatProperty(
+        name="Swell", description="Knob end radius × this (the callus "
+        "ring around a cut branch)", default=1.25, min=0.3, soft_max=2.5)
+    wood_knob_dome: bpy.props.FloatProperty(
+        name="Cut Depth", description="Centre of the cut face, in radii: "
+        "negative = sunken, positive = rounded", default=-0.15,
+        soft_min=-1.0, soft_max=1.0)
+    wood_knob_random: bpy.props.FloatProperty(
+        name="Knob Random", description="Random size / length per knob",
+        default=0.3, min=0.0, max=0.9, subtype='FACTOR')
+    ui_wood_variety: bpy.props.BoolProperty(
+        name="Variety", description="Show or hide these settings",
+        default=True)
+    ui_wood_knobs: bpy.props.BoolProperty(
+        name="Knobs", description="Show or hide these settings",
+        default=True)
+    # ── Bark noise (trunk + branches, not twigs) ──
+    wood_noise: bpy.props.FloatProperty(
+        name="Noise", description="Bumpy bark: each ring is pushed in / "
+        "out by a 3D noise, as a fraction of the branch radius. Trunk and "
+        "branches only (twigs stay smooth). 0 = off",
+        default=0.0, min=0.0, soft_max=0.5, subtype='FACTOR')
+    wood_noise_scale: bpy.props.FloatProperty(
+        name="Noise Size", description="Size of the bumps, in metres",
+        default=0.4, min=0.001, soft_max=5.0, subtype='DISTANCE')
+    wood_noise_detail: bpy.props.IntProperty(
+        name="Detail", description="Noise octaves (finer bumps on top)",
+        default=3, min=1, max=8)
+    wood_noise_stretch: bpy.props.FloatProperty(
+        name="Stretch", description="Stretch the bumps along each branch "
+        "(1 = round, higher = long ridges like bark)",
+        default=2.5, min=0.1, soft_max=10.0)
+    wood_noise_seed: bpy.props.IntProperty(
+        name="Seed", description="Noise variation", default=0, min=0)
+    # ── Sculpt → normal map (tree_sculpt.py) ──
+    sculpt_detail: bpy.props.FloatProperty(
+        name="Sculpt Detail", description="Voxel size of the sculpt copy, "
+        "as a fraction of the trunk radius (smaller = more polygons to "
+        "sculpt on)", default=0.04, min=0.002, soft_max=0.25)
+    sculpt_res: bpy.props.EnumProperty(
+        name="Resolution", description="Size of the baked normal map",
+        items=(('512', "512", ""), ('1024', "1024", ""),
+               ('2048', "2048", ""), ('4096', "4096", "")),
+        default='2048')
+    sculpt_ray: bpy.props.FloatProperty(
+        name="Ray Distance", description="How far the bake searches for "
+        "the sculpt from the wood surface, as a fraction of the trunk "
+        "radius. Raise it if the sculpt moved far from the current wood",
+        default=0.35, min=0.001, soft_max=2.0)
+    sculpt_flip_green: bpy.props.BoolProperty(
+        name="DirectX (Unreal)", description="Flip the green channel of "
+        "the saved map (Unreal's DirectX convention). The Blender preview "
+        "flips it back", default=True)
+    ui_wood_noise: bpy.props.BoolProperty(
+        name="Noise", description="Show or hide these settings",
+        default=True)
     show_lods: bpy.props.BoolProperty(name="Show LODs", default=False)
     tree_tab: bpy.props.EnumProperty(
         name="Tree Tab",

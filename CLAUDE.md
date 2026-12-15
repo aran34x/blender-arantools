@@ -126,11 +126,11 @@ for old files). Per branch, parent first:
   cap; trunk base capped, child bases open.
 - Every branch is its own island (the encoding needs one UVMap2.U per
   branch).
-- **Matched Bark UV** (`wood_uv_match`, default on; artist `UVMap` only):
-  one texel density for the tree (the trunk's: V = length / (2π·trunk_r·
-  UV scale), U spans 2π·r_base / that), V starts at the parent's V at the
-  junction (`uv_track`, nearest parent path point) and the U seam is
-  turned to the branch underside (−Z). Off = old per-branch wrap.
+- **Continue from Parent** (`wood_uv_match`, default on; bark `UVMap`):
+  a child's V starts at its parent's V at the junction (`uv_track`,
+  nearest parent path point; replaces Random Offset on branches) and its
+  U seam is turned to the underside (−Z, `bpair` handles the wrap). With
+  World Size (ABSOLUTE) the texel density matches everywhere.
 
 Writes POINT `branch_t, branch_id, branch_depth, branch_base_x/y/z,
 radius` (Leaves UV samples these) and CORNER `UVMap` (bark: U around, V =
@@ -139,6 +139,69 @@ in that creation order. **`PIVOT_Y_OFFSET = 1.0`** matches the UV geonode
 code (`UVMap1.V = branch_base_y + 1`). The encoding table below says Y is
 passed straight; the code and this constant are the source of truth until
 the artist confirms otherwise.
+
+**Bark UVs** (`UVMap`, Wood tab → UVs block): `Around` tiles around;
+along either Per Branch (one tile per base circumference × `Along` =
+`wood_uv_scale`, × Around so texels stay square) or World Size (one tile
+per `Tile Length` m); `Offset U/V`; `Random Offset` shifts each branch
+(seeded by branch id).
+
+**Noise** (`wood_noise*`, `_noise_fn`): one 3D fBm field for the whole
+tree, stretched along each branch (`Stretch`), scales each ring vertex's
+radius (×1.6 so Noise ≈ peak bump, clamped ≥ 0.2). Twigs and a child's
+hidden base ring are skipped. With noise on, vertex normals come from the
+bumpy rings (radial normals would shade the bumps flat).
+
+**Variety** (`wood_radius_random`, `wood_wobble*` "Gnarl", `wood_oval*`,
+`wood_variety_seed`; per-branch `random.Random(seed, id)`): Thickness
+Random scales a branch's path radii; Gnarl displaces every path point by
+one smooth `noise_vector` field evaluated at the ORIGINAL position, so a
+child's first point (= the parent's junction point) moves with the
+parent (twigs fade it out towards their clump end); Oval squashes the
+ring (basis turned by a random phase, ellipse normals). A child's hidden
+base ring clamp includes the parent's multiplier × (1 − oval).
+
+**Knobs**: EDGE bool `arantools_knob` on the skeleton (Mark Knob / Clear
+/ Select in the Wood tab's Knobs block; Edit Mode, selected edges; the
+watcher signature includes it). `read_skeleton` → `_apply_knobs`: a
+branch with a knob edge keeps its verts up to that edge's far vertex
+(`b["knob"]` = near vertex, radius source); the rest and every branch
+growing from it get `b["cut"]` (generate prunes them; ids unchanged so
+twig ids stay valid; `skeleton_segments` and the atlas skip them).
+`_knob_tail`: marked edge shortened to `Stub Length` × r, radii ≥ knob
+r (no taper to a point), collar to `Swell` over `Knob Length` × r, then
+a rim ring (normals = branch direction, flat-shaded cut) and a fan to a
+centre at `Cut Depth` × r. Still a normal child → welded by the union.
+
+**Sculpt atlas `UVMap4`** (`SCULPT_UV`, created after UVMap3 → TexCoord
+4): one island per SKELETON branch, sized from the skeleton only
+(`_atlas_islands`: widest radius × (1+flare)(1+noise), skeleton length),
+so every LOD (sides / smoothness / prune) maps onto the same texture. U =
+metres around (taper keeps its shape), V = path length normalised to the
+skeleton length. Tall branches are cut into chunks (`_atlas_layout`
+tries a few chunk heights, keeps the best texel density; a face belongs
+to its lower ring's chunk and may run `ov` past it). Shelf-packed into
+[ATLAS_START, 1]²; twigs, hidden child base caps (and leaves after an
+LOD join, which get 0,0) go to `ATLAS_DUMP` in the corner, which the
+bake resets to flat. `Island Padding` = px of a 2048 map.
+
+**Sculpt** (`tree_sculpt.py`, Wood → UVs block): Start Sculpt copies the
+Wood's material-0 faces (no twigs) to `<Tree>_Sculpt` (voxel remesh,
+`Sculpt Detail` × trunk radius; refuses > 6 M faces), hides the Wood,
+enters Sculpt Mode. `tree.arantools_tree_sculpt` ↔
+`sculpt["arantools_sculpt_of"]`; `tree_of` resolves it (WOOD tab). Bake
+Sculpt: Cycles selected-to-active NORMAL (tangent) from the sculpt onto a
+temp copy of the Wood with a bake-only material, UVMap4 active; a temp
+CAGE = wood pushed out by min(Ray Distance × trunk r, 0.6 × point
+`radius`) (a fixed distance shot thin branches' rays into neighbours →
+speckles). Image `<Tree>_SculptNormal` (`//textures/…png`, else packed),
+DirectX green flip optional (default on, Unreal); tagged preview nodes
+(UV Map UVMap4 → image → flip back → Normal Map) on the Trunk material
+(`<Tree>_Bark` made if none). Stale check: `write_mesh` stores the
+skeleton-part `_union_key` as `mesh["arantools_wood_sig"]`; the bake
+copies it to `tree["arantools_sculpt_baked_sig"]`; differing → panel
+says "Rebake (reproject)". The sculpt never follows tree edits; a rebake
+reprojects it onto the new wood (within Ray Distance).
 
 LODs pass overrides through `GenSettings(props, sides=…, subdiv=…,
 prune=…)`; `prune` drops branches thinner at their base than that
@@ -307,6 +370,7 @@ properties (`mod["Socket_N"]` raises). They live at
 | [tree_object.py](tree_object.py) | Tree panel, Make Tree / Recalculate, live watcher, wood + leaves objects, Validate Tree, Remove. |
 | [tree_wood_gen.py](tree_wood_gen.py) | Python wood mesh generator (welded junctions, flare, full encoding). |
 | [tree_leaves_gen.py](tree_leaves_gen.py) | Port of BS_LeafGenerator: hemisphere clumps on the leaf volume, crossed cards, smoothed normals, twigs to clump centres, debug views. |
+| [tree_sculpt.py](tree_sculpt.py) | Start Sculpt (voxel copy of the wood) and Bake Sculpt → normal map on UVMap4, preview wiring, stale check. |
 | [tree_lod.py](tree_lod.py) | LOD levels + Generate LODs (staggered on X/Y/Z, wood+leaves joined). |
 | [tree_branch.py](tree_branch.py) | Skeleton authoring + attribute stamping (`bake_skeleton`, Object Mode); the tree PropertyGroup (radius, Branch Start, wood settings), taper curves, root vertex. |
 | [tree_uv_geonode.py](tree_uv_geonode.py) | Leaves UV geonode (used) and the old wood UV geonode (old files only). |

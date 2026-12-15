@@ -564,7 +564,7 @@ class ARANTOOLS_OT_TreeRebuildLeavesUVGeonode(Operator):
 
 # ── Canonical UV layer order expected by the Unreal shader ──────────
 # index 0 = artist UVs, 1 = pivot X/Y, 2 = (base_z, max_z), 3 = (0,1).
-_CANONICAL_UV_ORDER = ('UVMap', 'UVMap1', 'UVMap2', 'UVMap3')
+_CANONICAL_UV_ORDER = ('UVMap', 'UVMap1', 'UVMap2', 'UVMap3', 'UVMap4')
 
 
 def _reorder_uv_layers(mesh, target_order):
