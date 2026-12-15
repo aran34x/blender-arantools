@@ -105,6 +105,16 @@ for old files). Per branch, parent first:
   - The hidden base ring of a child is clamped to 0.85 × the parent's
     inradius (the parent is a polygon) so its rim can't poke out of the
     bark beside the junction.
+  - **Gentle base growth** (`BASE_GROW` = 0.12 m of radius per metre of
+    path): from that hidden ring a child may only widen slowly; the
+    rings after it are limited to hidden radius + `BASE_GROW` × path
+    length until the first ring that fits. A thick child (Branch Start
+    near 1, Flare → wider than the parent) used to jump back to its
+    full flared radius one ring later: a short steep cone whose rim
+    poked out of the bark at the junction — a stepped collar all around
+    a near-parallel branch, a "boot" heel on a shallow one. Flare never
+    makes a child wider than its parent now; branches at the default
+    Branch Start 0.7 are untouched (their flare ring already fits).
   - `_finish_connected` (numpy, no bmesh walk): drops tiny loose boolean
     slivers (< max(12 verts, 1 % of the biggest piece)); moves
     `branch_id` to FACE (the validator reads `branch_base_z_face`); runs
