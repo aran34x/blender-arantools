@@ -66,9 +66,11 @@ Steps 1 to 5 above run while you wait for the approval.
 Where the motion goes: a hidden action (`.KM_<your action>`, the dot keeps
 it out of Blender's action lists) on an NLA track called **Kimodo**, under
 your own action. Your action, its keys and its IK/FK switches are never
-touched. **Your Keys: Replace** = on the controls you key, your keys win;
-**Add On Top** = your keys are added to the generated motion as tweaks.
-Switch to another action and its own Kimodo layer (if any) shows instead.
+changed. **Show** (above the takes): **AI Take** = only the take (your
+action is muted, still there); **My Keys** = your keys, the take plays only
+where you have none; **Take + My Keys** = your keys added on top as tweaks.
+Clicking a take switches to AI Take. Switching to another action shows
+that action's own take, if any.
 Note: the motion is on the FK controls; a limb you key to IK follows your
 IK controls instead.
 

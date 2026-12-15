@@ -231,10 +231,18 @@ def _spread_changed(self, context):
         bpy.app.timers.register(_spread_reapply, first_interval=0.3)
 
 
-def _set_key_blend(self, context):
-    ob = self.id_data
-    if ob is not None and ob.animation_data is not None:
-        ob.animation_data.action_blend_type = self.key_blend
+def apply_show(ob, show):
+    """AI: only the take (the artist's action muted, kept as it is);
+    MINE: the artist's keys win where they key; MIX: their keys added on top."""
+    ad = ob.animation_data if ob is not None else None
+    if ad is None:
+        return
+    ad.action_influence = 0.0 if show == 'AI' else 1.0
+    ad.action_blend_type = 'COMBINE' if show == 'MIX' else 'REPLACE'
+
+
+def _show_changed(self, context):
+    apply_show(self.id_data, self.show)
 
 
 class ARANTOOLS_PG_KimodoFit(PropertyGroup):
@@ -252,14 +260,16 @@ class ARANTOOLS_PG_KimodoFit(PropertyGroup):
                     "stay flat. Updates the motion live. Saved on this rig")
 
 
-    key_blend: EnumProperty(
-        name="Your Keys",
-        items=(('REPLACE', "Replace", "On the controls you key, your keys are used "
-                                      "instead of the generated motion"),
-               ('COMBINE', "Add On Top", "Your keys are added on top of the generated "
-                                         "motion: small tweaks to it")),
-        default='REPLACE', update=_set_key_blend,
-        description="How your own keys mix with the generated motion under them")
+    show: EnumProperty(
+        name="Show",
+        items=(('AI', "AI Take", "Only the chosen take. Your own keys are kept, just "
+                                 "not shown"),
+               ('MINE', "My Keys", "Your own keys (the take plays only where you have "
+                                   "no keys)"),
+               ('MIX', "Take + My Keys", "Your keys added on top of the take, as "
+                                          "tweaks")),
+        default='AI', update=_show_changed,
+        description="What plays on the rig: the AI take, your own keys, or both")
 
 
 class ARANTOOLS_PG_Kimodo(PropertyGroup):
@@ -674,6 +684,9 @@ def _watch_layers():
             cur = tr.strips[0].action if len(tr.strips) else None
             if want is not cur:
                 set_layer(ob, want)
+                fit = getattr(ob, "arantools_kimodo_fit", None)
+                if want is None and fit is not None and fit.show == 'AI':
+                    fit.show = 'MINE'  # no take for this action: show its keys
     except Exception:
         pass
     return 0.5
@@ -1208,6 +1221,11 @@ def apply_take(context, index, tgt=None):
     except Exception as exc:
         return False, str(exc)
     st.active_take = index
+    fit = tgt.arantools_kimodo_fit
+    if fit.show != 'AI':
+        fit.show = 'AI'
+    else:
+        apply_show(tgt, 'AI')
     _fit_timeline(context, act, st.fit_timeline)
     return True, f"{take.label} is on {tgt.name}. {info}"
 
@@ -1548,7 +1566,6 @@ def draw_inline(layout, context):
         row = col.row(align=True)
         row.prop(fit, "arm_spread")
         row.prop(fit, "leg_spread")
-        col.prop(fit, "key_blend", expand=True)
 
     layout.prop(st, "prompt", text="")
     n = len(prompt_lines(st))
@@ -1594,7 +1611,10 @@ def draw_inline(layout, context):
 
     if len(st.takes):
         box = layout.box()
-        box.label(text="Takes (click one to put it on the rig)", icon='ACTION')
+        box.label(text="Takes (click one to see it on the rig)", icon='ACTION')
+        rig = _target(context)
+        if is_arp_rig(rig):
+            box.row(align=True).prop(rig.arantools_kimodo_fit, "show", expand=True)
         col = box.column(align=True)
         for i, take in enumerate(st.takes):
             row = col.row(align=True)
