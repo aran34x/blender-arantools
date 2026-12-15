@@ -315,7 +315,15 @@ rebuilds. Steps in `plan()`:
    - Edit Mode: only the object being edited can't be hidden. A part
      whose collection is hidden / excluded gives a warning, no error.
    - No active object or a non-tree: the panel lists the scene's trees
-     (`_draw_tree_list`, `arantools.tree_pick`).
+     (`_draw_tree_list`: name field + select, `arantools.tree_pick`).
+   - **One collection per tree** (`ensure_tree_collection`, end of every
+     `_rebuild` and on pick): `tree["arantools_tree_collection"]`, made
+     under the skeleton's collection; every part in `tree_parts` (incl.
+     the volume, guides, normals mesh, sculpt, WoodView) is moved there
+     (hide state kept), `<Tree>_LODs` nested inside. `sync_tree_names`
+     (every watcher tick) renames the collection, the generated parts
+     (`_PART_SUFFIX`) and LODs when the skeleton is renamed
+     (`tree["arantools_tree_name"]` = last seen name).
    `leaf_connect` is the Twigs block's on/off (twigs in the geometry at
    all).
 **Method** `leaf_method` (default TWIGS): VOLUME ("Cards First", above) or TWIGS ("Twigs
