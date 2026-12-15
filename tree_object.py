@@ -412,16 +412,30 @@ def _outer_branch_paths(tree, root, thickness, levels):
         return []
     br = sk["branches"]
     co, rad = sk["co"], sk["radius"]
+    by_id = {b["id"]: b for b in br}
+    # Roots never get leaves: a branch that starts below the trunk base
+    # (or mostly lies below it), and everything growing from a root.
+    root_z = co[root].z
+    roots = set()
+    for b in br:                       # parent-first (DFS order)
+        if b["parent_id"] < 0:
+            continue
+        zs = [co[v].z for v in b["vert_indices"]]
+        if (b["parent_id"] in roots or zs[0] < root_z
+                or sum(z < root_z for z in zs) * 2 > len(zs)):
+            roots.add(b["id"])
     kids = {}
     for b in br:
-        kids.setdefault(b["parent_id"], []).append(b["id"])
-    by_id = {b["id"]: b for b in br}
+        if b["id"] not in roots:
+            kids.setdefault(b["parent_id"], []).append(b["id"])
     pick = {b["id"] for b in br if not kids.get(b["id"])
-            and b["parent_id"] >= 0}
+            and b["parent_id"] >= 0 and b["id"] not in roots
+            and not b.get("cut")}
     ring = set(pick)
     for _l in range(1, max(1, int(levels))):
         ring = {by_id[i]["parent_id"] for i in ring
-                if by_id[i]["parent_id"] > 0}       # never the trunk (0)
+                if by_id[i]["parent_id"] > 0
+                and by_id[i]["parent_id"] not in roots}   # never the trunk
         pick |= ring
     out = []
     for i in sorted(pick):

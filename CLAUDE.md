@@ -336,7 +336,9 @@ never in the wood), FAN (only virtual twigs fanning from each tip),
 SCATTER (positions pushed up to `Radius`). `Leaves on Branches` adds the
 outermost skeleton branches (`_outer_branch_paths`, `Levels` 1-3: no
 children, + parents …) as extra holders split into twig-length pieces
-(`_branch_holders`). Holders carry their own `start`. The
+(`_branch_holders`); roots (start or mostly lie below the trunk base,
+and their descendants) and knob-cut branches never count. Holders carry
+their own `start`. The
 panel order and labels change with the method. Twigs are computed even
 with Twigs to Clumps off in TWIGS (then they're only kept out of the wood).
 **Materials**: `obj.arantools_mat_trunk / _twigs / _leaves` on the tree;
