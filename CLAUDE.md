@@ -271,7 +271,16 @@ rebuilds. Steps in `plan()`:
    the volume, own seed), CENTER (volume bbox centre), MESH (a separate
    Normals Mesh `obj.arantools_tree_normals_mesh`, `["arantools_normals_of"]`;
    **New** copies the volume, wire, not rendered; its evaluated geometry is
-   in the watcher's card signature). `Noise` (`_noise_vec`, sums of sines)
+   in the watcher's card signature; an eye next to the picker and a
+   Normals eye in the top row (only when one exists) show / hide it).
+   **Generate** (`tree_normals_gen.py`, `mode='GENERATE'`) makes it a
+   derived mesh instead: it SHARES the volume's mesh data (= the volume
+   before its modifiers, follows edits live), is parented to the volume
+   and runs GN `AranTools_NormalsFromVolume`: Subdivide → Scale Elements
+   per island (Island Scale × random ±Island Random) → Mesh to Volume
+   (Voxel Amount = Resolution across the bbox) → Volume to Mesh →
+   displace along the normal by 4D noise. Its inputs are drawn in the
+   Normals block; Generate again reuses the object. `Noise` (`_noise_vec`, sums of sines)
    wobbles any source. Clumps style (Cards First) always uses its
    hemispheres.
 3b. **Direction Guides** (`obj.arantools_tree_leaf_guides`: Curve, hair
@@ -413,6 +422,7 @@ properties (`mod["Socket_N"]` raises). They live at
 | [tree_object.py](tree_object.py) | Tree panel, Make Tree / Recalculate, live watcher, wood + leaves objects, Validate Tree, Remove. |
 | [tree_wood_gen.py](tree_wood_gen.py) | Python wood mesh generator (welded junctions, flare, full encoding). |
 | [tree_leaves_gen.py](tree_leaves_gen.py) | Port of BS_LeafGenerator: hemisphere clumps on the leaf volume, crossed cards, smoothed normals, twigs to clump centres, debug views. |
+| [tree_normals_gen.py](tree_normals_gen.py) | Generated Normals Mesh: GN group (subdivide, scale islands, remesh, noise) on a mesh sharing the volume's data. |
 | [tree_sculpt.py](tree_sculpt.py) | Start Sculpt (voxel copy of the wood) and Bake Sculpt → normal map on UVMap4, preview wiring, stale check. |
 | [tree_lod.py](tree_lod.py) | LOD levels + Generate LODs (staggered on X/Y/Z, wood+leaves joined). |
 | [tree_branch.py](tree_branch.py) | Skeleton authoring + attribute stamping (`bake_skeleton`, Object Mode); the tree PropertyGroup (radius, Branch Start, wood settings), taper curves, root vertex. |

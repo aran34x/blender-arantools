@@ -38,6 +38,7 @@ from . import tree_uv_geonode as _uv
 from . import tree_wood_gen as _gen
 from . import tree_leaves_gen as _lg
 from . import tree_sculpt as _sculpt
+from . import tree_normals_gen as _ngen
 
 active_obj = _tb.active_obj
 
@@ -953,6 +954,8 @@ def part_shown(tree, part):
         return _visible(leaves_obj_of(tree))
     if part == 'VOLUME':
         return _visible(volume_of(tree))
+    if part == 'NORMALS':
+        return _visible(normals_mesh_of(tree))
     trunk, twigs = wood_state(tree)
     return trunk if part == 'TRUNK' else twigs
 
@@ -973,13 +976,15 @@ def toggle_part(context, tree, part):
         ok = set_wood_state(tree, trunk, twigs)
     else:
         obj = {'SKELETON': tree, 'LEAVES': leaves_obj_of(tree),
-               'VOLUME': volume_of(tree)}[part]
+               'VOLUME': volume_of(tree),
+               'NORMALS': normals_mesh_of(tree)}[part]
         if obj is None:
-            return ("Pick a leaf volume first" if part == 'VOLUME'
-                    else "This tree has no leaves")
+            return {'VOLUME': "Pick a leaf volume first",
+                    'NORMALS': "This tree has no Normals Mesh"}.get(
+                        part, "This tree has no leaves")
         if not show and obj.mode != 'OBJECT':
             return "Leave Edit Mode first"
-        if part == 'VOLUME' and show:
+        if part in ('VOLUME', 'NORMALS') and show:
             obj.display_type = 'WIRE'
         ok = _set_shown(obj, show)
     keep_selection(context, tree)
@@ -1583,7 +1588,7 @@ class ARANTOOLS_OT_TreeTogglePart(Operator):
     part: bpy.props.EnumProperty(items=(
         ('SKELETON', "Skeleton", ""), ('TRUNK', "Trunk", ""),
         ('TWIGS', "Twigs", ""), ('LEAVES', "Leaves", ""),
-        ('VOLUME', "Volume", "")))
+        ('VOLUME', "Volume", ""), ('NORMALS', "Normals Mesh", "")))
 
     @classmethod
     def description(cls, context, properties):
@@ -1597,6 +1602,8 @@ class ARANTOOLS_OT_TreeTogglePart(Operator):
                       "still rendered and in LODs",
             'VOLUME': "Show or hide the leaf volume's wireframe (edit it "
                       "while shown, the leaves follow live)",
+            'NORMALS': "Show or hide the Normals Mesh's wireframe (it only "
+                       "shapes the leaf shading, never rendered)",
         }[properties.part]
 
     @classmethod
@@ -1823,12 +1830,29 @@ its shape and the leaf cards follow live"""
 
 
 class ARANTOOLS_OT_TreeMakeNormalsMesh(Operator):
-    """Make a Normals Mesh: a copy of the leaf volume that only shapes the
-leaf shading. Edit it freely (sculpt, smooth, inflate); the leaves keep
-their place and take their soft normals from it"""
     bl_idname = "arantools.tree_make_normals_mesh"
     bl_label = "Make Normals Mesh"
     bl_options = {'REGISTER', 'UNDO'}
+
+    mode: bpy.props.EnumProperty(items=(
+        ('COPY', "Copy", "A plain copy of the leaf volume to edit freely"),
+        ('GENERATE', "Generate", "Derived from the volume before its "
+         "modifiers: subdivided, islands scaled, remeshed low-res, "
+         "displaced with noise. Follows volume edits live")),
+        default='COPY')
+
+    @classmethod
+    def description(cls, context, properties):
+        if properties.mode == 'GENERATE':
+            return ("Generate a Normals Mesh from the leaf volume (before "
+                    "its modifiers): subdivide, scale the islands, remesh "
+                    "low-res from the bounding box, displace with noise. "
+                    "It follows the volume live; only the leaf shading "
+                    "reads it")
+        return ("Make a Normals Mesh: a copy of the leaf volume that only "
+                "shapes the leaf shading. Edit it freely (sculpt, smooth, "
+                "inflate); the leaves keep their place and take their soft "
+                "normals from it")
 
     @classmethod
     def poll(cls, context):
@@ -1838,14 +1862,27 @@ their place and take their soft normals from it"""
     def execute(self, context):
         tree = tree_of(_tb.active_obj(context))
         vol = volume_of(tree)
-        nm = vol.copy()
-        nm.data = vol.data.copy()
-        nm.name = f"{tree.name}_NormalsMesh"
-        for k in list(nm.keys()):
-            del nm[k]
+        cur = normals_mesh_of(tree)
+        if self.mode == 'GENERATE' and cur is not None \
+                and cur.get(NORMALS_OF_KEY) == tree and cur != vol \
+                and cur.mode == 'OBJECT':
+            nm = cur                         # regenerate in place
+        else:
+            nm = vol.copy()
+            nm.data = vol.data.copy()
+            nm.name = f"{tree.name}_NormalsMesh"
+            for k in list(nm.keys()):
+                del nm[k]
+            nm.parent = None
+            for c in vol.users_collection:
+                c.objects.link(nm)
+            nm.matrix_world = vol.matrix_world.copy()
         nm[NORMALS_OF_KEY] = tree
-        for c in vol.users_collection:
-            c.objects.link(nm)
+        if self.mode == 'GENERATE':
+            _ngen.setup(nm, vol, set_mod_input)
+        else:
+            if _ngen.GENERATED_KEY in nm.keys():
+                del nm[_ngen.GENERATED_KEY]
         nm.display_type = 'WIRE'
         nm.hide_render = True
         tree.arantools_tree_normals_mesh = nm
@@ -1854,7 +1891,10 @@ their place and take their soft normals from it"""
             nm.hide_set(False)
         except RuntimeError:
             pass
-        self.report({'INFO'}, f"{nm.name}: edit it to shape the shading")
+        ensure_tree_collection(tree)
+        self.report({'INFO'}, f"{nm.name}: " + (
+            "tweak it in Normals (it follows the volume)"
+            if self.mode == 'GENERATE' else "edit it to shape the shading"))
         return {'FINISHED'}
 
 
@@ -2193,7 +2233,10 @@ VIS_PARTS = (('SKELETON', "Skeleton"), ('TRUNK', "Trunk"),
 def _visibility_row(layout, tree):
     """One eye button per part, independent (top of the Tree panel)."""
     row = layout.row(align=True)
-    for part, label in VIS_PARTS:
+    parts = VIS_PARTS
+    if normals_mesh_of(tree) is not None:
+        parts = parts + (('NORMALS', "Normals"),)
+    for part, label in parts:
         shown = part_shown(tree, part)
         sub = row.row(align=True)
         if part == 'VOLUME':
@@ -2313,12 +2356,40 @@ def _leaf_normals(nb, tree, props):
         r.prop(props, "leaf_normal_seed")
     elif src == 'MESH':
         r = col.row(align=True)
+        nm = normals_mesh_of(tree)
         r.prop(tree, "arantools_tree_normals_mesh", text="")
-        r.operator("arantools.tree_make_normals_mesh", text="New",
-                   icon='ADD')
-        if normals_mesh_of(tree) is None:
-            col.label(text="Pick a mesh, or New copies the volume.",
+        if nm is not None:
+            shown = part_shown(tree, 'NORMALS')
+            r.operator("arantools.tree_toggle_part", text="",
+                       icon='HIDE_OFF' if shown else 'HIDE_ON',
+                       depress=shown).part = 'NORMALS'
+        r = col.row(align=True)
+        r.operator("arantools.tree_make_normals_mesh", text="Copy Volume",
+                   icon='DUPLICATE').mode = 'COPY'
+        r.operator("arantools.tree_make_normals_mesh", text="Generate",
+                   icon='MOD_REMESH').mode = 'GENERATE'
+        if nm is None:
+            col.label(text="Pick a mesh, copy the volume or generate one.",
                       icon='INFO')
+        mod = _ngen.generated_mod(nm)
+        if mod is not None:
+            g = nb.column(align=True)
+            g.label(text="Generated from the volume (before modifiers)")
+            draw_mod_input(g, mod, "Subdivisions")
+            g.separator()
+            draw_mod_input(g, mod, "Island Scale")
+            r = g.row(align=True)
+            draw_mod_input(r, mod, "Island Random", text="Random")
+            draw_mod_input(r, mod, "Island Seed", text="Seed")
+            g.separator()
+            draw_mod_input(g, mod, "Resolution", text="Remesh Resolution")
+            g.separator()
+            r = g.row(align=True)
+            draw_mod_input(r, mod, "Noise")
+            draw_mod_input(r, mod, "Noise Size", text="Size")
+            r = g.row(align=True)
+            draw_mod_input(r, mod, "Noise Detail", text="Detail")
+            draw_mod_input(r, mod, "Noise Seed", text="Seed")
     col = nb.column(align=True)
     r = col.row(align=True)
     r.prop(props, "leaf_normal_noise")
