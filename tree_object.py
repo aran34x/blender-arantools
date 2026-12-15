@@ -374,6 +374,10 @@ def plan_leaves(tree, props, root, depsgraph=None, **over):
         return None, None
     dg = depsgraph or bpy.context.evaluated_depsgraph_get()
     cfg = _lg.LeafSettings(props, **over)
+    tgt = getattr(tree, "arantools_tree_leaf_target", None)
+    if tgt is not None and in_scene(tgt):
+        cfg.target = tuple(tree.matrix_world.inverted()
+                           @ tgt.matrix_world.translation)
     segs = (_gen.skeleton_segments(tree, root, props.wood_thickness)
             if cfg.connect or cfg.method == 'TWIGS' else [])
     rad = tree.data.attributes.get("radius")
@@ -484,6 +488,17 @@ def _write_leaf_outputs(tree, lv, res, lcfg):
     own overlay object (wire, in front, never rendered)."""
     _lg.write_leaves(lv.data, res, lcfg)
     lv.update_tag()
+    # "Twigs Only" hides the leaves while it's on (and shows them after).
+    twigs_only = lcfg is not None and lcfg.debug == 'TWIGS'
+    try:
+        if twigs_only and not lv.hide_get():
+            lv["_arantools_debug_hid"] = True
+            lv.hide_set(True)
+        elif not twigs_only and lv.get("_arantools_debug_hid"):
+            del lv["_arantools_debug_hid"]
+            lv.hide_set(False)
+    except RuntimeError:
+        pass
     if res.get("debug") is None:
         _remove_debug_obj(tree)
         return
@@ -597,8 +612,11 @@ def _signature(obj, props):
         "wood_twig_material_below"))
     leaf = tuple(getattr(props, k) for k in _lg.SIGNATURE_PROPS
                  if k not in _lg.CARD_ONLY_PROPS)
+    tgt = getattr(obj, "arantools_tree_leaf_target", None)
     cards = (tuple(getattr(props, k) for k in _lg.CARD_ONLY_PROPS),
-             _guides_sig(obj, guides_of(obj)))
+             _guides_sig(obj, guides_of(obj)),
+             tuple(tgt.matrix_world.translation) if tgt is not None
+             else None)
     vol = volume_of(obj)
     vsig = None
     if vol is not None:
@@ -1525,14 +1543,25 @@ def _leaf_cards(kb, props):
 
 def _leaf_guides(gb, tree, props):
     head = gb.row(align=True)
-    head.label(text="Direction Guides", icon='CURVE_BEZCURVE')
+    head.label(text="Direction", icon='ORIENTATION_GIMBAL')
+    gb.label(text="Mix what the leaves point along:")
+    col = gb.column(align=True)
+    col.prop(props, "leaf_dir_branch")
+    col.prop(props, "leaf_dir_up")
+    r = col.row(align=True)
+    r.prop(props, "leaf_dir_point")
+    r.prop(tree, "arantools_tree_leaf_target", text="")
+    if props.leaf_dir_point != 0 and \
+            getattr(tree, "arantools_tree_leaf_target", None) is None:
+        gb.label(text="Pick a Target object (e.g. an Empty).", icon='INFO')
+    gb.label(text="Curves", icon='CURVE_BEZCURVE')
     row = gb.row(align=True)
     row.prop(tree, "arantools_tree_leaf_guides", text="")
     row.operator("arantools.tree_draw_guides", text="Draw",
                  icon='GREASEPENCIL')
     if guides_of(tree) is not None:
         col = gb.column(align=True)
-        col.prop(props, "leaf_guide_strength")
+        col.prop(props, "leaf_guide_strength", text="Curves")
         col.prop(props, "leaf_guide_reach")
     gb.prop(props, "leaf_card_from_base")
 
@@ -1837,7 +1866,7 @@ def window_cards(context):
              lambda layout, tree, props, context: _leaf_clumps(layout, props)),
             ("leaf_cards", "Leaves: Cards", 'MESH_PLANE',
              lambda layout, tree, props, context: _leaf_cards(layout, props)),
-            ("leaf_guides", "Leaves: Direction Guides", 'CURVE_BEZCURVE',
+            ("leaf_guides", "Leaves: Direction", 'ORIENTATION_GIMBAL',
              lambda layout, tree, props, context: _leaf_guides(layout, tree,
                                                                 props)),
             ("leaf_twigs", "Leaves: Twigs", 'OUTLINER_OB_CURVES',
@@ -1914,6 +1943,11 @@ def register():
         setattr(bpy.types.Object, attr, bpy.props.PointerProperty(
             name=label, description=desc, type=bpy.types.Material,
             update=_materials_update))
+    bpy.types.Object.arantools_tree_leaf_target = bpy.props.PointerProperty(
+        name="Target", description="Toward Point: the leaves point toward "
+                    "(or away from) this object",
+        type=bpy.types.Object,
+    )
     bpy.types.Object.arantools_tree_wood = bpy.props.PointerProperty(
         name="Wood Object",
         description="The generated wood mesh of this tree",
@@ -1927,6 +1961,7 @@ def unregister():
     del bpy.types.Object.arantools_tree_wood
     del bpy.types.Object.arantools_tree_leaf_volume
     del bpy.types.Object.arantools_tree_leaf_guides
+    del bpy.types.Object.arantools_tree_leaf_target
     for attr in ("arantools_mat_trunk", "arantools_mat_twigs",
                  "arantools_mat_leaves"):
         delattr(bpy.types.Object, attr)

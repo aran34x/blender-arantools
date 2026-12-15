@@ -397,7 +397,10 @@ class ARANTOOLS_TreeBranch_Props(bpy.types.PropertyGroup):
                ('CARDS_FLAT', "4 Cards (flat normals)", "Cards without the "
                 "smoothed hemisphere normals"),
                ('NORMALS', "5 Normals", "Cards + a tick along every "
-                "smoothed normal")),
+                "smoothed normal"),
+               ('TWIGS', "Twigs Only", "Only the twigs (the leaves are hidden "
+                "while this is on): a line along each twig, a diamond at "
+                "its end")),
         default='FINAL')
     leaf_method: bpy.props.EnumProperty(
         name="Method", description="How the leaves are placed",
@@ -412,6 +415,17 @@ class ARANTOOLS_TreeBranch_Props(bpy.types.PropertyGroup):
     leaf_twig_amount: bpy.props.FloatProperty(
         name="Amount", description="Share of the clump spots that get a "
         "twig (1 = every one)", default=1.0, min=0.0, max=1.0,
+        subtype='FACTOR')
+    leaf_dir_branch: bpy.props.FloatProperty(
+        name="Branch", description="Leaves point the way the branch (or "
+        "twig) they grow from is going", default=0.0, min=-1.0, max=1.0,
+        subtype='FACTOR')
+    leaf_dir_up: bpy.props.FloatProperty(
+        name="Up", description="Leaves point toward the sky (negative = "
+        "down)", default=0.0, min=-1.0, max=1.0, subtype='FACTOR')
+    leaf_dir_point: bpy.props.FloatProperty(
+        name="Toward Point", description="Leaves point toward the Target "
+        "object (negative = away from it)", default=0.0, min=-1.0, max=1.0,
         subtype='FACTOR')
     leaf_twig_leaves: bpy.props.IntProperty(
         name="Leaves per Twig", default=12, min=1, soft_max=60)

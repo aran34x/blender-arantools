@@ -163,7 +163,12 @@ with Twigs to Clumps off in TWIGS (then they're only kept out of the wood).
 wood slot 0 trunk, slot 1 twigs (`assign_material_indices`: leaf twigs +
 branches thinner than `wood_twig_material_below` × trunk). Clearing slots
 resets face indices, so `apply_materials` restores them.
-**Debug** views go to `<Tree>_LeafDebug` (wire overlay, in front, not
+**Direction** section (`_direction_mix`): weighted sum of Branch (nearest
+skeleton segment tangent; Twigs First: own twig), Up, Toward Point
+(`obj.arantools_tree_leaf_target`, negative = away) and Curves (guides ×
+Reach fade); strength min(1, Σ|w|); steers like the guides.
+**Debug** views (incl. TWIGS = twig lines only, leaves hidden while on via
+`lv["_arantools_debug_hid"]`) go to `<Tree>_LeafDebug` (wire overlay, in front, not
 rendered, `["arantools_leafdebug_of"]`); the leaves always stay final.
 **Volume signature** hashes the EVALUATED volume (modifiers count).
 Cards carry FACE `card_id` (a crossed card / a

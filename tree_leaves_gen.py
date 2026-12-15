@@ -55,6 +55,11 @@ It is shown as a wireframe; this module fills it in steps:
     twig, blade lying in the twig/side plane facing up-ish (Face Up), at
     their base; then the guides steer them. Style still picks the quad
     layout (Clumps = Single). Their soft normal is the twig's clump sphere.
+ 3c. DIRECTION mix — each card's growth axis turns toward a weighted sum
+    of: Branch (tangent of the nearest skeleton segment; Twigs First: its
+    own twig's tangent), Up (+Z), Toward Point (to the target object;
+    negative = away) and Curves (the guides, × their Reach fade). Total
+    strength = min(1, Σ|w|).
  4. TWIGS (Twigs to Clumps) — one twig per group, from the nearest
     skeleton point whose radius is inside the Attach range (fraction of
     the trunk radius) to the group CENTRE. Tapered with the old radius
@@ -137,12 +142,16 @@ class LeafSettings:
         "method": ("leaf_method", 'VOLUME'),
         "twig_seed": ("leaf_twig_seed", 7),
         "twig_amount": ("leaf_twig_amount", 1.0),
+        "dir_branch": ("leaf_dir_branch", 0.0),
+        "dir_up": ("leaf_dir_up", 0.0),
+        "dir_point": ("leaf_dir_point", 0.0),
         "twig_leaves": ("leaf_twig_leaves", 12),
         "twig_start": ("leaf_twig_start", 0.35),
         "twig_angle": ("leaf_twig_leaf_angle", 0.7),
     }
 
     def __init__(self, props, **over):
+        self.target = None        # Toward Point target (tree space)
         for attr, (prop, default) in self._MAP.items():
             setattr(self, attr, getattr(props, prop, default))
         for k, v in over.items():
@@ -161,7 +170,8 @@ CARD_ONLY_PROPS = (
     "leaf_normal_source", "leaf_guide_strength", "leaf_guide_reach",
     "leaf_card_from_base", "leaf_fill_inside", "leaf_clump_noise",
     "leaf_clump_noise_scale", "leaf_method", "leaf_twig_leaves",
-    "leaf_twig_start", "leaf_twig_leaf_angle",
+    "leaf_twig_start", "leaf_twig_leaf_angle", "leaf_dir_branch",
+    "leaf_dir_up", "leaf_dir_point",
     "leaf_hemisphere_cut", "leaf_debug")
 
 
@@ -555,10 +565,12 @@ def plan(tree, volume, segs, trunk_r, cfg, depsgraph, guides=None):
         if len(ends):
             twigs = _plan_twigs(cfg, unit, segs, trunk_r, ends, trng)
     out["twigs"] = twigs if cfg.connect else []
+    out["twig_paths"] = twigs
 
     gsegs = guide_segments(tree, guides, depsgraph) if guides else None
     out["n_guides"] = 0 if gsegs is None else len(gsegs[0])
-    out["cards"] = _plan_cards(cfg, unit, vol, vtotal, clumps, gsegs, twigs)
+    out["cards"] = _plan_cards(cfg, unit, vol, vtotal, clumps, gsegs, twigs,
+                               segs)
     out["n_cards"] = out["cards"]["n"]
 
     # ── Debug geometry ────────────────────────────────────────────────
@@ -609,10 +621,59 @@ def _place_on_twigs(cfg, unit, crng, twigs):
         R = R @ _rot_y(crng.uniform(-cfg.card_rot * 0.5, cfg.card_rot * 0.5,
                                     len(t)))
     ends = paths[:, -1, :]
-    return pos, R, pos.copy(), Z, ends[ti]
+    return pos, R, pos.copy(), Z, ends[ti], T
 
 
-def _plan_cards(cfg, unit, vol, vtotal, clumps, gsegs=None, twigs=None):
+def _branch_dirs(pts, segs):
+    """Tangent (parent → child order) of the nearest skeleton segment."""
+    A = np.array([tuple(s[2]) for s in segs], dtype=float)
+    B = np.array([tuple(s[3]) for s in segs], dtype=float)
+    AB = B - A
+    L2 = np.maximum(np.sum(AB * AB, axis=1), 1e-18)
+    out = np.empty((len(pts), 3))
+    for c0 in range(0, len(pts), 512):
+        P = pts[c0:c0 + 512]
+        f = np.clip(np.einsum('psk,sk->ps', P[:, None, :] - A[None], AB)
+                    / L2, 0.0, 1.0)
+        d = np.sum((P[:, None, :] - (A[None] + AB[None] * f[..., None]))
+                   ** 2, axis=2)
+        out[c0:c0 + 512] = AB[np.argmin(d, axis=1)]
+    return _norm(out)
+
+
+def _direction_mix(cfg, unit, pos, gsegs, segs, twig_t):
+    """Weighted direction (N,3) and strength (N,) from the Direction
+    section, or None when nothing is on."""
+    acc = np.zeros((len(pos), 3))
+    tot = np.zeros(len(pos))
+    if cfg.dir_branch != 0:
+        if twig_t is not None:
+            d = twig_t
+        elif segs:
+            d = _branch_dirs(pos, segs)
+        else:
+            d = None
+        if d is not None:
+            acc += d * cfg.dir_branch
+            tot += abs(cfg.dir_branch)
+    if cfg.dir_up != 0:
+        acc[:, 2] += cfg.dir_up
+        tot += abs(cfg.dir_up)
+    if cfg.dir_point != 0 and cfg.target is not None:
+        d = _norm(np.asarray(cfg.target, dtype=float)[None] - pos)
+        acc += d * cfg.dir_point
+        tot += abs(cfg.dir_point)
+    if gsegs is not None and cfg.guide_strength > 0:
+        g, w = _guide_dirs(pos, gsegs, cfg.guide_reach * unit)
+        acc += g * (cfg.guide_strength * w)[:, None]
+        tot += cfg.guide_strength * w
+    if not tot.any():
+        return None
+    return _norm(acc), np.minimum(1.0, tot)
+
+
+def _plan_cards(cfg, unit, vol, vtotal, clumps, gsegs=None, twigs=None,
+                segs=None):
     crng = np.random.default_rng((int(cfg.card_seed) * 7919 + 13)
                                  & 0x7fffffff)
     style = cfg.style if cfg.style in STYLES else 'CLUMPS'
@@ -621,18 +682,17 @@ def _plan_cards(cfg, unit, vol, vtotal, clumps, gsegs=None, twigs=None):
              "dir": np.zeros((0, 3)), "size": np.zeros(0)}
     dens = cfg.card_density / 10.0 / unit ** 2
     twig_mode = cfg.method == 'TWIGS'
+    twig_t = None
     if twig_mode:
         placed = _place_on_twigs(cfg, unit, crng, twigs)
         if placed is None:
             return empty
-        pos, R, sample, nrm, soft_center = placed
+        pos, R, sample, nrm, soft_center, twig_t = placed
         n = len(pos)
         if n > MAX_CARDS:
-            pos, R, sample, nrm, soft_center = (pos[:MAX_CARDS],
-                                                R[:MAX_CARDS],
-                                                sample[:MAX_CARDS],
-                                                nrm[:MAX_CARDS],
-                                                soft_center[:MAX_CARDS])
+            pos, R, sample, nrm, soft_center, twig_t = (
+                pos[:MAX_CARDS], R[:MAX_CARDS], sample[:MAX_CARDS],
+                nrm[:MAX_CARDS], soft_center[:MAX_CARDS], twig_t[:MAX_CARDS])
             n = MAX_CARDS
         soft_n = nrm
         s = cfg.card_scale * unit * _uniform(crng, n, cfg.card_scale_min,
@@ -704,10 +764,9 @@ def _plan_cards(cfg, unit, vol, vtotal, clumps, gsegs=None, twigs=None):
             depth[inside] = 0.0       # already inside: no extra push
         pos = sample + nrm * depth[:, None]
         R = _frames(face) @ _rand_euler(crng, n, cfg.card_rot)
-    if gsegs is not None and cfg.guide_strength > 0:
-        g, w = _guide_dirs(pos, gsegs, cfg.guide_reach * unit)
-        R = _steer(R, g, w * cfg.guide_strength,
-                   2 if style == 'SPRAYS' else 1)
+    mix = _direction_mix(cfg, unit, pos, gsegs, segs, twig_t)
+    if mix is not None:
+        R = _steer(R, mix[0], mix[1], 2 if style == 'SPRAYS' else 1)
 
     aspect = max(0.05, cfg.aspect)
     if style == 'SPRAYS':
@@ -858,7 +917,12 @@ def _debug_geometry(cfg, res):
             count[0] += len(tv)
 
     mode = cfg.debug
-    if mode == 'CLUMP_POINTS':
+    if mode == 'TWIGS':
+        for tw in res.get("twig_paths") or ():
+            pts = np.array([tuple(p) for p, _r, _t in tw["path"]])
+            lines(pts[:-1], pts[1:])
+            markers(pts[-1:], 0.04 * res["unit"])
+    elif mode == 'CLUMP_POINTS':
         markers(cl["center"], np.maximum(0.08 * res["unit"],
                                          cl["scale"] * 0.08))
     elif mode == 'CLUMPS':
