@@ -635,6 +635,7 @@ def _write_curve(fc, frames, values):
 # ============================================================================
 
 LAYER_TRACK = "Kimodo"
+SERVER_FEATURES = ("keyframes",)  # what this add-on needs from kimodo_server.py
 
 
 def layer_name(tgt, action=None):
@@ -1292,23 +1293,6 @@ class ARANTOOLS_OT_KimodoGenerate(Operator):
             "diffusion_steps": st.diffusion_steps,
             "postprocess": st.postprocess,
         }
-        if st.use_keys:
-            h0 = _state["health"] or {}
-            if h0.get("state") == "ready" and "keyframes" not in (h0.get("features") or []):
-                msg = ("Kimodo is still running the older version that can't read keys: "
-                       "press the pause button next to Kimodo, then play (it loads again "
-                       "once, 5-10 min)")
-                _state["status"] = msg
-                self.report({'ERROR'}, msg)
-                return {'CANCELLED'}
-            mfps = float(h0.get("fps") or 30.0)
-            total = sum(max(2, int(float(d) * mfps)) for d in duration.split())
-            try:
-                payload["keyframes"] = capture_key_poses(context, _target(context),
-                                                         mfps, total)
-            except Exception as exc:
-                self.report({'ERROR'}, str(exc))
-                return {'CANCELLED'}
         base = p.server_url.rstrip("/")
         h = _state["health"]
         ready = bool(h and h.get("state") == "ready")
@@ -1319,6 +1303,31 @@ class ARANTOOLS_OT_KimodoGenerate(Operator):
                 ready = h.get("state") == "ready"
             except Exception:
                 h = None
+        if h is not None and not set(SERVER_FEATURES) <= set(h.get("features") or []):
+            # an older Kimodo is still running (kept loaded): restart it with
+            # the add-on's current server, by itself
+            try:
+                _http_json(base + "/shutdown", {}, timeout=3.0)
+            except Exception:
+                pass
+            for _i in range(40):  # up to ~8 s for it to quit
+                time.sleep(0.2)
+                try:
+                    _http_json(base + "/health", timeout=0.5)
+                except Exception:
+                    if not server_running():
+                        break
+            h, ready = None, False
+            _state["health"] = None
+        if st.use_keys:
+            mfps = float((h or {}).get("fps") or 30.0)
+            total = sum(max(2, int(float(d) * mfps)) for d in duration.split())
+            try:
+                payload["keyframes"] = capture_key_poses(context, _target(context),
+                                                         mfps, total)
+            except Exception as exc:
+                self.report({'ERROR'}, str(exc))
+                return {'CANCELLED'}
         if not ready and h is None:
             err = start_server(p)  # seamless: start it now, the worker waits
             if err:
