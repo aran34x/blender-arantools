@@ -369,6 +369,11 @@ class ARANTOOLS_TreeBranch_Props(bpy.types.PropertyGroup):
         "base to the parent's surface normals so the light has no seam "
         "(SpeedTree: Light Seam Reduction)", default=0.85, min=0.0,
         max=1.0, subtype='FACTOR')
+    wood_uv_match: bpy.props.BoolProperty(
+        name="Matched Bark UV", description="Same bark texture size on "
+        "every branch (the trunk's), grain continuing from the parent at "
+        "each junction, and the UV seam turned underneath. Off: every "
+        "branch wraps the texture once (old)", default=True)
     wood_uv_scale: bpy.props.FloatProperty(
         name="Bark UV Scale",
         description="Bark texture repeat along the branch: 1 = one tile "

@@ -233,7 +233,7 @@ def tree_of(obj):
     if is_tree(obj):
         return obj
     for key in (WOOD_OF_KEY, _lg.VOLUME_OF_KEY, _lg.LEAVES_OF_KEY,
-                GUIDES_OF_KEY, LEAFDEBUG_OF_KEY):
+                GUIDES_OF_KEY, LEAFDEBUG_OF_KEY, WOODVIEW_OF_KEY):
         sk = obj.get(key)
         if is_tree(sk):
             return sk
@@ -528,6 +528,35 @@ def _woodview_group():
     return ng
 
 
+def keep_selection(context, tree, prefer=None):
+    """After a part is hidden: if the active object is gone from view,
+    make a visible part of the same tree active and selected (wood, the
+    trunk/twigs view, skeleton, leaves), so the panel and the watcher keep
+    working. Nothing visible: the skeleton stays active (hidden)."""
+    vl = context.view_layer
+    act = vl.objects.active
+    if prefer is None and act is not None and tree_of(act) == tree \
+            and not _hidden(act):
+        return
+    cands = [prefer] if prefer is not None else []
+    cands += [wood_of(tree), _woodview_of(tree), tree, leaves_obj_of(tree)]
+    pick = next((o for o in cands if o is not None and not _hidden(o)),
+                None)
+    for o in context.selected_objects:
+        try:
+            o.select_set(False)
+        except RuntimeError:
+            pass
+    if pick is None:
+        vl.objects.active = tree
+        return
+    try:
+        pick.select_set(True)
+    except RuntimeError:
+        pass
+    vl.objects.active = pick
+
+
 def part_shown(tree, part):
     """Viewport visibility of a tree part (the top Show row)."""
     if part == 'SKELETON':
@@ -571,7 +600,6 @@ def apply_wood_visibility(tree):
         view.matrix_parent_inverse.identity()
         view[WOODVIEW_OF_KEY] = tree
         view.hide_render = True
-        view.hide_select = True
         mod = view.modifiers.new("Part View", 'NODES')
         mod.node_group = _woodview_group()
     elif view.data != wood.data:
@@ -701,7 +729,7 @@ def _signature(obj, props):
     gen = tuple(getattr(props, k) for k in (
         "base_radius", "branch_start", "preserve_radius", "preserve_tilt",
         "wood_sides", "wood_subdiv", "wood_thickness", "wood_weld",
-        "wood_flare", "wood_flare_length", "wood_uv_scale",
+        "wood_flare", "wood_flare_length", "wood_uv_scale", "wood_uv_match",
         "wood_weld_segments", "wood_spread_top", "wood_spread_bottom",
         "wood_normal_blend", "wood_connect", "wood_weld_smooth",
         "wood_twig_material_below"))
@@ -1166,6 +1194,9 @@ class ARANTOOLS_OT_TreeTogglePart(Operator):
     def execute(self, context):
         tree = tree_of(context.active_object)
         part = self.part
+        if context.mode != 'OBJECT':
+            self.report({'WARNING'}, "Leave Edit Mode first")
+            return {'CANCELLED'}
         try:
             if part == 'SKELETON':
                 tree.hide_set(not tree.hide_get())
@@ -1190,6 +1221,26 @@ class ARANTOOLS_OT_TreeTogglePart(Operator):
         except RuntimeError:
             self.report({'WARNING'}, "That part isn't in this view layer")
             return {'CANCELLED'}
+        keep_selection(context, tree)
+        return {'FINISHED'}
+
+
+class ARANTOOLS_OT_TreePick(Operator):
+    """Select this tree (its first visible part)"""
+    bl_idname = "arantools.tree_pick"
+    bl_label = "Select Tree"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    tree_name: bpy.props.StringProperty()
+
+    def execute(self, context):
+        tree = bpy.data.objects.get(self.tree_name)
+        if not is_tree(tree):
+            self.report({'WARNING'}, "That tree is gone")
+            return {'CANCELLED'}
+        if context.mode != 'OBJECT':
+            bpy.ops.object.mode_set(mode='OBJECT')
+        keep_selection(context, tree, prefer=tree)
         return {'FINISHED'}
 
 
@@ -1608,6 +1659,9 @@ def part_kind(obj):
         return 'SKELETON'
     if is_tree(obj.get(WOOD_OF_KEY)):
         return 'WOOD'
+    sk = obj.get(WOODVIEW_OF_KEY)
+    if is_tree(sk):
+        return 'TWIGS' if part_shown(sk, 'TWIGS') else 'WOOD'
     if tree_of(obj) is not None:
         return 'LEAVES'
     return None
@@ -2062,12 +2116,26 @@ def _draw_leaves_box(layout, tree, props):
             _leaf_flutter(b, tree)
 
 
+def _draw_tree_list(layout, context):
+    """Trees in the scene, each a button that selects it."""
+    trees = [o for o in context.scene.objects if is_tree(o)]
+    if not trees:
+        return
+    box = layout.box()
+    box.label(text="Trees in this scene:", icon='OUTLINER_OB_CURVES')
+    col = box.column(align=True)
+    for t in sorted(trees, key=lambda o: o.name):
+        col.operator("arantools.tree_pick", text=t.name,
+                     icon='RESTRICT_SELECT_OFF').tree_name = t.name
+
+
 def draw_tree_panel(layout, context):
     from . import tree_lod as _lod
     obj = context.active_object
     props = context.scene.arantools_tree_branch
 
     if obj is None or obj.type != 'MESH':
+        _draw_tree_list(layout, context)
         row = layout.row()
         row.scale_y = 1.8
         row.operator("arantools.tree_make", text="Make Tree",
@@ -2179,6 +2247,7 @@ def _draw_wood_stack(layout, tree, props):
     if b is not None:
         _wood_shape(b, props)
         b.prop(props, "wood_uv_scale")
+        b.prop(props, "wood_uv_match")
     _h, b = _stack_block(stack, props, "ui_wood_junctions", "Junctions",
                          'MOD_BOOLEAN')
     if b is not None:
@@ -2300,6 +2369,7 @@ def _card_taper(curve_name):
 def _card_wood(layout, tree, props, context):
     _wood_shape(layout, props)
     layout.prop(props, "wood_uv_scale")
+    layout.prop(props, "wood_uv_match")
     _wood_materials(layout.box(), tree, props)
 
 
@@ -2401,6 +2471,7 @@ classes = [
     ARANTOOLS_OT_TreeToggleVolume,
     ARANTOOLS_OT_TreeDrawGuides,
     ARANTOOLS_OT_TreeTogglePart,
+    ARANTOOLS_OT_TreePick,
     ARANTOOLS_OT_TreeRemove,
     ARANTOOLS_OT_TreeRebuildAllGroups,
     ARANTOOLS_OT_TreeSetRootHere,

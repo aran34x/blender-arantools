@@ -69,6 +69,7 @@ class GenSettings:
         self.flare = getattr(p, "wood_flare", 0.35)
         self.flare_len = getattr(p, "wood_flare_length", 2.0)
         self.uv_scale = getattr(p, "wood_uv_scale", 1.0)
+        self.uv_match = getattr(p, "wood_uv_match", True)
         self.weld_segments = getattr(p, "wood_weld_segments", 4)
         self.spread_top = getattr(p, "wood_spread_top", 0.5)
         self.spread_bottom = getattr(p, "wood_spread_bottom", 0.25)
@@ -322,6 +323,8 @@ def generate(skel_obj, root_index, cfg, twigs=None):
                     pdir = (co[j] - co[chain[pk - 1]]).normalized()
         v0 = b["vert_indices"][0]
         items.append({"id": b["id"], "depth": b["depth"], "path": path,
+                      "parent": (pb["id"] if has_parent and pb is not None
+                                 else -1),
                       "has_parent": has_parent, "cyls": cyls, "pdir": pdir,
                       "par_r": par_r,
                       "pivot": (sk["bx"][v0], sk["by"][v0], sk["bz"][v0])})
@@ -347,6 +350,7 @@ def generate(skel_obj, root_index, cfg, twigs=None):
         q = path[0][0]
         # Twigs are cheap: few sides, no flare rings.
         items.append({"id": next_id, "depth": tw["depth"], "path": path,
+                      "parent": tw["parent_id"],
                       "has_parent": True, "cyls": cyls,
                       "pdir": (bb - a).normalized() if L > 1e-9 else None,
                       "pivot": (q.x, q.y, q.z), "par_r": tw["parent_r"],
@@ -354,6 +358,7 @@ def generate(skel_obj, root_index, cfg, twigs=None):
         next_id += 1
 
     ranges = []        # per branch: (id, first vert, end vert, sides)
+    uv_track = {}      # id → (path points, bark V) for Matched Bark UV
     for it in items:
         path, has_parent, cyls = it["path"], it["has_parent"], it["cyls"]
         S = it.get("sides", cfg.sides)
@@ -532,14 +537,48 @@ def generate(skel_obj, root_index, cfg, twigs=None):
                         p_nrm[vi] = p_nrm[vi].lerp(np_[1], blend).normalized()
 
         # ── Faces + bark UVs ──────────────────────────────────────────
-        circ = 2 * math.pi * r_base * max(cfg.uv_scale, 1e-6)
-        vcoord = [c / circ for c in cum]
+        if cfg.uv_match:
+            # Matched Bark UV: one texel density for the whole tree (the
+            # trunk's), the grain continues from the parent at the
+            # junction (V starts at the parent's V there) and the U seam
+            # sits underneath the branch, where it's least seen.
+            ref = 2 * math.pi * trunk_r * max(cfg.uv_scale, 1e-6)
+            v0 = 0.0
+            par = uv_track.get(it.get("parent", -1))
+            if par is not None and has_parent:
+                P, VC = par
+                p0 = np.array(tuple(path[0][0]))
+                v0 = float(VC[int(np.argmin(np.sum((P - p0) ** 2,
+                                                   axis=1)))])
+            vcoord = [v0 + c / ref for c in cum]
+            ufrac = 2 * math.pi * r_base / ref
+            down = Vector((0.0, 0.0, -1.0))
+            d = down - T[0] * down.dot(T[0])
+            B0 = T[0].cross(N[0])
+            phi0 = (math.atan2(d.dot(B0), d.dot(N[0]))
+                    if d.length_squared > 1e-4 else 0.0)
+            ua = [((2 * math.pi * k / S - phi0) % (2 * math.pi))
+                  / (2 * math.pi) for k in range(S)]
+        else:
+            circ = 2 * math.pi * r_base * max(cfg.uv_scale, 1e-6)
+            vcoord = [c / circ for c in cum]
+            ufrac = 1.0
+            ua = [k / S for k in range(S)]
+        uv_track[bid] = (np.array([tuple(p[0]) for p in path]),
+                         np.array(vcoord))
+
+        def u_pair(k):
+            a, b2 = ua[k], ua[(k + 1) % S]
+            if b2 <= a:
+                b2 += 1.0
+            return a * ufrac, b2 * ufrac
+
         for i in range(len(rings) - 1):
             ra, rb = rings[i], rings[i + 1]
             for k in range(S):
                 k2 = (k + 1) % S
                 faces.append((ra[k], ra[k2], rb[k2], rb[k]))
-                u0, u1 = k / S, (k + 1) / S
+                u0, u1 = u_pair(k)
                 f_uv.append(((u0, vcoord[i]), (u1, vcoord[i]),
                              (u1, vcoord[i + 1]), (u0, vcoord[i + 1])))
                 f_kind.append(bid)
@@ -550,8 +589,9 @@ def generate(skel_obj, root_index, cfg, twigs=None):
             for k in range(S):
                 k2 = (k + 1) % S
                 faces.append((last[k], last[k2], tip))
-                f_uv.append(((k / S, vcoord[i]), ((k + 1) / S, vcoord[i]),
-                             ((k + 0.5) / S, vcoord[-1])))
+                u0, u1 = u_pair(k)
+                f_uv.append(((u0, vcoord[i]), (u1, vcoord[i]),
+                             ((u0 + u1) * 0.5, vcoord[-1])))
                 f_kind.append(bid)
         else:
             faces.append(tuple(last))
