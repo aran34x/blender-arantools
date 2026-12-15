@@ -38,6 +38,7 @@ from . import tree_uv_geonode as _uv
 from . import tree_wood_gen as _gen
 from . import tree_leaves_gen as _lg
 from . import tree_sculpt as _sculpt
+from . import tree_normals_gen as _ngen
 
 active_obj = _tb.active_obj
 
@@ -426,13 +427,15 @@ def _outer_branch_paths(tree, root, thickness, levels):
         if (b["parent_id"] in roots or zs[0] < root_z
                 or sum(z < root_z for z in zs) * 2 > len(zs)):
             roots.add(b["id"])
+    # Knob stubs are not branches: they neither hold leaves nor stop
+    # their parent from being outermost.
     kids = {}
     for b in br:
-        if b["id"] not in roots:
+        if b["id"] not in roots and not b.get("is_knob"):
             kids.setdefault(b["parent_id"], []).append(b["id"])
     pick = {b["id"] for b in br if not kids.get(b["id"])
             and b["parent_id"] >= 0 and b["id"] not in roots
-            and not b.get("cut")}
+            and not b.get("cut") and not b.get("is_knob")}
     ring = set(pick)
     for _l in range(1, max(1, int(levels))):
         ring = {by_id[i]["parent_id"] for i in ring
@@ -522,6 +525,9 @@ def _rebuild(tree, src, props, preview, sig=None):
     # (a copy of the dict: the stashed plan keeps its own Connect setting)
     g = dict(g, connect=False) if preview else g
     _gen.write_mesh(wood.data, g)
+    if not preview:
+        # After a sculpt bake the Wood keeps the sculpt's shape.
+        _sculpt.conform_wood(tree, props, wood)
     wood.update_tag()
     sync_wood_visibility(tree)
     vol = volume_of(tree)
@@ -954,6 +960,13 @@ def keep_selection(context, tree, prefer=None):
         return
     if prefer is None and act is not None and tree_of(act) == tree \
             and _visible(act):
+        # Shown again after everything was hidden: it is active but not
+        # selected, and with nothing selected the panel is the tree list.
+        if not act.select_get():
+            try:
+                act.select_set(True)
+            except RuntimeError:
+                pass
         return
     cands = [prefer] + tree_part_objects(tree)
     pick = next((o for o in cands
@@ -975,6 +988,8 @@ def part_shown(tree, part):
         return _visible(leaves_obj_of(tree))
     if part == 'VOLUME':
         return _visible(volume_of(tree))
+    if part == 'NORMALS':
+        return _visible(normals_mesh_of(tree))
     trunk, twigs = wood_state(tree)
     return trunk if part == 'TRUNK' else twigs
 
@@ -995,13 +1010,17 @@ def toggle_part(context, tree, part):
         ok = set_wood_state(tree, trunk, twigs)
     else:
         obj = {'SKELETON': tree, 'LEAVES': leaves_obj_of(tree),
-               'VOLUME': volume_of(tree)}[part]
+               'VOLUME': volume_of(tree),
+               'NORMALS': normals_mesh_of(tree)}[part]
         if obj is None:
-            return ("Pick a leaf volume first" if part == 'VOLUME'
-                    else "This tree has no leaves")
+            return {'VOLUME': "Pick a leaf volume first",
+                    'NORMALS': "This tree has no Normals Mesh"}.get(
+                        part, "This tree has no leaves")
         if not show and obj.mode != 'OBJECT':
             return "Leave Edit Mode first"
-        if part == 'VOLUME' and show:
+        if _DEBUG_HID_KEY in obj.keys():
+            del obj[_DEBUG_HID_KEY]      # the artist's eye wins
+        if part in ('VOLUME', 'NORMALS') and show:
             obj.display_type = 'WIRE'
         ok = _set_shown(obj, show)
     keep_selection(context, tree)
@@ -1011,18 +1030,34 @@ def toggle_part(context, tree, part):
     return None
 
 
+_DEBUG_HID_KEY = "_arantools_debug_hid"
+
+
+def leaf_debug_visibility(tree, mode):
+    """Helper Spheres view: hide the leaves (remembered on them); any other
+    view: show them again if a debug view hid them. Leaves the artist hid
+    with the eye stay hidden."""
+    lv = leaves_obj_of(tree)
+    if lv is None:
+        return
+    if mode == 'SPHERES':
+        if _visible(lv) and _set_shown(lv, False):
+            lv[_DEBUG_HID_KEY] = True
+            keep_selection(bpy.context, tree)
+    elif lv.get(_DEBUG_HID_KEY):
+        del lv[_DEBUG_HID_KEY]
+        _set_shown(lv, True)
+
+
 def _write_leaf_outputs(tree, lv, res, lcfg):
     """Final cards into the leaves object; a debug view (if any) into its
     own overlay object (wire, in front, never rendered)."""
     _lg.write_leaves(lv.data, res, lcfg)
     lv.update_tag()
-    # Old files: the removed "Twigs Only" debug view hid the leaves.
-    if lv.get("_arantools_debug_hid"):
-        del lv["_arantools_debug_hid"]
-        try:
-            lv.hide_set(False)
-        except RuntimeError:
-            pass
+    # The leaves hidden by a debug view come back once it is off (also
+    # old files from the removed "Twigs Only" view).
+    if lv.get(_DEBUG_HID_KEY) and lcfg.debug != 'SPHERES':
+        leaf_debug_visibility(tree, lcfg.debug)
     if res.get("debug") is None:
         _remove_debug_obj(tree)
         return
@@ -1035,10 +1070,11 @@ def _write_leaf_outputs(tree, lv, res, lcfg):
         dbg.parent = tree
         dbg.matrix_parent_inverse.identity()
         dbg[LEAFDEBUG_OF_KEY] = tree
-        dbg.display_type = 'WIRE'
-        dbg.show_in_front = True
         dbg.hide_render = True
         dbg.hide_select = True
+    solid = lcfg.debug == 'SPHERES'
+    dbg.display_type = 'SOLID' if solid else 'WIRE'
+    dbg.show_in_front = not solid
     _lg.write_debug(dbg.data, res)
     dbg.update_tag()
 
@@ -1125,7 +1161,8 @@ def _signature(obj, props):
         ed = [v.index for e in bm.edges for v in e.verts]
         kl = bm.edges.layers.bool.get(_gen.KNOB_ATTR)
         tl = bm.edges.layers.bool.get(_gen.TWISTER_ATTR)
-        knobs = (tuple(e.index for e in bm.edges
+        knobs = (_knob_vals_bm(bm),
+                 tuple(e.index for e in bm.edges
                        if _mark_flag(e, 'KNOB', kl)),
                  tuple(e.index for e in bm.edges
                        if _mark_flag(e, 'TWISTER', tl)))
@@ -1134,7 +1171,8 @@ def _signature(obj, props):
         mesh.vertices.foreach_get("co", co)
         ed = [0] * (len(mesh.edges) * 2)
         mesh.edges.foreach_get("vertices", ed)
-        knobs = (tuple(np.nonzero(_knob_mask(mesh))[0].tolist()),
+        knobs = (_knob_vals_mesh(mesh),
+                 tuple(np.nonzero(_knob_mask(mesh))[0].tolist()),
                  tuple(np.nonzero(_knob_mask(mesh, 'TWISTER'))[0].tolist()))
     curves = []
     for label in (_tb.CURVE_TRUNK, _tb.CURVE_BRANCH, _tb.CURVE_ROOT):
@@ -1163,7 +1201,7 @@ def _signature(obj, props):
         "wood_lobe_depth", "wood_lobe_sharp", "wood_lobe_random",
         "wood_twister_strands", "wood_twister_size", "wood_twister_spread",
         "wood_twister_twist", "wood_twister_random", "wood_twister_pulse",
-        "wood_twister_sides"))
+        "wood_twister_sides", "sculpt_conform", "sculpt_simplify"))
     leaf = tuple(getattr(props, k) for k in _lg.SIGNATURE_PROPS
                  if k not in _lg.CARD_ONLY_PROPS)
     tgt = getattr(obj, "arantools_tree_leaf_target", None)
@@ -1502,8 +1540,20 @@ Object Mode)"""
     def poll(cls, context):
         return context.mode in ('OBJECT', 'EDIT_MESH')
 
+    new: bpy.props.BoolProperty(
+        name="New", default=False, options={'SKIP_SAVE'},
+        description="Always start a new tree (ignore the active object)")
+
+    @classmethod
+    def description(cls, context, properties):
+        if properties.new:
+            return ("Start a new tree: a trunk skeleton at the 3D cursor, "
+                    "made into a tree")
+        return ("Make the active skeleton a tree (or recalculate it); with "
+                "nothing usable active, start a new tree")
+
     def execute(self, context):
-        active = active_obj(context)
+        active = None if self.new else active_obj(context)
         props = context.scene.arantools_tree_branch
         was_edit = active is not None and active.mode == 'EDIT'
         if was_edit:
@@ -1614,7 +1664,7 @@ class ARANTOOLS_OT_TreeTogglePart(Operator):
     part: bpy.props.EnumProperty(items=(
         ('SKELETON', "Skeleton", ""), ('TRUNK', "Trunk", ""),
         ('TWIGS', "Twigs", ""), ('LEAVES', "Leaves", ""),
-        ('VOLUME', "Volume", "")))
+        ('VOLUME', "Volume", ""), ('NORMALS', "Normals Mesh", "")))
 
     @classmethod
     def description(cls, context, properties):
@@ -1628,6 +1678,8 @@ class ARANTOOLS_OT_TreeTogglePart(Operator):
                       "still rendered and in LODs",
             'VOLUME': "Show or hide the leaf volume's wireframe (edit it "
                       "while shown, the leaves follow live)",
+            'NORMALS': "Show or hide the Normals Mesh's wireframe (it only "
+                       "shapes the leaf shading, never rendered)",
         }[properties.part]
 
     @classmethod
@@ -1854,12 +1906,29 @@ its shape and the leaf cards follow live"""
 
 
 class ARANTOOLS_OT_TreeMakeNormalsMesh(Operator):
-    """Make a Normals Mesh: a copy of the leaf volume that only shapes the
-leaf shading. Edit it freely (sculpt, smooth, inflate); the leaves keep
-their place and take their soft normals from it"""
     bl_idname = "arantools.tree_make_normals_mesh"
     bl_label = "Make Normals Mesh"
     bl_options = {'REGISTER', 'UNDO'}
+
+    mode: bpy.props.EnumProperty(items=(
+        ('COPY', "Copy", "A plain copy of the leaf volume to edit freely"),
+        ('GENERATE', "Generate", "Derived from the volume before its "
+         "modifiers: subdivided, islands scaled, remeshed low-res, "
+         "displaced with noise. Follows volume edits live")),
+        default='COPY')
+
+    @classmethod
+    def description(cls, context, properties):
+        if properties.mode == 'GENERATE':
+            return ("Generate a Normals Mesh from the leaf volume (before "
+                    "its modifiers): subdivide, scale the islands, remesh "
+                    "low-res from the bounding box, displace with noise. "
+                    "It follows the volume live; only the leaf shading "
+                    "reads it")
+        return ("Make a Normals Mesh: a copy of the leaf volume that only "
+                "shapes the leaf shading. Edit it freely (sculpt, smooth, "
+                "inflate); the leaves keep their place and take their soft "
+                "normals from it")
 
     @classmethod
     def poll(cls, context):
@@ -1869,14 +1938,27 @@ their place and take their soft normals from it"""
     def execute(self, context):
         tree = tree_of(_tb.active_obj(context))
         vol = volume_of(tree)
-        nm = vol.copy()
-        nm.data = vol.data.copy()
-        nm.name = f"{tree.name}_NormalsMesh"
-        for k in list(nm.keys()):
-            del nm[k]
+        cur = normals_mesh_of(tree)
+        if self.mode == 'GENERATE' and cur is not None \
+                and cur.get(NORMALS_OF_KEY) == tree and cur != vol \
+                and cur.mode == 'OBJECT':
+            nm = cur                         # regenerate in place
+        else:
+            nm = vol.copy()
+            nm.data = vol.data.copy()
+            nm.name = f"{tree.name}_NormalsMesh"
+            for k in list(nm.keys()):
+                del nm[k]
+            nm.parent = None
+            for c in vol.users_collection:
+                c.objects.link(nm)
+            nm.matrix_world = vol.matrix_world.copy()
         nm[NORMALS_OF_KEY] = tree
-        for c in vol.users_collection:
-            c.objects.link(nm)
+        if self.mode == 'GENERATE':
+            _ngen.setup(nm, vol, set_mod_input)
+        else:
+            if _ngen.GENERATED_KEY in nm.keys():
+                del nm[_ngen.GENERATED_KEY]
         nm.display_type = 'WIRE'
         nm.hide_render = True
         tree.arantools_tree_normals_mesh = nm
@@ -1885,7 +1967,10 @@ their place and take their soft normals from it"""
             nm.hide_set(False)
         except RuntimeError:
             pass
-        self.report({'INFO'}, f"{nm.name}: edit it to shape the shading")
+        ensure_tree_collection(tree)
+        self.report({'INFO'}, f"{nm.name}: " + (
+            "tweak it in Normals (it follows the volume)"
+            if self.mode == 'GENERATE' else "edit it to shape the shading"))
         return {'FINISHED'}
 
 
@@ -2210,7 +2295,17 @@ def _leaf_volume_body(box, tree, props):
 
 def _leaf_debug_body(box, props):
     box.prop(props, "leaf_debug", text="Show")
-    if props.leaf_debug != 'FINAL':
+    if props.leaf_debug == 'SPHERES':
+        src = props.leaf_normal_source
+        if props.leaf_style == 'CLUMPS' and props.leaf_method != 'TWIGS':
+            src = 'CLUMPS'
+        if src in ('CLUMPS', 'RANDOM', 'CENTER'):
+            box.label(text="Spheres shown instead of the leaves.",
+                      icon='INFO')
+        else:
+            box.label(text="This Normals source has no spheres.",
+                      icon='ERROR')
+    elif props.leaf_debug != 'FINAL':
         box.label(text="Wire overlay on top of the leaves (not rendered).",
                   icon='INFO')
     else:
@@ -2224,7 +2319,10 @@ VIS_PARTS = (('SKELETON', "Skeleton"), ('TRUNK', "Trunk"),
 def _visibility_row(layout, tree):
     """One eye button per part, independent (top of the Tree panel)."""
     row = layout.row(align=True)
-    for part, label in VIS_PARTS:
+    parts = VIS_PARTS
+    if normals_mesh_of(tree) is not None:
+        parts = parts + (('NORMALS', "Normals"),)
+    for part, label in parts:
         shown = part_shown(tree, part)
         sub = row.row(align=True)
         if part == 'VOLUME':
@@ -2344,12 +2442,40 @@ def _leaf_normals(nb, tree, props):
         r.prop(props, "leaf_normal_seed")
     elif src == 'MESH':
         r = col.row(align=True)
+        nm = normals_mesh_of(tree)
         r.prop(tree, "arantools_tree_normals_mesh", text="")
-        r.operator("arantools.tree_make_normals_mesh", text="New",
-                   icon='ADD')
-        if normals_mesh_of(tree) is None:
-            col.label(text="Pick a mesh, or New copies the volume.",
+        if nm is not None:
+            shown = part_shown(tree, 'NORMALS')
+            r.operator("arantools.tree_toggle_part", text="",
+                       icon='HIDE_OFF' if shown else 'HIDE_ON',
+                       depress=shown).part = 'NORMALS'
+        r = col.row(align=True)
+        r.operator("arantools.tree_make_normals_mesh", text="Copy Volume",
+                   icon='DUPLICATE').mode = 'COPY'
+        r.operator("arantools.tree_make_normals_mesh", text="Generate",
+                   icon='MOD_REMESH').mode = 'GENERATE'
+        if nm is None:
+            col.label(text="Pick a mesh, copy the volume or generate one.",
                       icon='INFO')
+        mod = _ngen.generated_mod(nm)
+        if mod is not None:
+            g = nb.column(align=True)
+            g.label(text="Generated from the volume (before modifiers)")
+            draw_mod_input(g, mod, "Subdivisions")
+            g.separator()
+            draw_mod_input(g, mod, "Island Scale")
+            r = g.row(align=True)
+            draw_mod_input(r, mod, "Island Random", text="Random")
+            draw_mod_input(r, mod, "Island Seed", text="Seed")
+            g.separator()
+            draw_mod_input(g, mod, "Resolution", text="Remesh Resolution")
+            g.separator()
+            r = g.row(align=True)
+            draw_mod_input(r, mod, "Noise")
+            draw_mod_input(r, mod, "Noise Size", text="Size")
+            r = g.row(align=True)
+            draw_mod_input(r, mod, "Noise Detail", text="Detail")
+            draw_mod_input(r, mod, "Noise Seed", text="Seed")
     col = nb.column(align=True)
     r = col.row(align=True)
     r.prop(props, "leaf_normal_noise")
@@ -2602,7 +2728,7 @@ def _draw_tree_list(layout, context):
     box = layout.box()
     box.label(text=f"Trees ({len(trees)})", icon='OUTLINER_OB_CURVES')
     if not trees:
-        box.label(text="No trees yet: Make Tree below.")
+        box.label(text="No trees yet: New Tree below.")
         return
     col = box.column(align=True)
     for t in sorted(trees, key=lambda o: o.name):
@@ -2613,23 +2739,29 @@ def _draw_tree_list(layout, context):
                      icon='RESTRICT_SELECT_OFF').tree_name = t.name
 
 
+def _nothing_selected(context, obj):
+    """Object Mode with no object selected: the panel is only the tree
+    list + New Tree, even though Blender keeps an active object. Not when
+    the active object is a hidden tree part (everything hidden): then the
+    tree's controls, with its eye row, stay so it can be shown again."""
+    if context.mode != 'OBJECT':
+        return False
+    if any(True for _o in context.view_layer.objects.selected):
+        return False
+    return obj is None or _visible(obj)
+
+
 def draw_tree_panel(layout, context):
     from . import tree_lod as _lod
     obj = active_obj(context)
     props = context.scene.arantools_tree_branch
 
-    if obj is None or obj.type != 'MESH':
+    if obj is None or obj.type != 'MESH' or _nothing_selected(context, obj):
         _draw_tree_list(layout, context)
         row = layout.row()
         row.scale_y = 1.8
-        row.operator("arantools.tree_make", text="Make Tree",
-                     icon='OUTLINER_OB_CURVES')
-        col = layout.column(align=True)
-        col.label(text="Starts a new tree with a trunk.", icon='INFO')
-        col.prop(props, "base_radius", text="Trunk Radius")
-        col.separator()
-        col.operator("arantools.tree_new_skeleton",
-                     text="New Tree Skeleton", icon='ADD')
+        row.operator("arantools.tree_make", text="New Tree",
+                     icon='ADD').new = True
         return
 
     tree = tree_of(obj)
@@ -2837,6 +2969,63 @@ def _wood_twist(box, props):
     box.prop(props, "wood_variety_seed")
 
 
+def _knob_vals_mesh(me):
+    out = []
+    for name in (_gen.KNOB_SIZE_ATTR, _gen.KNOB_STUB_ATTR):
+        a = me.attributes.get(name)
+        if a is not None and a.domain == 'EDGE':
+            v = np.zeros(len(me.edges), dtype=np.float32)
+            a.data.foreach_get("value", v)
+            out.append(hash(v.tobytes()))
+    return tuple(out)
+
+
+def _knob_vals_bm(bm):
+    out = []
+    for name in (_gen.KNOB_SIZE_ATTR, _gen.KNOB_STUB_ATTR):
+        lay = bm.edges.layers.float.get(name)
+        if lay is not None:
+            out.append(hash(tuple(e[lay] for e in bm.edges)))
+    return tuple(out)
+
+
+def _sel_knob_edges(create=None):
+    """Edit Mode skeleton: (bmesh, selected knob edges, layer of `create`
+    made if missing)."""
+    obj = bpy.context.edit_object
+    if obj is None or obj.type != 'MESH' or not obj.get("arantools_tree"):
+        return None, [], None
+    bm = bmesh.from_edit_mesh(obj.data)
+    lay = None
+    if create is not None:
+        # Make the layer BEFORE collecting edges: a new layer frees the
+        # BMEdge references taken earlier.
+        lay = bm.edges.layers.float.get(create) \
+            or bm.edges.layers.float.new(create)
+    kl = bm.edges.layers.bool.get(_gen.KNOB_ATTR)
+    edges = [e for e in bm.edges if e.select and _mark_flag(e, 'KNOB', kl)]
+    return bm, edges, lay
+
+
+def _knob_get(name):
+    _bm, edges, _l = _sel_knob_edges()
+    if not edges:
+        return 1.0
+    lay = _bm.edges.layers.float.get(name)
+    v = edges[0][lay] if lay is not None else 0.0
+    return v if v > 0 else 1.0
+
+
+def _knob_set(name, value):
+    bm, edges, lay = _sel_knob_edges(create=name)
+    if not edges or lay is None:
+        return
+    for e in edges:
+        e[lay] = value
+    bmesh.update_edit_mesh(bpy.context.edit_object.data,
+                           loop_triangles=False, destructive=False)
+
+
 def _knob_mask(me, kind='KNOB'):
     """Object Mode: bool per edge, the kind's attribute or display flag
     (knob: seam, twister: sharp)."""
@@ -2885,6 +3074,19 @@ def _skeleton_knobs(layout, tree):
                      icon='RESTRICT_SELECT_OFF').kind = kind
     box.label(text="Knob = cut stub (red), Twister = braided "
               "strands (cyan).", icon='INFO')
+    # Per-knob size: the selected knob edges (Edit Mode).
+    if tree.mode == 'EDIT':
+        _bm, edges, _l = _sel_knob_edges()
+        if edges:
+            wm = bpy.context.window_manager
+            col = box.column(align=True)
+            col.label(text=f"Selected knob(s): {len(edges)}",
+                      icon='MESH_CONE')
+            col.prop(wm, "arantools_knob_size")
+            col.prop(wm, "arantools_knob_stub")
+        else:
+            box.label(text="Select a knob edge to set its own size.",
+                      icon='RESTRICT_SELECT_OFF')
 
 
 def _wood_knobs(box, tree, props):
@@ -3267,6 +3469,19 @@ classes = [
 def register():
     for cls in classes:
         bpy.utils.register_class(cls)
+    bpy.types.WindowManager.arantools_knob_size = bpy.props.FloatProperty(
+        name="Knob Radius ×", description="This knob's radius, × the "
+        "branch radius at the knob (Wood → Knob Shape scales it further). "
+        "Applies to the selected knob edges",
+        min=0.05, soft_max=4.0, default=1.0,
+        get=lambda self: _knob_get(_gen.KNOB_SIZE_ATTR),
+        set=lambda self, v: _knob_set(_gen.KNOB_SIZE_ATTR, v))
+    bpy.types.WindowManager.arantools_knob_stub = bpy.props.FloatProperty(
+        name="Stub Length ×", description="This knob's stub length, × the "
+        "Wood → Knob Shape Stub Length. Applies to the selected knob edges",
+        min=0.05, soft_max=4.0, default=1.0,
+        get=lambda self: _knob_get(_gen.KNOB_STUB_ATTR),
+        set=lambda self, v: _knob_set(_gen.KNOB_STUB_ATTR, v))
     bpy.types.Object.arantools_tree_leaves = bpy.props.PointerProperty(
         name="Leaves Object",
         description="The separate mesh your leaves are generated on. It "
@@ -3325,6 +3540,9 @@ def register():
 
 
 def unregister():
+    for name in ("arantools_knob_size", "arantools_knob_stub"):
+        if hasattr(bpy.types.WindowManager, name):
+            delattr(bpy.types.WindowManager, name)
     _stop_watcher()
     del bpy.types.Object.arantools_tree_wood
     del bpy.types.Object.arantools_tree_leaf_volume

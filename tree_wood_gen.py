@@ -288,10 +288,14 @@ def _read_point_attr(mesh, name, default=0.0):
 
 
 KNOB_ATTR = "arantools_knob"     # EDGE bool on the skeleton
+# Per-knob overrides (EDGE float on the skeleton, set on the Skeleton tab
+# with the knob edge selected): × the Knob Shape values. 0 = not set = 1.
+KNOB_SIZE_ATTR = "arantools_knob_size"
+KNOB_STUB_ATTR = "arantools_knob_stub"
 TWISTER_ATTR = "arantools_twister"   # EDGE bool: branch = braided strands
 
 
-def _apply_knobs(branches, knob_edges):
+def _apply_knobs(branches, knob_edges, knob_vals=None):
     """A branch with a knob edge ends at that edge (its far vertex) in a
     knob; the rest of the branch and everything growing from it is cut.
     Sets b["knob"] (index of the vertex the knob radius is read from) and
@@ -315,6 +319,12 @@ def _apply_knobs(branches, knob_edges):
                 b["vert_indices"] = vi[:keep]
                 b["knob"] = chain[k] if k > 0 or b["entry_vert_idx"] < 0 \
                     else vi[0]
+                b["knob_mul"] = (knob_vals or {}).get(
+                    frozenset((chain[k], chain[k + 1])), (1.0, 1.0))
+                # Marked on the branch's first edge: the branch IS the
+                # knob (a stub), not a branch: no twigs / leaves on it, no
+                # twig material.
+                b["is_knob"] = k == 0 and b["parent_id"] >= 0
                 break
     return branches
 
@@ -336,6 +346,17 @@ def _edge_flags(mesh, attr_name=None, legacy=None):
     return out
 
 
+def _edge_floats(mesh, attr_name):
+    """An EDGE FLOAT attribute as an array, or None."""
+    a = mesh.attributes.get(attr_name)
+    if a is None or a.domain != 'EDGE' or a.data_type != 'FLOAT' \
+            or len(a.data) != len(mesh.edges):
+        return None
+    out = np.empty(len(mesh.edges), dtype=np.float32)
+    a.data.foreach_get("value", out)
+    return out
+
+
 def read_skeleton(skel_obj, root_index):
     mesh = skel_obj.data
     branches = _tb.build_branches(mesh, root_index)
@@ -348,10 +369,22 @@ def read_skeleton(skel_obj, root_index):
     # A knob edge = KNOB_ATTR or a seam (Mark Knob sets both: seams draw
     # red in Edit Mode; the skeleton has no faces, so they mean nothing else).
     knobs = pairs(_edge_flags(mesh, KNOB_ATTR, "use_seam"))
+    # Per-knob overrides (EDGE floats; 0 = not set = 1).
+    knob_vals = {}
+    size, stub = (_edge_floats(mesh, KNOB_SIZE_ATTR),
+                  _edge_floats(mesh, KNOB_STUB_ATTR))
+    if size is not None or stub is not None:
+        n_e = len(ev)
+        size = np.zeros(n_e) if size is None else size
+        stub = np.zeros(n_e) if stub is None else stub
+        for i in np.nonzero((size > 0) | (stub > 0))[0].tolist():
+            a, b_ = float(size[i]), float(stub[i])
+            knob_vals[frozenset(ev[i].tolist())] = (
+                a if a > 0 else 1.0, b_ if b_ > 0 else 1.0)
     # Twister edges: the attribute or "sharp" (drawn cyan in Edit Mode).
     twisters = pairs(_edge_flags(mesh, TWISTER_ATTR, "use_edge_sharp")
                      | _edge_flags(mesh, "sharp_edge"))
-    _apply_knobs(branches, knobs)
+    _apply_knobs(branches, knobs, knob_vals)
     if twisters:
         for b in branches:
             ch = ([b["entry_vert_idx"]] if b["entry_vert_idx"] >= 0
@@ -431,7 +464,7 @@ def skeleton_segments(skel_obj, root_index, thickness=1.0):
     co, rad = sk["co"], sk["radius"]
     out = []
     for b in sk["branches"]:
-        if b.get("cut"):
+        if b.get("cut") or b.get("is_knob"):
             continue
         idx = list(b["vert_indices"])
         if b["entry_vert_idx"] >= 0:
@@ -512,7 +545,7 @@ def _braid_radius(theta, strands, spread, pulse, s):
     return max(best, 0.15)
 
 
-def _knob_tail(path, r_k, seg, cfg, rng):
+def _knob_tail(path, r_k, seg, cfg, rng, stub_mul=1.0):
     """Replace the end of a knob branch: the marked edge is shortened to
     Stub Length × radius, the branch keeps at least the knob radius (no
     taper to a point), then a collar swelling to Swell × radius over
@@ -522,7 +555,7 @@ def _knob_tail(path, r_k, seg, cfg, rng):
     r_k = max(r_k, 1e-5) * jit
     cum = _cum_len(path)
     L = cum[-1]
-    stub = max(1e-4, getattr(cfg, "knob_stub", 3.0) * r_k
+    stub = max(1e-4, getattr(cfg, "knob_stub", 3.0) * stub_mul * r_k
                * (1.0 + cfg.knob_random * (rng.random() * 2 - 1)))
     if seg > stub and L > 1e-6:
         s_cut = max(L * 0.05, L - seg + stub)
@@ -618,6 +651,7 @@ def _atlas_islands(sk, cfg):
                          * (1.0 + cfg.tw_random)) * (1.0 + cfg.tw_pulse)
         if "knob" in b:
             isl.R = max(isl.R, rad[b["knob"]] * cfg.thickness * grow
+                        * b.get("knob_mul", (1.0, 1.0))[0]
                         * (1 + cfg.knob_random) * max(1.0, cfg.knob_swell))
         isl.n, isl.cl = 1, isl.L
         out[b["id"]] = isl
@@ -812,7 +846,9 @@ def generate(skel_obj, root_index, cfg, twigs=None):
                       "par_r": par_r, "parent_id": b["parent_id"],
                       "twister": bool(b.get("twister")),
                       "knob_r": (rad[b["knob"]] * cfg.thickness
+                                 * b.get("knob_mul", (1.0, 1.0))[0]
                                  if "knob" in b else None),
+                      "knob_stub": b.get("knob_mul", (1.0, 1.0))[1],
                       "knob_seg": ((co[b["vert_indices"][-1]]
                                     - co[b["knob"]]).length
                                    if "knob" in b else 0.0),
@@ -975,6 +1011,8 @@ def generate(skel_obj, root_index, cfg, twigs=None):
             # The parent's own Radius Random / Oval change its bark.
             r_in *= (rmuls.get(it.get("parent_id"), 1.0)
                      * (1.0 - ovals.get(it.get("parent_id"), 0.0)))
+            # ...and its own shape must not push the hidden ring out.
+            r_in /= (1.0 + e_ov) * (1.0 + max(0.0, lobe_d))
             if path[0][1] > r_in:
                 path[0] = (path[0][0], r_in, path[0][2])
 
@@ -982,16 +1020,29 @@ def generate(skel_obj, root_index, cfg, twigs=None):
         knob = it.get("knob_r") is not None and not is_twig
         if knob and len(path) >= 2:
             path = _knob_tail(path, it["knob_r"] * r_mul, it["knob_seg"],
-                              cfg, rng)
+                              cfg, rng, it.get("knob_stub", 1.0))
             cum = _cum_len(path)
 
         # Twister: enough rings to show the braid (≈16 per strand turn,
         # and no further apart than half the branch radius).
-        if strands is not None and len(path) >= 2:
-            step = 0.5 * r_base
-            if abs(tw_rate) > 1e-6:
-                step = min(step, 2 * math.pi / abs(tw_rate) / 16.0)
-            step = max(step, 1e-3)
+        # Twisted oval / lobes too: a ring may turn the shape at most 1/8
+        # of its symmetry period, or long segments shear the faces into
+        # folds (a 10 m segment at 20°/m turned 5 lobes by 200°).
+        period = None
+        if strands is not None:
+            period = 2 * math.pi / len(strands)
+        elif n_lobes:
+            period = 2 * math.pi / n_lobes
+        elif e_ov > 0:
+            period = math.pi
+        twisting = period is not None and abs(tw_rate) > 1e-6
+        if (strands is not None or twisting) and len(path) >= 2:
+            step = 0.5 * r_base if strands is not None else float("inf")
+            if twisting:
+                step = min(step, period / 8.0 / abs(tw_rate))
+            total = sum((path[j][0] - path[j - 1][0]).length
+                        for j in range(1, len(path)))
+            step = max(step, 1e-3, total / 800.0)    # ≤ ~800 rings
             dense = [path[0]]
             for j in range(1, len(path)):
                 seg_l = (path[j][0] - path[j - 1][0]).length
@@ -1207,6 +1258,7 @@ def generate(skel_obj, root_index, cfg, twigs=None):
     g.update({
         "n_branches": len(items),
         "n_skeleton_branches": len(branches),   # higher ids are twigs
+        "knob_ids": {b["id"] for b in branches if b.get("is_knob")},
         "branch_ranges": ranges,
         "connect": cfg.connect,
         "weld_smooth": cfg.weld_smooth,
@@ -1877,6 +1929,9 @@ def assign_material_indices(mesh, g):
         rmax = np.full(n_ids, -1.0)
         np.maximum.at(rmax, pt["branch_id"], pt["radius"])
         small[:n_ids] = (rmax >= 0) & (rmax < frac * rmax.max())
+        for b in g.get("knob_ids", ()):        # knobs stay bark
+            if 0 <= b < n_ids:
+                small[b] = False
     fa = mesh.attributes.get("branch_id_face")
     if fa is None or fa.domain != 'FACE':
         fa = mesh.attributes.get("branch_id")

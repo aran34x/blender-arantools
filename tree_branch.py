@@ -316,6 +316,18 @@ def _eval_taper(curves, label, t):
     return mapping.evaluate(curve, t)
 
 
+
+def _leaf_debug_changed(props, context):
+    """The Helper Spheres view hides the leaves while it is on."""
+    from . import tree_object as _to
+    try:
+        tree = _to.tree_of(active_obj(context))
+    except Exception:
+        tree = None
+    if tree is not None:
+        _to.leaf_debug_visibility(tree, props.leaf_debug)
+
+
 class ARANTOOLS_TreeBranch_Props(bpy.types.PropertyGroup):
     """Persistent N-panel settings for the Branch Skeleton tool.
 
@@ -587,6 +599,31 @@ class ARANTOOLS_TreeBranch_Props(bpy.types.PropertyGroup):
     wood_noise_seed: bpy.props.IntProperty(
         name="Seed", description="Noise variation", default=0, min=0)
     # ── Sculpt → normal map (tree_sculpt.py) ──
+    sculpt_method: bpy.props.EnumProperty(
+        name="Sculpt Mesh", description="What Start Sculpt gives you to "
+        "sculpt on",
+        items=(('MULTIRES', "Multires", "The Wood itself with a Multires "
+                "modifier (smooth subdivision): keeps every branch, an "
+                "untouched area bakes flat. Detail follows the wood's "
+                "polygons (big trunk faces get less)"),
+               ('VOXEL', "Voxel", "Even detail everywhere (voxel "
+                "remesh), good for Dyntopo; branches thinner than the "
+                "voxels are lost and the wood's facets bake in")),
+        default='MULTIRES')
+    sculpt_conform: bpy.props.BoolProperty(
+        name="Follow Sculpt Shape", description="On Bake / Rebake the "
+        "Wood's trunk and branch vertices first move onto the sculpt "
+        "(silhouette), then the normal map holds only the finer detail. "
+        "Kept on every rebuild after that. Twigs never move",
+        default=True)
+    sculpt_simplify: bpy.props.FloatProperty(
+        name="Simplify", description="After following the sculpt, merge "
+        "trunk / branch faces that are flatter than this angle (never "
+        "across UV islands or materials; ngons are triangulated). 0 = off",
+        default=0.0, min=0.0, max=0.5236, subtype='ANGLE')
+    sculpt_levels: bpy.props.IntProperty(
+        name="Subdivisions", description="Multires levels (each × 4 "
+        "faces)", default=3, min=1, max=6)
     sculpt_detail: bpy.props.FloatProperty(
         name="Sculpt Detail", description="Voxel size of the sculpt copy, "
         "as a fraction of the trunk radius (smaller = more polygons to "
@@ -674,8 +711,13 @@ class ARANTOOLS_TreeBranch_Props(bpy.types.PropertyGroup):
                ('CARDS_FLAT', "4 Cards (flat normals)", "Cards without the "
                 "smoothed hemisphere normals"),
                ('NORMALS', "5 Normals", "Cards + a tick along every "
-                "smoothed normal")),
-        default='FINAL')
+                "smoothed normal"),
+               ('SPHERES', "Helper Spheres", "The spheres the leaf normals "
+                "point away from (Normals source Helper Spheres, Random "
+                "Spheres or Crown Centre), shown solid INSTEAD of the "
+                "leaves (the leaves come back when you leave this view)")),
+        default='FINAL', update=lambda self, ctx: _leaf_debug_changed(
+            self, ctx))
     leaf_method: bpy.props.EnumProperty(
         name="Method", description="How the leaves are placed",
         items=(('VOLUME', "Cards First", "Cards scattered on (and in) the "
