@@ -430,6 +430,19 @@ class ARANTOOLS_TreeBranch_Props(bpy.types.PropertyGroup):
                ('SURFACE', "Volume Surface", "The volume mesh's own smooth "
                 "normal")),
         default='CLUMPS')
+    leaf_guide_strength: bpy.props.FloatProperty(
+        name="Strength", description="How much the cards turn to follow "
+        "the Direction Guides", default=1.0, min=0.0, max=1.0,
+        subtype='FACTOR')
+    leaf_guide_reach: bpy.props.FloatProperty(
+        name="Reach", description="The guides' effect fades out this far "
+        "from the nearest guide (for a 10 m tree with Fit to Tree Size). "
+        "0 = they steer every card", default=0.0, min=0.0, soft_max=10.0,
+        unit='LENGTH')
+    leaf_card_from_base: bpy.props.BoolProperty(
+        name="Grow From Base", description="Cards start at their base "
+        "point and grow outward (along the guides, if any) instead of being "
+        "centred on it", default=False)
     leaf_spray_cards: bpy.props.IntProperty(
         name="Cards per Spray", description="Leaf cards in each spray",
         default=5, min=1, max=16)

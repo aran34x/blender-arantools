@@ -99,6 +99,49 @@ def volume_of(tree):
     return v if in_scene(v) else None
 
 
+GUIDES_OF_KEY = "arantools_guides_of"     # on the Direction Guides object
+
+
+def guides_of(tree):
+    g = getattr(tree, "arantools_tree_leaf_guides", None)
+    return g if in_scene(g) else None
+
+
+def _guides_sig(tree, g):
+    """Hash input for the guide curves (live edit included)."""
+    if g is None:
+        return None
+    if g.type == 'CURVE':
+        pts = []
+        for sp in g.data.splines:
+            if sp.type == 'BEZIER':
+                for p in sp.bezier_points:
+                    pts += (*p.co, *p.handle_left, *p.handle_right)
+            else:
+                for p in sp.points:
+                    pts += tuple(p.co)
+            pts.append(-1e9)
+        geo = tuple(pts)
+    elif g.type == 'CURVES':
+        n = len(g.data.points)
+        co = [0.0] * (n * 3)
+        if n:
+            g.data.attributes["position"].data.foreach_get("vector", co)
+        off = [0] * (len(g.data.curves) + 1)
+        g.data.curve_offset_data.foreach_get("value", off)
+        geo = (tuple(co), tuple(off))
+    elif g.type == 'MESH':
+        co = [0.0] * (len(g.data.vertices) * 3)
+        g.data.vertices.foreach_get("co", co)
+        ed = [0] * (len(g.data.edges) * 2)
+        g.data.edges.foreach_get("vertices", ed)
+        geo = (tuple(co), tuple(ed))
+    else:
+        geo = None
+    rel = tree.matrix_world.inverted() @ g.matrix_world
+    return (g.name, geo, tuple(tuple(r) for r in rel), len(g.modifiers))
+
+
 def _drop_stale(obj):
     """Delete an object the artist removed from the scene (only if it's in
     no scene at all), so a fresh one can take its name."""
@@ -188,7 +231,8 @@ def tree_of(obj):
         return None
     if is_tree(obj):
         return obj
-    for key in (WOOD_OF_KEY, _lg.VOLUME_OF_KEY, _lg.LEAVES_OF_KEY):
+    for key in (WOOD_OF_KEY, _lg.VOLUME_OF_KEY, _lg.LEAVES_OF_KEY,
+                GUIDES_OF_KEY):
         sk = obj.get(key)
         if is_tree(sk):
             return sk
@@ -334,7 +378,8 @@ def plan_leaves(tree, props, root, depsgraph=None, **over):
     rad = tree.data.attributes.get("radius")
     trunk_r = (rad.data[root].value * props.wood_thickness
                if rad is not None and root < len(rad.data) else 1.0)
-    return _lg.plan(tree, vol, segs, trunk_r, cfg, dg), cfg
+    return _lg.plan(tree, vol, segs, trunk_r, cfg, dg,
+                    guides=guides_of(tree)), cfg
 
 
 class _EditProxy:
@@ -470,7 +515,8 @@ def _signature(obj, props):
         "wood_normal_blend", "wood_connect", "wood_weld_smooth"))
     leaf = tuple(getattr(props, k) for k in _lg.SIGNATURE_PROPS
                  if k not in _lg.CARD_ONLY_PROPS)
-    cards = tuple(getattr(props, k) for k in _lg.CARD_ONLY_PROPS)
+    cards = (tuple(getattr(props, k) for k in _lg.CARD_ONLY_PROPS),
+             _guides_sig(obj, guides_of(obj)))
     vol = volume_of(obj)
     vsig = None
     if vol is not None:
@@ -512,7 +558,12 @@ def _watch():
         editing = tree.mode == 'EDIT'
         if editing and active != tree:
             return 0.25
-        if not editing and active is not None and active.mode != 'OBJECT':
+        guide_edit = (active is not None and active.mode != 'OBJECT'
+                      and active == guides_of(tree))
+        if guide_edit and active.mode == 'EDIT' and active.type == 'CURVE':
+            active.update_from_editmode()     # edit-curve → its data
+        if (not editing and not guide_edit and active is not None
+                and active.mode != 'OBJECT'):
             return 0.25
         props = ctx.scene.arantools_tree_branch
         sig = _signature(tree, props)
@@ -604,6 +655,29 @@ def _leaves_update(self, context):
         return
     if self.arantools_tree_leaves is not None and is_tree(self):
         hook_leaves(self, self.arantools_tree_leaves)
+
+
+def _guides_poll(self, obj):
+    return (obj.type in {'CURVE', 'CURVES', 'MESH'} and obj is not self
+            and not is_tree(obj) and not obj.get(WOOD_OF_KEY)
+            and not obj.get(_lg.LEAVES_OF_KEY)
+            and obj != self.arantools_tree_leaf_volume)
+
+
+def _guides_update(self, context):
+    if not is_tree(self):
+        return
+    for o in bpy.data.objects:
+        if o.get(GUIDES_OF_KEY) == self and o != self.arantools_tree_leaf_guides:
+            del o[GUIDES_OF_KEY]
+    g = self.arantools_tree_leaf_guides
+    if g is not None:
+        g[GUIDES_OF_KEY] = self
+    if context.mode == 'OBJECT':
+        props = context.scene.arantools_tree_branch
+        if not rebuild_leaves_only(self, props):
+            rebuild_tree(self, props)
+        remember(self, props)
 
 
 def _volume_update(self, context):
@@ -980,6 +1054,50 @@ its shape and the leaf cards follow live"""
         return {'FINISHED'}
 
 
+class ARANTOOLS_OT_TreeDrawGuides(Operator):
+    """Make an empty curve for Direction Guides and start drawing it: draw
+strokes in the direction the leaves should grow (each stroke's direction
+counts, so draw from the branch outward). Leave Edit Mode when done"""
+    bl_idname  = "arantools.tree_draw_guides"
+    bl_label   = "Draw Guides"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        t = tree_of(context.active_object)
+        return (t is not None and volume_of(t) is not None
+                and context.mode == 'OBJECT')
+
+    def execute(self, context):
+        tree = tree_of(context.active_object)
+        g = guides_of(tree)
+        if g is None or g.type != 'CURVE':
+            cu = bpy.data.curves.new(f"{tree.name}_LeafGuides", 'CURVE')
+            cu.dimensions = '3D'
+            g = bpy.data.objects.new(cu.name, cu)
+            for c in tree.users_collection:
+                c.objects.link(g)
+            g.parent = tree
+            g.matrix_parent_inverse.identity()
+            g.show_in_front = True
+            tree.arantools_tree_leaf_guides = g
+        for o in context.selected_objects:
+            o.select_set(False)
+        g.hide_set(False)
+        g.select_set(True)
+        context.view_layer.objects.active = g
+        bpy.ops.object.mode_set(mode='EDIT')
+        try:
+            bpy.ops.wm.tool_set_by_id(name="builtin.draw")
+            ts = context.scene.tool_settings.curve_paint_settings
+            ts.depth_mode = 'SURFACE'     # strokes land on the leaves
+        except Exception:
+            pass
+        self.report({'INFO'}, "Draw strokes the way the leaves should grow, "
+                    "then leave Edit Mode (Tab).")
+        return {'FINISHED'}
+
+
 class ARANTOOLS_OT_TreeRemove(Operator):
     """Delete the generated Wood object and untag the skeleton. The
 skeleton, its attributes and the leaves mesh are kept"""
@@ -1278,6 +1396,20 @@ def _leaf_cards(kb, props):
 
 
 
+def _leaf_guides(gb, tree, props):
+    head = gb.row(align=True)
+    head.label(text="Direction Guides", icon='CURVE_BEZCURVE')
+    row = gb.row(align=True)
+    row.prop(tree, "arantools_tree_leaf_guides", text="")
+    row.operator("arantools.tree_draw_guides", text="Draw",
+                 icon='GREASEPENCIL')
+    if guides_of(tree) is not None:
+        col = gb.column(align=True)
+        col.prop(props, "leaf_guide_strength")
+        col.prop(props, "leaf_guide_reach")
+    gb.prop(props, "leaf_card_from_base")
+
+
 def _leaf_twigs(tb, props):
     tb.prop(props, "leaf_connect")
     if props.leaf_connect:
@@ -1303,6 +1435,7 @@ def _draw_leaves_box(layout, tree, props):
         return
     _leaf_clumps(box.box(), props)
     _leaf_cards(box.box(), props)
+    _leaf_guides(box.box(), tree, props)
     _leaf_twigs(box.box(), props)
     _leaf_flutter(box, tree)
 
@@ -1539,6 +1672,9 @@ def window_cards(context):
              lambda layout, tree, props, context: _leaf_clumps(layout, props)),
             ("leaf_cards", "Leaves: Cards", 'MESH_PLANE',
              lambda layout, tree, props, context: _leaf_cards(layout, props)),
+            ("leaf_guides", "Leaves: Direction Guides", 'CURVE_BEZCURVE',
+             lambda layout, tree, props, context: _leaf_guides(layout, tree,
+                                                                props)),
             ("leaf_twigs", "Leaves: Twigs", 'OUTLINER_OB_CURVES',
              lambda layout, tree, props, context: _leaf_twigs(layout, props)),
         ]
@@ -1561,6 +1697,7 @@ classes = [
     ARANTOOLS_OT_TreeValidate,
     ARANTOOLS_OT_TreeLeafReseed,
     ARANTOOLS_OT_TreeToggleVolume,
+    ARANTOOLS_OT_TreeDrawGuides,
     ARANTOOLS_OT_TreeRemove,
     ARANTOOLS_OT_TreeRebuildAllGroups,
     ARANTOOLS_OT_TreeSetRootHere,
@@ -1588,6 +1725,15 @@ def register():
         poll=_volume_poll,
         update=_volume_update,
     )
+    bpy.types.Object.arantools_tree_leaf_guides = bpy.props.PointerProperty(
+        name="Direction Guides",
+        description="Curves you draw (a Curve, hair Curves or an edge "
+                    "mesh): every leaf card turns to follow the direction "
+                    "the nearest curves run, blended between them",
+        type=bpy.types.Object,
+        poll=_guides_poll,
+        update=_guides_update,
+    )
     bpy.types.Object.arantools_tree_wood = bpy.props.PointerProperty(
         name="Wood Object",
         description="The generated wood mesh of this tree",
@@ -1600,6 +1746,7 @@ def unregister():
     _stop_watcher()
     del bpy.types.Object.arantools_tree_wood
     del bpy.types.Object.arantools_tree_leaf_volume
+    del bpy.types.Object.arantools_tree_leaf_guides
     del bpy.types.Object.arantools_tree_leaves
     for cls in reversed(classes):
         bpy.utils.unregister_class(cls)

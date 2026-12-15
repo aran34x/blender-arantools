@@ -137,6 +137,14 @@ rebuilds. Steps in `plan()`:
 3. Custom normals: mix(quad normal, soft normal, Smooth Normals). Soft =
    clump sphere normal (CLUMPS), else `leaf_normal_source`: nearest
    group's sphere (invisible normal spheres) or the volume's smooth normal.
+3b. **Direction Guides** (`obj.arantools_tree_leaf_guides`: Curve, hair
+   Curves or edge mesh; `guide["arantools_guides_of"]` = tree): each card's
+   local Y (a spray's Z) turns to the guides' TANGENT (segment direction,
+   curve order), IDW² over the 8 nearest segments, × `Strength`, fading
+   past `Reach`. `Grow From Base` pivots cards at their base. **Draw
+   Guides** makes `<Tree>_LeafGuides` (3D Curve) and enters Edit Mode with
+   the Draw tool; the watcher syncs an edited guide curve
+   (`update_from_editmode`) and treats guides as card-only (no wood build).
 4. Twigs (one per group) from the nearest skeleton point whose radius is
    in [Attach Min, Attach Max]·trunk radius to the group CENTRE.
 `leaf_debug` writes one step instead of the cards. LOD generation refuses

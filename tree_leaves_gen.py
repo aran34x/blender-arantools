@@ -37,6 +37,13 @@ It is shown as a wireframe; this module fills it in steps:
     and take the soft normal from Normals From: CLUMPS = the sphere of the
     nearest group (the groups act as invisible normal spheres), SURFACE =
     the volume's own smooth normal → the foliage shades as soft masses.
+ 3b. GUIDES (Direction Guides, optional) — curves the artist draws (a
+    Curve, a hair Curves object or an edge mesh). Every card's growth
+    direction (its local Y; a spray's axis) turns toward the guides'
+    direction, interpolated between the nearest guide segments (inverse
+    distance², 8 nearest) like a hair-interpolation, by Strength, fading
+    out past Reach (0 = everywhere). Grow From Base pivots a card at its
+    base so it reads as growing along the guide.
  4. TWIGS (Twigs to Clumps) — one twig per group, from the nearest
     skeleton point whose radius is inside the Attach range (fraction of
     the trunk radius) to the group CENTRE. Tapered with the old radius
@@ -110,6 +117,9 @@ class LeafSettings:
         "attach_min": ("leaf_attach_min", 0.15),
         "attach_max": ("leaf_attach_max", 0.8),
         "debug": ("leaf_debug", 'FINAL'),
+        "guide_strength": ("leaf_guide_strength", 1.0),
+        "guide_reach": ("leaf_guide_reach", 0.0),
+        "from_base": ("leaf_card_from_base", False),
     }
 
     def __init__(self, props, **over):
@@ -128,7 +138,8 @@ CARD_ONLY_PROPS = (
     "leaf_card_depth_max", "leaf_card_rot_random", "leaf_card_aspect",
     "leaf_face_up", "leaf_quads_per_card", "leaf_card_spread",
     "leaf_spray_cards", "leaf_spray_lift", "leaf_smooth_normals",
-    "leaf_normal_source",
+    "leaf_normal_source", "leaf_guide_strength", "leaf_guide_reach",
+    "leaf_card_from_base",
     "leaf_hemisphere_cut", "leaf_debug")
 
 
@@ -309,6 +320,97 @@ def _taper(t):
     return 0.0
 
 
+def guide_segments(tree, guides, depsgraph):
+    """Segments of the guide curves in tree space: (midpoints (S,3),
+    unit directions (S,3)) or None. Direction = the curve's own order."""
+    if guides is None:
+        return None
+    ev = guides.evaluated_get(depsgraph)
+    m = _mat4(tree.matrix_world.inverted() @ guides.matrix_world)
+    a = b = None
+    if guides.type == 'CURVES':
+        cv = ev.data
+        n = len(cv.points)
+        if n < 2:
+            return None
+        co = np.empty(n * 3)
+        cv.attributes["position"].data.foreach_get("vector", co)
+        co = co.reshape(-1, 3)
+        off = np.empty(len(cv.curves) + 1, dtype=np.int64)
+        cv.curve_offset_data.foreach_get("value", off)
+        idx = np.arange(n - 1)
+        last = np.zeros(n, dtype=bool)
+        last[off[1:] - 1] = True
+        idx = idx[~last[:-1]]
+        a, b = co[idx], co[idx + 1]
+    else:
+        try:
+            me = ev.to_mesh()
+        except RuntimeError:
+            return None
+        try:
+            nv, ne = len(me.vertices), len(me.edges)
+            if ne == 0:
+                return None
+            co = np.empty(nv * 3)
+            me.vertices.foreach_get("co", co)
+            ed = np.empty(ne * 2, dtype=np.int64)
+            me.edges.foreach_get("vertices", ed)
+        finally:
+            ev.to_mesh_clear()
+        co, ed = co.reshape(-1, 3), ed.reshape(-1, 2)
+        a, b = co[ed[:, 0]], co[ed[:, 1]]
+    a = a @ m[:3, :3].T + m[:3, 3]
+    b = b @ m[:3, :3].T + m[:3, 3]
+    d = b - a
+    ok = np.linalg.norm(d, axis=1) > 1e-9
+    if not ok.any():
+        return None
+    return (a[ok] + b[ok]) * 0.5, _norm(d[ok])
+
+
+def _guide_dirs(pts, guides, reach, k=8):
+    """Interpolated guide direction at pts (N,3) + weight (N,) 0..1."""
+    mid, dirs = guides
+    k = min(k, len(mid))
+    g = np.empty((len(pts), 3))
+    w = np.ones(len(pts))
+    for c0 in range(0, len(pts), 1024):
+        P = pts[c0:c0 + 1024]
+        d2 = np.sum((P[:, None, :] - mid[None]) ** 2, axis=2)
+        nn = np.argpartition(d2, k - 1, axis=1)[:, :k] if k < len(mid) \
+            else np.broadcast_to(np.arange(len(mid)), (len(P), len(mid)))
+        dk = np.take_along_axis(d2, nn, axis=1)
+        wk = 1.0 / np.maximum(dk, 1e-10)
+        g[c0:c0 + 1024] = _norm(np.einsum('pk,pki->pi', wk, dirs[nn]))
+        if reach > 0:
+            w[c0:c0 + 1024] = np.clip(
+                1.0 - np.sqrt(dk.min(axis=1)) / reach, 0.0, 1.0)
+    return g, w
+
+
+def _steer(R, g, w, axis):
+    """Turn each frame's `axis` column (1 = Y, 2 = Z) toward g by w,
+    keeping a right-handed orthonormal frame."""
+    w = w[:, None]
+    if axis == 1:
+        z = R[:, :, 2]
+        y = R[:, :, 1] * (1 - w) + g * w
+        y = y - z * np.sum(y * z, axis=1, keepdims=True)
+        bad = np.linalg.norm(y, axis=1) < 1e-6
+        y[bad] = R[bad, :, 1]
+        y = _norm(y)
+        x = np.cross(y, z)
+    else:
+        z = _norm(R[:, :, 2] * (1 - w) + g * w)
+        y = R[:, :, 1] - z * np.sum(R[:, :, 1] * z, axis=1, keepdims=True)
+        bad = np.linalg.norm(y, axis=1) < 1e-6
+        y[bad] = _frames(z[bad])[:, :, 1]
+        y = _norm(y)
+        x = np.cross(y, z)
+    return np.stack((x, y, z), axis=2)
+
+
 def tree_size(vol, segs):
     """Largest side of the bounding box of the volume + skeleton (tree
     space)."""
@@ -343,9 +445,9 @@ def _build_cards(pos, R, s, quad_rots, corners):
     return v, fn
 
 
-def plan(tree, volume, segs, trunk_r, cfg, depsgraph):
+def plan(tree, volume, segs, trunk_r, cfg, depsgraph, guides=None):
     """Run every step. Returns a dict with clumps, cards, twigs and the
-    debug geometry for cfg.debug."""
+    debug geometry for cfg.debug. guides: the Direction Guides object."""
     out = {"clumps": None, "cards": None, "twigs": [], "debug": None,
            "n_clumps": 0, "n_cards": 0, "unit": 1.0, "size": 0.0}
     vol = _volume_tris(tree, volume, depsgraph)
@@ -379,7 +481,9 @@ def plan(tree, volume, segs, trunk_r, cfg, depsgraph):
     out["n_clumps"] = n_cl
 
     # ── 2 + 3: cards ──────────────────────────────────────────────────
-    out["cards"] = _plan_cards(cfg, unit, vol, vtotal, clumps)
+    gsegs = guide_segments(tree, guides, depsgraph) if guides else None
+    out["n_guides"] = 0 if gsegs is None else len(gsegs[0])
+    out["cards"] = _plan_cards(cfg, unit, vol, vtotal, clumps, gsegs)
     out["n_cards"] = out["cards"]["n"]
 
     # ── 4: twigs to the group centres ─────────────────────────────────
@@ -393,7 +497,7 @@ def plan(tree, volume, segs, trunk_r, cfg, depsgraph):
     return out
 
 
-def _plan_cards(cfg, unit, vol, vtotal, clumps):
+def _plan_cards(cfg, unit, vol, vtotal, clumps, gsegs=None):
     crng = np.random.default_rng((int(cfg.card_seed) * 7919 + 13)
                                  & 0x7fffffff)
     style = cfg.style if cfg.style in STYLES else 'CLUMPS'
@@ -450,6 +554,10 @@ def _plan_cards(cfg, unit, vol, vtotal, clumps):
     depth = _uniform(crng, n, cfg.card_depth_min, cfg.card_depth_max) * unit
     pos = sample + nrm * depth[:, None]
     R = _frames(face) @ _rand_euler(crng, n, cfg.card_rot)
+    if gsegs is not None and cfg.guide_strength > 0:
+        g, w = _guide_dirs(pos, gsegs, cfg.guide_reach * unit)
+        R = _steer(R, g, w * cfg.guide_strength,
+                   2 if style == 'SPRAYS' else 1)
 
     aspect = max(0.05, cfg.aspect)
     if style == 'SPRAYS':
@@ -468,7 +576,7 @@ def _plan_cards(cfg, unit, vol, vtotal, clumps):
         if q > 2:
             rots.append(_rot_y(np.array([math.pi / 2 * cfg.spread]))[0])
         quad_rots = np.array(rots)
-        corners = _quad_corners(aspect)
+        corners = _quad_corners(aspect, base=bool(cfg.from_base))
     nq = len(quad_rots)
     if n * nq > MAX_QUADS:
         keep = max(1, MAX_QUADS // nq)
