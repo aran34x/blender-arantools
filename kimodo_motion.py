@@ -137,6 +137,14 @@ def is_arp_rig(ob):
 _DRIVE_ITEMS = []  # keep the strings alive (Blender enum callback rule)
 
 
+# what the exit handler needs, cached while Blender is alive
+_exit_cfg = {"keep": True, "proc": None}
+
+
+def _keep_loaded_changed(self, context):
+    _exit_cfg["keep"] = bool(self.keep_loaded)
+
+
 def _drive_items():
     items = []
     for d, free, total in kimodo_setup.list_drives():
@@ -164,7 +172,7 @@ class ARANTOOLS_PG_KimodoPrefs(PropertyGroup):
         description="Kimodo model name. SOMA models only (they export BVH): "
                     "kimodo-soma-rp (best, 700 h of mocap) or kimodo-soma-seed")
     keep_loaded: BoolProperty(
-        name="Keep Kimodo Loaded", default=True,
+        name="Keep Kimodo Loaded", default=True, update=_keep_loaded_changed,
         description="Leave Kimodo running when Blender closes, so the next Blender "
                     "connects to it at once instead of loading again for 5-10 min. "
                     "It holds memory until you press Stop, restart the PC, or it "
@@ -471,6 +479,8 @@ def start_server(p):
     except OSError as exc:
         return f"Could not start the Kimodo server: {exc}"
     bpy.app.driver_namespace[_NS_PROC] = proc
+    _exit_cfg["proc"] = proc
+    _exit_cfg["keep"] = bool(p.keep_loaded)
     _state["health"] = None
     _state["health_err"] = "starting..."
     if not bpy.app.timers.is_registered(_poll_until_ready):
@@ -480,12 +490,12 @@ def start_server(p):
 
 @atexit.register
 def _stop_server_at_exit():
-    # Blender closing: stop Kimodo only if it shouldn't stay loaded
+    # Blender closing: stop Kimodo only if it shouldn't stay loaded. No bpy
+    # here: at this point Blender has freed its data, touching it crashes
     try:
-        p = prefs()
-        if p is not None and p.keep_loaded:
+        if _exit_cfg["keep"]:
             return
-        proc = bpy.app.driver_namespace.get(_NS_PROC)
+        proc = _exit_cfg["proc"]
         if proc is not None and proc.poll() is None:
             proc.terminate()
     except Exception:
@@ -500,6 +510,9 @@ def _server_up():
 def _startup_check():
     """Blender just started: is a Kimodo from a previous session still up?"""
     p = prefs()
+    if p is not None:
+        _exit_cfg["keep"] = bool(p.keep_loaded)
+        _exit_cfg["proc"] = bpy.app.driver_namespace.get(_NS_PROC)
     if p is not None and python_exe(p):
         _check_health_async(p.server_url)
         bpy.app.timers.register(lambda: (_redraw(), None)[1], first_interval=3.0)
@@ -1941,6 +1954,7 @@ def register():
 
 
 def unregister():
+    atexit.unregister(_stop_server_at_exit)
     if bpy.app.timers.is_registered(_watch_layers):
         bpy.app.timers.unregister(_watch_layers)
     for attr, owner in (("arantools_kimodo", bpy.types.Scene),
