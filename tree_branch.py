@@ -369,6 +369,12 @@ class ARANTOOLS_TreeBranch_Props(bpy.types.PropertyGroup):
         "base to the parent's surface normals so the light has no seam "
         "(SpeedTree: Light Seam Reduction)", default=0.85, min=0.0,
         max=1.0, subtype='FACTOR')
+    wood_uv_match: bpy.props.BoolProperty(
+        name="Continue from Parent", description="Hide junction seams: "
+        "each branch's bark V starts where its parent's is at the junction "
+        "(the grain runs on) and its UV seam is turned to the underside. "
+        "Use World Size too for the same texture size everywhere. "
+        "Replaces Random Offset on branches", default=True)
     wood_uv_scale: bpy.props.FloatProperty(
         name="Along",
         description="Bark texture repeat along the branch: 1 = one tile "
@@ -409,6 +415,9 @@ class ARANTOOLS_TreeBranch_Props(bpy.types.PropertyGroup):
         name="Island Padding", description="Sculpt atlas (UVMap4): gap "
         "between islands, in pixels of a 2048 map", default=12, min=2,
         max=64)
+    ui_wood_sculpt: bpy.props.BoolProperty(
+        name="Sculpt", description="Show or hide these settings",
+        default=True)
     ui_wood_uvs: bpy.props.BoolProperty(
         name="UVs", description="Show or hide these settings",
         default=True)
@@ -643,7 +652,7 @@ class ARANTOOLS_TreeBranch_Props(bpy.types.PropertyGroup):
                 "leaf volume or its clumps; twigs are optional connectors"),
                ('TWIGS', "Twigs First", "Grow twigs from the branches into "
                 "the volume first, then put the leaves along each twig")),
-        default='VOLUME')
+        default='TWIGS')
     leaf_twig_seed: bpy.props.IntProperty(
         name="Seed", description="Which spots get a twig and how the twigs "
         "wiggle", default=7)
@@ -702,12 +711,64 @@ class ARANTOOLS_TreeBranch_Props(bpy.types.PropertyGroup):
         subtype='FACTOR')
     leaf_normal_source: bpy.props.EnumProperty(
         name="Normals From", description="Where the soft normal blended "
-        "into the cards comes from (Smooth Normals sets how much)",
-        items=(('CLUMPS', "Clump Spheres", "The nearest clump sphere: the "
-                "clumps are invisible and only shape the shading"),
-               ('SURFACE', "Volume Surface", "The volume mesh's own smooth "
-                "normal")),
+        "into the leaves comes from (Smooth Normals sets how much)",
+        items=(('CLUMPS', "Helper Spheres", "The nearest group sphere (the "
+                "clumps, or in Twigs First the sphere at each twig end)"),
+               ('SURFACE', "Volume", "The leaf volume's smooth normal at "
+                "the nearest point"),
+               ('TWIG', "Twig / Branch", "Straight out from the twig (or "
+                "the nearest branch) each leaf sits on"),
+               ('RANDOM', "Random Spheres", "A few random spheres inside "
+                "the volume; each leaf takes the nearest one"),
+               ('CENTER', "Crown Centre", "Out from the centre of the leaf "
+                "volume, like one big sphere"),
+               ('MESH', "Normals Mesh", "The smooth normal of a separate "
+                "mesh you shape just for the shading")),
         default='CLUMPS')
+    leaf_normal_noise: bpy.props.FloatProperty(
+        name="Noise", description="Wobble the soft normals with 3D noise "
+        "(works with every source)", default=0.0, min=0.0, soft_max=2.0)
+    leaf_normal_noise_scale: bpy.props.FloatProperty(
+        name="Noise Size", description="Size of the noise blobs (for a "
+        "10 m tree)", default=1.0, min=0.01, soft_max=10.0, unit='LENGTH')
+    leaf_normal_spheres: bpy.props.IntProperty(
+        name="Spheres", description="How many random spheres", default=12,
+        min=1, soft_max=100, max=2000)
+    leaf_normal_seed: bpy.props.IntProperty(
+        name="Seed", description="Random spheres and noise", default=3,
+        min=0)
+    leaf_on_branches: bpy.props.BoolProperty(
+        name="Leaves on Branches", description="Also put leaves along the "
+        "outermost branches of the tree, not only on the twigs",
+        default=False)
+    leaf_branch_levels: bpy.props.IntProperty(
+        name="Branch Levels", description="1 = only the branches with no "
+        "children; 2 = also their parents; 3 = once more", default=1,
+        min=1, max=3)
+    leaf_spread: bpy.props.EnumProperty(
+        name="Spread", description="How the leaves are spread around the "
+        "twigs",
+        items=(('TWIGS', "On Twigs", "Along the real twigs"),
+               ('VIRTUAL', "Virtual Twigs", "Along the twigs and extra "
+                "invisible twigs that branch off them (not in the wood)"),
+               ('FAN', "Fan from Tips", "On invisible twigs fanning out "
+                "of each twig's tip"),
+               ('SCATTER', "Scatter", "Along the twigs, then pushed a "
+                "random distance in any direction")),
+        default='TWIGS')
+    leaf_virtual_count: bpy.props.IntProperty(
+        name="Virtual per Twig", description="Invisible twigs per real "
+        "twig", default=3, min=1, soft_max=10, max=50)
+    leaf_virtual_length: bpy.props.FloatProperty(
+        name="Length", description="Virtual twig length, as a share of "
+        "its real twig", default=0.5, min=0.02, soft_max=1.5,
+        subtype='FACTOR')
+    leaf_virtual_angle: bpy.props.FloatProperty(
+        name="Angle", description="How far virtual twigs turn away from "
+        "their twig", default=0.8, min=0.0, max=3.1416, subtype='ANGLE')
+    leaf_spread_radius: bpy.props.FloatProperty(
+        name="Radius", description="How far leaves are pushed (for a 10 m "
+        "tree)", default=0.3, min=0.0, soft_max=3.0, unit='LENGTH')
     leaf_guide_strength: bpy.props.FloatProperty(
         name="Strength", description="How much the cards turn to follow "
         "the Direction Guides", default=1.0, min=0.0, max=1.0,
@@ -909,6 +970,17 @@ class ARANTOOLS_TreeBranch_Props(bpy.types.PropertyGroup):
 ROOT_VERT_KEY = "arantools_root_vert"
 
 
+def active_obj(context):
+    """The active object, also when it is hidden. In the 3D viewport
+    `context.active_object` is None for a hidden active object, and the
+    Tree panel (and every operator's poll) would lose the tree."""
+    o = context.active_object
+    if o is None:
+        vl = getattr(context, "view_layer", None)
+        o = vl.objects.active if vl is not None else None
+    return o
+
+
 def get_root_vert_index(mesh):
     """Return the stored root vertex index, or None if unset."""
     if mesh is None:
@@ -942,12 +1014,12 @@ exactly one selected vertex."""
 
     @classmethod
     def poll(cls, context):
-        obj = context.active_object
+        obj = active_obj(context)
         return (obj is not None and obj.type == 'MESH'
                 and obj.mode == 'EDIT')
 
     def execute(self, context):
-        obj = context.active_object
+        obj = active_obj(context)
         bm = bmesh.from_edit_mesh(obj.data)
         bm.verts.ensure_lookup_table()
         selected = [v for v in bm.verts if v.select]
@@ -974,13 +1046,13 @@ designated the trunk base."""
 
     @classmethod
     def poll(cls, context):
-        obj = context.active_object
+        obj = active_obj(context)
         if obj is None or obj.type != 'MESH':
             return False
         return get_root_vert_index(obj.data) is not None
 
     def execute(self, context):
-        obj = context.active_object
+        obj = active_obj(context)
         idx = get_root_vert_index(obj.data)
         # Ensure we're in edit mode so the user can see the selection.
         if obj.mode != 'EDIT':
@@ -1031,13 +1103,13 @@ until a new root is designated."""
 
     @classmethod
     def poll(cls, context):
-        obj = context.active_object
+        obj = active_obj(context)
         if obj is None or obj.type != 'MESH':
             return False
         return get_root_vert_index(obj.data) is not None
 
     def execute(self, context):
-        clear_root_vert_index(context.active_object.data)
+        clear_root_vert_index(active_obj(context).data)
         self.report({'INFO'}, "Root vertex cleared.")
         return {'FINISHED'}
 
@@ -1270,13 +1342,13 @@ reads the current selection. Run again after edits to re-analyze."""
 
     @classmethod
     def poll(cls, context):
-        obj = context.active_object
+        obj = active_obj(context)
         if obj is None or obj.type != 'MESH' or obj.mode != 'EDIT':
             return False
         return get_root_vert_index(obj.data) is not None
 
     def execute(self, context):
-        obj = context.active_object
+        obj = active_obj(context)
         props = context.scene.arantools_tree_branch
         # The root is stored on the mesh as a single integer (custom prop
         # ROOT_VERT_KEY). We NEVER infer it from the current selection.
@@ -1312,11 +1384,11 @@ before re-authoring from scratch."""
 
     @classmethod
     def poll(cls, context):
-        obj = context.active_object
+        obj = active_obj(context)
         return obj is not None and obj.type == 'MESH'
 
     def execute(self, context):
-        mesh = context.active_object.data
+        mesh = active_obj(context).data
         removed = 0
         for name, _dtype, _domain in _ATTR_SPEC:
             attr = mesh.attributes.get(name)

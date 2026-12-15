@@ -39,6 +39,8 @@ from . import tree_wood_gen as _gen
 from . import tree_leaves_gen as _lg
 from . import tree_sculpt as _sculpt
 
+active_obj = _tb.active_obj
+
 
 TREE_KEY = "arantools_tree"              # OBJECT prop on the skeleton
 WOOD_OF_KEY = "arantools_wood_of"        # OBJECT prop on the wood → skeleton
@@ -92,8 +94,8 @@ def leaves_obj_of(tree):
 
 
 def volume_shown(tree):
-    """Leaf volume visible (as wire)? Shown unless the artist hid it."""
-    return bool(tree.get("arantools_show_volume", True))
+    """Leaf volume visible (as wire)? Read from the object itself."""
+    return _visible(tree.arantools_tree_leaf_volume)
 
 
 def volume_of(tree):
@@ -107,6 +109,14 @@ GUIDES_OF_KEY = "arantools_guides_of"     # on the Direction Guides object
 def guides_of(tree):
     g = getattr(tree, "arantools_tree_leaf_guides", None)
     return g if in_scene(g) else None
+
+
+NORMALS_OF_KEY = "arantools_normals_of"   # on the Normals Mesh
+
+
+def normals_mesh_of(tree):
+    m = getattr(tree, "arantools_tree_normals_mesh", None)
+    return m if in_scene(m) and m.type == 'MESH' else None
 
 
 def _guides_sig(tree, g):
@@ -234,7 +244,8 @@ def tree_of(obj):
     if is_tree(obj):
         return obj
     for key in (WOOD_OF_KEY, _lg.VOLUME_OF_KEY, _lg.LEAVES_OF_KEY,
-                GUIDES_OF_KEY, LEAFDEBUG_OF_KEY, _sculpt.SCULPT_OF_KEY):
+                GUIDES_OF_KEY, LEAFDEBUG_OF_KEY, WOODVIEW_OF_KEY,
+                NORMALS_OF_KEY, _sculpt.SCULPT_OF_KEY):
         sk = obj.get(key)
         if is_tree(sk):
             return sk
@@ -384,8 +395,42 @@ def plan_leaves(tree, props, root, depsgraph=None, **over):
     rad = tree.data.attributes.get("radius")
     trunk_r = (rad.data[root].value * props.wood_thickness
                if rad is not None and root < len(rad.data) else 1.0)
+    if cfg.method == 'TWIGS' and cfg.on_branches:
+        cfg.branch_paths = _outer_branch_paths(
+            tree, root, props.wood_thickness, props.leaf_branch_levels)
     return _lg.plan(tree, vol, segs, trunk_r, cfg, dg,
-                    guides=guides_of(tree)), cfg
+                    guides=guides_of(tree),
+                    normals_obj=normals_mesh_of(tree)), cfg
+
+
+def _outer_branch_paths(tree, root, thickness, levels):
+    """Leaves on Branches: [(Vector, radius)] paths of the outermost
+    skeleton branches (no children = level 1, their parents = 2, ...)."""
+    try:
+        sk = _gen.read_skeleton(tree, root)
+    except Exception:
+        return []
+    br = sk["branches"]
+    co, rad = sk["co"], sk["radius"]
+    kids = {}
+    for b in br:
+        kids.setdefault(b["parent_id"], []).append(b["id"])
+    by_id = {b["id"]: b for b in br}
+    pick = {b["id"] for b in br if not kids.get(b["id"])
+            and b["parent_id"] >= 0}
+    ring = set(pick)
+    for _l in range(1, max(1, int(levels))):
+        ring = {by_id[i]["parent_id"] for i in ring
+                if by_id[i]["parent_id"] > 0}       # never the trunk (0)
+        pick |= ring
+    out = []
+    for i in sorted(pick):
+        b = by_id[i]
+        idx = list(b["vert_indices"])
+        if b["entry_vert_idx"] >= 0:
+            idx.insert(0, b["entry_vert_idx"])
+        out.append([(co[v].copy(), rad[v] * thickness) for v in idx])
+    return out
 
 
 class _EditProxy:
@@ -437,9 +482,7 @@ def _rebuild(tree, src, props, preview):
         g["connect"] = False
     _gen.write_mesh(wood.data, g)
     wood.update_tag()
-    if _woodview_of(tree) is not None or not (
-            part_shown(tree, 'TRUNK') and part_shown(tree, 'TWIGS')):
-        apply_wood_visibility(tree)
+    sync_wood_visibility(tree)
     vol = volume_of(tree)
     if vol is not None:
         lv = ensure_leaves_obj(tree)
@@ -454,10 +497,6 @@ def _rebuild(tree, src, props, preview):
         # the cards update live; it never renders.
         vol.hide_render = True
         vol.display_type = 'WIRE'
-        try:
-            vol.hide_set(not volume_shown(tree))
-        except RuntimeError:
-            pass
         msg += (f" {res['n_clumps']} clumps, {res['n_cards']} cards, "
                 f"{len(twigs)} twigs.")
     elif leaves_obj_of(tree) is not None:
@@ -487,21 +526,59 @@ def _remove_debug_obj(tree):
             bpy.data.meshes.remove(me)
 
 
+# ── Part visibility (the eye row at the top of the Tree panel) ──────────
+#
+# The truth is always the OBJECTS' own viewport visibility, never a stored
+# flag: undo, file reload, H / Alt+H and the outliner eyes can't get out of
+# step with the buttons.
+#
+# Trunk and twigs are one mesh (the Wood). To show only one of them the
+# Wood is hidden and `<Tree>_WoodView` shows that part: an object sharing
+# the Wood's mesh data, child of the Wood, with a modifier deleting the
+# other part's faces (FACE bool `is_twig`). The Wood itself is never
+# touched, so the leaves' sampling, the validator, LODs and exports see
+# the whole mesh. (A viewport-only modifier on the Wood would be simpler
+# but the leaves' Object Info, Validate and any viewport-evaluated export
+# would then read a wood with a part missing.)
+
 WOODVIEW_OF_KEY = "arantools_woodview_of"
+WOODVIEW_PART_KEY = "arantools_woodview_part"     # 'TRUNK' / 'TWIGS'
 WOODVIEW_GROUP = "AranTools_WoodPartView"
+WOODVIEW_MOD = "Part View"
+
+
+def _visible(obj):
+    """Really visible in this view layer's viewport."""
+    try:
+        return obj is not None and in_scene(obj) and obj.visible_get()
+    except (RuntimeError, ReferenceError):
+        return False
+
+
+def _set_shown(obj, show):
+    """Show / hide in the viewport. False when it could not be done (not
+    in this view layer, or its collection is hidden)."""
+    try:
+        if show and obj.hide_viewport:
+            obj.hide_viewport = False
+        if obj.hide_get() == show:
+            obj.hide_set(not show)
+    except (RuntimeError, ReferenceError):
+        return False
+    return _visible(obj) == show
+
+
+def _woodviews(tree):
+    return [o for o in bpy.data.objects
+            if o.get(WOODVIEW_OF_KEY) == tree]
 
 
 def _woodview_of(tree):
-    wood = wood_of(tree)
-    for o in (wood.children if wood is not None else ()):
-        if o.get(WOODVIEW_OF_KEY) == tree:
-            return o
-    return None
+    return next((o for o in _woodviews(tree) if in_scene(o)), None)
 
 
-def _remove_woodview(tree):
-    o = _woodview_of(tree)
-    if o is not None:
+def _remove_woodviews(tree):
+    for o in _woodviews(tree):
         bpy.data.objects.remove(o)
 
 
@@ -529,58 +606,243 @@ def _woodview_group():
     return ng
 
 
-def part_shown(tree, part):
-    """Viewport visibility of a tree part (the top Show row)."""
-    if part == 'SKELETON':
-        return not _hidden(tree)
-    if part == 'LEAVES':
-        lv = leaves_obj_of(tree)
-        return lv is not None and not _hidden(lv)
-    if part == 'VOLUME':
-        return volume_of(tree) is not None and volume_shown(tree)
-    if wood_of(tree) is None:
-        return False
-    return bool(tree.get(f"arantools_show_{part.lower()}", True))
-
-
-def apply_wood_visibility(tree):
-    """Trunk / Twigs shown independently. Both or neither: the Wood's own
-    eye. One of them: the Wood is hidden and `<Tree>_WoodView` (same mesh
-    data, faces of the other part deleted, not rendered) shows it. The Wood
-    itself is never modified, so the leaves' sampling and exports stay
-    whole."""
+def wood_state(tree):
+    """(trunk shown, twigs shown), read from the objects."""
     wood = wood_of(tree)
     if wood is None:
-        return
-    trunk = part_shown(tree, 'TRUNK')
-    twigs = part_shown(tree, 'TWIGS')
+        return False, False
+    if _visible(wood):
+        return True, True
     view = _woodview_of(tree)
-    try:
-        if trunk == twigs:
-            if view is not None:
-                _remove_woodview(tree)
-            wood.hide_set(not trunk)
-            return
-        wood.hide_set(True)
-    except RuntimeError:
-        return
+    if not _visible(view):
+        return False, False
+    twigs = view.get(WOODVIEW_PART_KEY) == 'TWIGS'
+    return not twigs, twigs
+
+
+def wood_shown_obj(tree):
+    """The object that shows the wood right now: the Wood, its one-part
+    view, or None when trunk and twigs are both hidden."""
+    wood = wood_of(tree)
+    if _visible(wood):
+        return wood
+    view = _woodview_of(tree)
+    return view if _visible(view) else None
+
+
+def _wood_busy(tree):
+    """The Wood or its view is in Edit / Sculpt… Mode: hands off."""
+    objs = [tree.arantools_tree_wood] + _woodviews(tree)
+    return any(o is not None and o.mode != 'OBJECT' for o in objs)
+
+
+def _ensure_woodview(tree, wood, part):
+    """The one-part view of the Wood, made or repaired. Writes only what
+    differs, so calling it every watcher tick costs nothing."""
+    views = _woodviews(tree)
+    view = next((o for o in views if in_scene(o)), None)
+    for o in views:
+        if o is not view:
+            bpy.data.objects.remove(o)
+    changed = False
     if view is None:
         view = bpy.data.objects.new(f"{tree.name}_WoodView", wood.data)
         for c in wood.users_collection:
             c.objects.link(view)
+        view[WOODVIEW_OF_KEY] = tree
+        changed = True
+    if view.data != wood.data:
+        view.data = wood.data
+        changed = True
+    if view.parent != wood:
         view.parent = wood
         view.matrix_parent_inverse.identity()
-        view[WOODVIEW_OF_KEY] = tree
-        view.hide_render = True
-        view.hide_select = True
-        mod = view.modifiers.new("Part View", 'NODES')
+        changed = True
+    for attr, val in (("hide_render", True), ("hide_select", False),
+                      ("display_type", wood.display_type)):
+        if getattr(view, attr) != val:
+            setattr(view, attr, val)
+            changed = True
+    if view.get(WOODVIEW_PART_KEY) != part:
+        view[WOODVIEW_PART_KEY] = part
+        changed = True
+    mod = view.modifiers.get(WOODVIEW_MOD)
+    if mod is None or mod.type != 'NODES':
+        mod = view.modifiers.new(WOODVIEW_MOD, 'NODES')
+        changed = True
+    if mod.node_group is None or mod.node_group.name != WOODVIEW_GROUP:
         mod.node_group = _woodview_group()
-    elif view.data != wood.data:
-        view.data = wood.data
-    mod = view.modifiers.get("Part View")
-    if mod is not None:
-        set_mod_input(mod, "Keep Twigs", twigs)
-    view.update_tag()
+        changed = True
+    if not mod.show_viewport:
+        mod.show_viewport = True
+        changed = True
+    keep = part == 'TWIGS'
+    if bool(get_mod_input(mod, "Keep Twigs")) != keep:
+        set_mod_input(mod, "Keep Twigs", keep)
+        changed = True
+    if changed:
+        view.update_tag()
+    return view, changed
+
+
+def set_wood_state(tree, trunk, twigs):
+    """Show trunk / twigs independently. Both: the Wood, no view. One: the
+    Wood hidden, its view shows that part. Neither: the Wood hidden, no
+    view. True when the viewport now shows exactly that."""
+    wood = wood_of(tree)
+    if wood is None:
+        _remove_woodviews(tree)
+        return False
+    if trunk == twigs:
+        ok = _set_shown(wood, trunk)
+        if ok or not trunk:
+            _remove_woodviews(tree)
+        return ok
+    view, _ch = _ensure_woodview(tree, wood, 'TWIGS' if twigs else 'TRUNK')
+    ok = _set_shown(view, True)
+    if ok:
+        _set_shown(wood, False)
+    else:
+        _remove_woodviews(tree)     # can't be shown here: no leftovers
+    return ok
+
+
+def sync_wood_visibility(tree):
+    """Bring the Wood and its view back in line with what is on screen
+    (after a rebuild, undo, file load, Alt+H, a deleted view…). Reads the
+    state from the objects and re-applies it. True if anything changed."""
+    views = _woodviews(tree)
+    if not views or _wood_busy(tree):
+        return False
+    wood = wood_of(tree)
+    vl = bpy.context.view_layer
+    act = vl.objects.active if vl is not None else None
+    lost = act is not None and act in views
+    if wood is not None and not _visible(wood):
+        # One part on screen, or the view is hidden too (H, a hidden
+        # collection): keep it, in good repair, with the part it shows.
+        view = _woodview_of(tree)
+        part = view.get(WOODVIEW_PART_KEY) if view is not None else None
+        if part in ('TRUNK', 'TWIGS'):
+            return _ensure_woodview(tree, wood, part)[1]
+    # The whole Wood is on screen (or gone): the view has no job left.
+    sel = lost and act.select_get()
+    _remove_woodviews(tree)
+    if lost:
+        pick = wood if _visible(wood) else None
+        if pick is not None:
+            if sel:
+                pick.select_set(True)
+            vl.objects.active = pick
+        else:
+            keep_selection(bpy.context, tree)
+    return True
+
+
+def apply_wood_visibility(tree):
+    """Old name, kept for callers: re-sync the Wood and its view."""
+    sync_wood_visibility(tree)
+
+
+def tree_part_objects(tree):
+    """Every object of the tree an artist can select, best first."""
+    return [wood_of(tree), _woodview_of(tree), tree, leaves_obj_of(tree),
+            volume_of(tree)]
+
+
+def _activate_tree(context, tree):
+    """Make the tree active without touching the selection: the skeleton,
+    or a visible part of it when the skeleton is hidden."""
+    pick = next((o for o in [tree] + tree_part_objects(tree)
+                 if _visible(o) and not o.hide_select), tree)
+    context.view_layer.objects.active = pick
+
+
+def _select_only(context, obj):
+    global _last_active
+    for o in list(context.selected_objects):
+        try:
+            o.select_set(False)
+        except RuntimeError:
+            pass
+    vl = context.view_layer
+    if obj is not None:
+        try:
+            obj.select_set(True)
+        except RuntimeError:
+            pass
+        vl.objects.active = obj
+        _last_active = obj.session_uid      # no tab jump for our own pick
+
+
+def keep_selection(context, tree, prefer=None):
+    """After a part was hidden (or removed): if the active object is gone
+    from view, make a visible, selectable part of the same tree active and
+    selected, so the artist never ends up with a hidden active object.
+    Nothing visible at all: the (hidden) skeleton stays active, so the
+    panel still shows this tree (see `active_obj`)."""
+    global _last_active
+    vl = context.view_layer
+    act = vl.objects.active
+    if act is not None and act.mode != 'OBJECT':
+        return
+    if prefer is None and act is not None and tree_of(act) == tree \
+            and _visible(act):
+        return
+    cands = [prefer] + tree_part_objects(tree)
+    pick = next((o for o in cands
+                 if o is not None and _visible(o) and not o.hide_select),
+                None)
+    if pick is not None:
+        _select_only(context, pick)
+        return
+    _select_only(context, None)
+    vl.objects.active = tree
+    _last_active = tree.session_uid
+
+
+def part_shown(tree, part):
+    """Viewport visibility of a tree part (the top Show row)."""
+    if part == 'SKELETON':
+        return _visible(tree)
+    if part == 'LEAVES':
+        return _visible(leaves_obj_of(tree))
+    if part == 'VOLUME':
+        return _visible(volume_of(tree))
+    trunk, twigs = wood_state(tree)
+    return trunk if part == 'TRUNK' else twigs
+
+
+def toggle_part(context, tree, part):
+    """Flip one eye. Returns a warning for the artist, or None."""
+    show = not part_shown(tree, part)
+    if part in ('TRUNK', 'TWIGS'):
+        if wood_of(tree) is None:
+            return "Recalculate the tree first"
+        if _wood_busy(tree):
+            return "Leave Edit Mode on the wood first"
+        trunk, twigs = wood_state(tree)
+        if part == 'TRUNK':
+            trunk = show
+        else:
+            twigs = show
+        ok = set_wood_state(tree, trunk, twigs)
+    else:
+        obj = {'SKELETON': tree, 'LEAVES': leaves_obj_of(tree),
+               'VOLUME': volume_of(tree)}[part]
+        if obj is None:
+            return ("Pick a leaf volume first" if part == 'VOLUME'
+                    else "This tree has no leaves")
+        if not show and obj.mode != 'OBJECT':
+            return "Leave Edit Mode first"
+        if part == 'VOLUME' and show:
+            obj.display_type = 'WIRE'
+        ok = _set_shown(obj, show)
+    keep_selection(context, tree)
+    if not ok:
+        return ("Can't show it here: its collection is hidden or not in "
+                "this view layer" if show else "Couldn't hide that part")
+    return None
 
 
 def _write_leaf_outputs(tree, lv, res, lcfg):
@@ -710,7 +972,7 @@ def _signature(obj, props):
     gen = tuple(getattr(props, k) for k in (
         "base_radius", "branch_start", "preserve_radius", "preserve_tilt",
         "wood_sides", "wood_subdiv", "wood_thickness", "wood_weld",
-        "wood_flare", "wood_flare_length", "wood_uv_scale",
+        "wood_flare", "wood_flare_length", "wood_uv_scale", "wood_uv_match",
         "wood_weld_segments", "wood_spread_top", "wood_spread_bottom",
         "wood_normal_blend", "wood_connect", "wood_weld_smooth",
         "wood_twig_material_below", "wood_noise", "wood_noise_scale",
@@ -730,10 +992,15 @@ def _signature(obj, props):
     leaf = tuple(getattr(props, k) for k in _lg.SIGNATURE_PROPS
                  if k not in _lg.CARD_ONLY_PROPS)
     tgt = getattr(obj, "arantools_tree_leaf_target", None)
+    nm = normals_mesh_of(obj) if props.leaf_normal_source == 'MESH' \
+        else None
     cards = (tuple(getattr(props, k) for k in _lg.CARD_ONLY_PROPS),
              _guides_sig(obj, guides_of(obj)),
              tuple(tgt.matrix_world.translation) if tgt is not None
-             else None)
+             else None,
+             (nm.name, _volume_geometry_sig(nm),
+              tuple(tuple(r) for r in nm.matrix_world))
+             if nm is not None else None)
     if props.leaf_twig_dir_curves or props.leaf_twig_dir_point:
         leaf = leaf + cards[1:]     # guides / target steer the twigs too
     vol = volume_of(obj)
@@ -822,6 +1089,11 @@ def _watch():
         tree = tree_of(active)
         if tree is None:
             return 0.25
+        if sync_wood_visibility(tree):
+            # A leftover view may have been removed while it was active.
+            active = view_layer.objects.active
+            _last_active = active.session_uid if active is not None else None
+            _redraw(ctx)
         editing = tree.mode == 'EDIT'
         if editing and active != tree:
             return 0.25
@@ -1054,7 +1326,7 @@ Object Mode)"""
         return context.mode in ('OBJECT', 'EDIT_MESH')
 
     def execute(self, context):
-        active = context.active_object
+        active = active_obj(context)
         props = context.scene.arantools_tree_branch
         was_edit = active is not None and active.mode == 'EDIT'
         if was_edit:
@@ -1116,16 +1388,16 @@ Shift+click the tree (so the tree is active)"""
 
     @classmethod
     def poll(cls, context):
-        tree = tree_of(context.active_object)
+        tree = tree_of(active_obj(context))
         return tree is not None and any(
             _volume_poll(tree, o) for o in context.selected_objects)
 
     def execute(self, context):
-        tree = tree_of(context.active_object)
+        tree = tree_of(active_obj(context))
         leaves = next(o for o in context.selected_objects
                       if _volume_poll(tree, o))
         tree.arantools_tree_leaf_volume = leaves   # update grows the cards
-        context.view_layer.objects.active = tree
+        _activate_tree(context, tree)
         self.report({'INFO'}, f"Growing leaves of '{tree.name}' inside "
                               f"'{leaves.name}' (now a wireframe).")
         return {'FINISHED'}
@@ -1142,16 +1414,16 @@ a wireframe and is filled with leaf cards in its shape"""
 
     @classmethod
     def poll(cls, context):
-        o = context.active_object
+        o = active_obj(context)
         return o is not None and o.type == 'MESH' and tree_of(o) is None
 
     def execute(self, context):
         tree = bpy.data.objects.get(self.tree_name)
-        leaves = context.active_object
+        leaves = active_obj(context)
         if not is_tree(tree) or not _volume_poll(tree, leaves):
             return {'CANCELLED'}
         tree.arantools_tree_leaf_volume = leaves   # update grows the cards
-        context.view_layer.objects.active = tree
+        _activate_tree(context, tree)
         self.report({'INFO'}, f"Growing leaves of '{tree.name}' inside "
                               f"'{leaves.name}' (now a wireframe).")
         return {'FINISHED'}
@@ -1183,35 +1455,33 @@ class ARANTOOLS_OT_TreeTogglePart(Operator):
 
     @classmethod
     def poll(cls, context):
-        return tree_of(context.active_object) is not None
+        return tree_of(active_obj(context)) is not None
 
     def execute(self, context):
-        tree = tree_of(context.active_object)
-        part = self.part
-        try:
-            if part == 'SKELETON':
-                tree.hide_set(not tree.hide_get())
-            elif part == 'LEAVES':
-                lv = leaves_obj_of(tree)
-                if lv is None:
-                    self.report({'WARNING'}, "This tree has no leaves")
-                    return {'CANCELLED'}
-                lv.hide_set(not lv.hide_get())
-            elif part == 'VOLUME':
-                if volume_of(tree) is None:
-                    self.report({'WARNING'}, "Pick a leaf volume first")
-                    return {'CANCELLED'}
-                return bpy.ops.arantools.tree_toggle_volume()
-            else:
-                if wood_of(tree) is None:
-                    self.report({'WARNING'}, "Recalculate the tree first")
-                    return {'CANCELLED'}
-                key = f"arantools_show_{part.lower()}"
-                tree[key] = not part_shown(tree, part)
-                apply_wood_visibility(tree)
-        except RuntimeError:
-            self.report({'WARNING'}, "That part isn't in this view layer")
+        tree = tree_of(active_obj(context))
+        msg = toggle_part(context, tree, self.part)
+        if msg:
+            self.report({'WARNING'}, msg)
+        return {'FINISHED'}
+
+
+class ARANTOOLS_OT_TreePick(Operator):
+    """Select this tree (its first visible part)"""
+    bl_idname = "arantools.tree_pick"
+    bl_label = "Select Tree"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    tree_name: bpy.props.StringProperty()
+
+    def execute(self, context):
+        tree = bpy.data.objects.get(self.tree_name)
+        if not is_tree(tree):
+            self.report({'WARNING'}, "That tree is gone")
             return {'CANCELLED'}
+        if context.mode != 'OBJECT':
+            bpy.ops.object.mode_set(mode='OBJECT')
+        sync_wood_visibility(tree)
+        keep_selection(context, tree, prefer=tree)
         return {'FINISHED'}
 
 
@@ -1240,34 +1510,26 @@ class ARANTOOLS_OT_TreeSelectPart(Operator):
 
     @classmethod
     def poll(cls, context):
-        return tree_of(context.active_object) is not None
+        return tree_of(active_obj(context)) is not None
 
     def execute(self, context):
         global _last_active
-        tree = tree_of(context.active_object)
+        tree = tree_of(active_obj(context))
         context.scene.arantools_tree_branch.tree_tab = self.part
         target = {'SKELETON': tree, 'WOOD': wood_of(tree),
                   'TWIGS': wood_of(tree),
                   'LEAVES': leaves_obj_of(tree),
                   'LODS': None}[self.part]
+        if self.part in ('WOOD', 'TWIGS'):
+            # What is on screen: the Wood, or its one-part view.
+            target = wood_shown_obj(tree)
+        elif not _visible(target):
+            target = None
+        # A hidden part stays hidden (the eyes at the top decide that):
+        # only the tab changes, the selection stays on something visible.
         if target is None or context.mode != 'OBJECT':
             return {'FINISHED'}
-        for o in context.selected_objects:
-            o.select_set(False)
-        if target is wood_of(tree):
-            if _woodview_of(tree) is not None:
-                # One part hidden on purpose: select the wood, keep the view.
-                try:
-                    target.select_set(True)
-                except RuntimeError:
-                    pass
-                context.view_layer.objects.active = target
-                return {'FINISHED'}
-            tree["arantools_show_trunk"] = True
-            tree["arantools_show_twigs"] = True
-        target.hide_set(False)
-        target.select_set(True)
-        context.view_layer.objects.active = target
+        _select_only(context, target)
         _last_active = target.session_uid   # don't let the sync undo it
         return {'FINISHED'}
 
@@ -1337,12 +1599,12 @@ clipboard and in the console"""
 
     @classmethod
     def poll(cls, context):
-        t = tree_of(context.active_object)
+        t = tree_of(active_obj(context))
         return t is not None and wood_of(t) is not None
 
     def execute(self, context):
         from . import tree_inspect as _ti
-        tree = tree_of(context.active_object)
+        tree = tree_of(active_obj(context))
         lines, worst = [], 'OK'
         rank = {'OK': 0, 'WARN': 1, 'FAIL': 2}
         wood = wood_of(tree)
@@ -1399,16 +1661,50 @@ its shape and the leaf cards follow live"""
 
     @classmethod
     def poll(cls, context):
-        t = tree_of(context.active_object)
+        t = tree_of(active_obj(context))
         return t is not None and volume_of(t) is not None
 
     def execute(self, context):
-        tree = tree_of(context.active_object)
+        tree = tree_of(active_obj(context))
+        msg = toggle_part(context, tree, 'VOLUME')
+        if msg:
+            self.report({'WARNING'}, msg)
+        return {'FINISHED'}
+
+
+class ARANTOOLS_OT_TreeMakeNormalsMesh(Operator):
+    """Make a Normals Mesh: a copy of the leaf volume that only shapes the
+leaf shading. Edit it freely (sculpt, smooth, inflate); the leaves keep
+their place and take their soft normals from it"""
+    bl_idname = "arantools.tree_make_normals_mesh"
+    bl_label = "Make Normals Mesh"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        t = tree_of(_tb.active_obj(context))
+        return t is not None and volume_of(t) is not None
+
+    def execute(self, context):
+        tree = tree_of(_tb.active_obj(context))
         vol = volume_of(tree)
-        show = not volume_shown(tree)
-        tree["arantools_show_volume"] = show
-        vol.display_type = 'WIRE'
-        vol.hide_set(not show)
+        nm = vol.copy()
+        nm.data = vol.data.copy()
+        nm.name = f"{tree.name}_NormalsMesh"
+        for k in list(nm.keys()):
+            del nm[k]
+        nm[NORMALS_OF_KEY] = tree
+        for c in vol.users_collection:
+            c.objects.link(nm)
+        nm.display_type = 'WIRE'
+        nm.hide_render = True
+        tree.arantools_tree_normals_mesh = nm
+        context.scene.arantools_tree_branch.leaf_normal_source = 'MESH'
+        try:
+            nm.hide_set(False)
+        except RuntimeError:
+            pass
+        self.report({'INFO'}, f"{nm.name}: edit it to shape the shading")
         return {'FINISHED'}
 
 
@@ -1422,12 +1718,12 @@ counts, so draw from the branch outward). Leave Edit Mode when done"""
 
     @classmethod
     def poll(cls, context):
-        t = tree_of(context.active_object)
+        t = tree_of(active_obj(context))
         return (t is not None and volume_of(t) is not None
                 and context.mode == 'OBJECT')
 
     def execute(self, context):
-        tree = tree_of(context.active_object)
+        tree = tree_of(active_obj(context))
         g = guides_of(tree)
         if g is None or g.type != 'CURVE':
             cu = bpy.data.curves.new(f"{tree.name}_LeafGuides", 'CURVE')
@@ -1465,13 +1761,13 @@ skeleton, its attributes and the leaves mesh are kept"""
 
     @classmethod
     def poll(cls, context):
-        return tree_of(context.active_object) is not None
+        return tree_of(active_obj(context)) is not None
 
     def execute(self, context):
-        tree = tree_of(context.active_object)
+        tree = tree_of(active_obj(context))
         wood = tree.arantools_tree_wood
+        _remove_woodviews(tree)
         if wood is not None:
-            _remove_woodview(tree)
             mesh = wood.data
             bpy.data.objects.remove(wood)
             if mesh.users == 0:
@@ -1524,12 +1820,12 @@ Mode"""
 
     @classmethod
     def poll(cls, context):
-        obj = context.active_object
+        obj = active_obj(context)
         return (obj is not None and obj.type == 'MESH'
                 and obj.mode == 'EDIT')
 
     def execute(self, context):
-        obj = context.active_object
+        obj = active_obj(context)
         r = bpy.ops.arantools.tree_set_root_from_selection()
         if 'FINISHED' not in r:
             return {'CANCELLED'}
@@ -1630,6 +1926,9 @@ def part_kind(obj):
         return 'SKELETON'
     if is_tree(obj.get(WOOD_OF_KEY)) or is_tree(obj.get(_sculpt.SCULPT_OF_KEY)):
         return 'WOOD'
+    sk = obj.get(WOODVIEW_OF_KEY)
+    if is_tree(sk):
+        return 'TWIGS' if part_shown(sk, 'TWIGS') else 'WOOD'
     if tree_of(obj) is not None:
         return 'LEAVES'
     return None
@@ -1758,13 +2057,6 @@ def _visibility_row(layout, tree):
                      depress=shown).part = part
 
 
-def _hidden(obj):
-    try:
-        return obj.hide_get()
-    except RuntimeError:
-        return True
-
-
 def _leaf_head(box, tree, props):
     """Volume picker, counts, method / style, debug (the Leaves card).
     False when there is no volume yet."""
@@ -1776,25 +2068,12 @@ def _leaf_head(box, tree, props):
 
 
 def _clumps_title(props):
-    if props.leaf_method == 'TWIGS':
-        return "Shading Spheres"
     if props.leaf_style == 'CLUMPS':
         return "Clumps"
     return "Clumps (hidden helpers)"
 
 
 def _leaf_clumps(cb, props):
-    if props.leaf_method == 'TWIGS':
-        # Twigs First: the spots are the twig ends (Twigs block); the
-        # spheres only shade the leaves.
-        cb.label(text="Invisible: they only shade the leaves.")
-        col = cb.column(align=True)
-        col.prop(props, "leaf_clump_scale", text="Sphere Size")
-        r = col.row(align=True)
-        r.prop(props, "leaf_clump_size_min")
-        r.prop(props, "leaf_clump_size_max")
-        cb.prop(props, "leaf_smooth_normals")
-        return
     blob = props.leaf_style == 'CLUMPS'
     if not blob:
         cb.label(text="Invisible in this style: they only shade")
@@ -1830,6 +2109,8 @@ def _leaf_cards(kb, props):
         r = col.row(align=True)
         r.prop(props, "leaf_twig_start")
         r.prop(props, "leaf_twig_leaf_angle")
+        _leaf_spread(kb, props)
+        col = kb.column(align=True)
     else:
         col.prop(props, "leaf_card_density",
                  text="Sprays / 10 m²" if style == 'SPRAYS' else "Density")
@@ -1857,14 +2138,63 @@ def _leaf_cards(kb, props):
     col.prop(props, "leaf_card_rot_random")
 
 
-def _leaf_shading(sb, props):
-    """Card normals (Cards First; Twigs First shades in Shading Spheres)."""
-    col = sb.column(align=True)
-    if props.leaf_style != 'CLUMPS':
-        col.prop(props, "leaf_normal_source")
-    else:
-        col.label(text="Normals come from each clump's hemisphere.")
-    col.prop(props, "leaf_smooth_normals")
+def _leaf_normals(nb, tree, props):
+    """Normals: where the soft normal comes from, how much it's used."""
+    twigs = props.leaf_method == 'TWIGS'
+    if props.leaf_style == 'CLUMPS' and not twigs:
+        nb.label(text="Clumps style: each clump's hemisphere.")
+        nb.prop(props, "leaf_smooth_normals")
+        return
+    nb.prop(props, "leaf_normal_source", text="From")
+    src = props.leaf_normal_source
+    col = nb.column(align=True)
+    if src == 'CLUMPS':
+        if twigs:
+            col.label(text="A sphere at every twig end.")
+            col.prop(props, "leaf_clump_scale", text="Sphere Size")
+            r = col.row(align=True)
+            r.prop(props, "leaf_clump_size_min")
+            r.prop(props, "leaf_clump_size_max")
+        else:
+            col.label(text="The clump spheres (Clumps block).")
+    elif src == 'RANDOM':
+        r = col.row(align=True)
+        r.prop(props, "leaf_normal_spheres")
+        r.prop(props, "leaf_normal_seed")
+    elif src == 'MESH':
+        r = col.row(align=True)
+        r.prop(tree, "arantools_tree_normals_mesh", text="")
+        r.operator("arantools.tree_make_normals_mesh", text="New",
+                   icon='ADD')
+        if normals_mesh_of(tree) is None:
+            col.label(text="Pick a mesh, or New copies the volume.",
+                      icon='INFO')
+    col = nb.column(align=True)
+    r = col.row(align=True)
+    r.prop(props, "leaf_normal_noise")
+    r.prop(props, "leaf_normal_noise_scale", text="Size")
+    if src != 'RANDOM' and props.leaf_normal_noise > 0:
+        col.prop(props, "leaf_normal_seed")
+    nb.prop(props, "leaf_smooth_normals")
+
+
+def _leaf_spread(kb, props):
+    """Twigs First: how leaves are spread around the twigs."""
+    kb.prop(props, "leaf_spread")
+    m = props.leaf_spread
+    col = kb.column(align=True)
+    if m in ('VIRTUAL', 'FAN'):
+        col.prop(props, "leaf_virtual_count")
+        r = col.row(align=True)
+        r.prop(props, "leaf_virtual_length")
+        r.prop(props, "leaf_virtual_angle")
+    elif m == 'SCATTER':
+        col.prop(props, "leaf_spread_radius")
+    r = kb.row(align=True)
+    r.prop(props, "leaf_on_branches")
+    sub = r.row(align=True)
+    sub.active = props.leaf_on_branches
+    sub.prop(props, "leaf_branch_levels", text="Levels")
 
 
 def _leaf_guides(gb, tree, props):
@@ -2051,11 +2381,11 @@ def _draw_leaves_box(layout, tree, props):
         if b is not None:
             _leaf_cards(b, props)
 
-    def shading():
-        _h, b = _stack_block(stack, props, "ui_leaf_shading", "Shading",
-                             'SHADING_RENDERED')
+    def normals():
+        _h, b = _stack_block(stack, props, "ui_leaf_shading", "Normals",
+                             'NORMALS_VERTEX')
         if b is not None:
-            _leaf_shading(b, props)
+            _leaf_normals(b, tree, props)
 
     def direction():
         _h, b = _stack_block(stack, props, "ui_leaf_direction", "Direction",
@@ -2064,9 +2394,9 @@ def _draw_leaves_box(layout, tree, props):
             _leaf_guides(b, tree, props)
 
     if first:
-        steps = (cards, clumps, direction)
+        steps = (cards, direction, normals)
     else:
-        steps = (clumps, cards, shading, direction)
+        steps = (clumps, cards, direction, normals)
         stack.label(text="Twigs: see the Twigs tab.", icon='OUTLINER_OB_CURVES')
     for step in steps:
         step()
@@ -2084,12 +2414,26 @@ def _draw_leaves_box(layout, tree, props):
             _leaf_flutter(b, tree)
 
 
+def _draw_tree_list(layout, context):
+    """Trees in the scene, each a button that selects it."""
+    trees = [o for o in context.scene.objects if is_tree(o)]
+    if not trees:
+        return
+    box = layout.box()
+    box.label(text="Trees in this scene:", icon='OUTLINER_OB_CURVES')
+    col = box.column(align=True)
+    for t in sorted(trees, key=lambda o: o.name):
+        col.operator("arantools.tree_pick", text=t.name,
+                     icon='RESTRICT_SELECT_OFF').tree_name = t.name
+
+
 def draw_tree_panel(layout, context):
     from . import tree_lod as _lod
-    obj = context.active_object
+    obj = active_obj(context)
     props = context.scene.arantools_tree_branch
 
     if obj is None or obj.type != 'MESH':
+        _draw_tree_list(layout, context)
         row = layout.row()
         row.scale_y = 1.8
         row.operator("arantools.tree_make", text="Make Tree",
@@ -2129,6 +2473,7 @@ def draw_tree_panel(layout, context):
             col.separator()
             col.operator("arantools.tree_new_skeleton",
                          text="New Tree Skeleton", icon='ADD')
+            _draw_tree_list(layout, context)
             return
         row = layout.row()
         row.scale_y = 1.8
@@ -2141,6 +2486,7 @@ def draw_tree_panel(layout, context):
         _draw_taper(layout, props)
         layout.operator("arantools.tree_new_skeleton",
                         text="New Tree Skeleton", icon='ADD')
+        _draw_tree_list(layout, context)
         return
 
     # ── Tree: show / hide each part, then tabs ───────────────────────────
@@ -2224,6 +2570,10 @@ def _draw_wood_stack(layout, tree, props):
     _h, b = _stack_block(stack, props, "ui_wood_uvs", "UVs", 'UV')
     if b is not None:
         _wood_uvs(b, tree, props)
+    _h, b = _stack_block(stack, props, "ui_wood_sculpt",
+                         "Sculpt → Normal Map", 'SCULPTMODE_HLT')
+    if b is not None:
+        _sculpt.draw_sculpt(b, tree, props)
     _h, b = _stack_block(stack, props, "ui_wood_materials", "Materials",
                          'MATERIAL')
     if b is not None:
@@ -2231,7 +2581,7 @@ def _draw_wood_stack(layout, tree, props):
 
 
 def _wood_uvs(box, tree, props):
-    """Bark UVs (UVMap), then the sculpt atlas (UVMap4) + Sculpt."""
+    """Bark UVs (UVMap), then the sculpt atlas (UVMap4)."""
     box.label(text="Bark (UVMap)", icon='TEXTURE')
     col = box.column(align=True)
     col.prop(props, "wood_uv_mode", text="")
@@ -2245,10 +2595,10 @@ def _wood_uvs(box, tree, props):
     r.prop(props, "wood_uv_offset_u", text="Offset U")
     r.prop(props, "wood_uv_offset_v", text="V")
     col.prop(props, "wood_uv_random")
+    box.prop(props, "wood_uv_match")
     box.separator()
-    box.label(text="Sculpt Normal Map (UVMap4)", icon='SCULPTMODE_HLT')
+    box.label(text="Sculpt Atlas (UVMap4)", icon='UV_DATA')
     box.prop(props, "wood_atlas_pad")
-    _sculpt.draw_sculpt(box, tree, props)
 
 
 def _wood_variety(box, props):
@@ -2514,7 +2864,7 @@ def _wood_junctions(box, props):
 # ============================================================================
 
 def _ctx_tree(context):
-    obj = context.active_object
+    obj = active_obj(context)
     if obj is None or obj.type != 'MESH':
         return None
     return tree_of(obj)
@@ -2661,9 +3011,12 @@ def window_cards(context):
         ("wood_knobs", "Wood: Knob Shape", 'MESH_CONE',
          lambda layout, tree, props, context:
          _wood_knobs(layout, tree, props)),
-        ("wood_uvs", "Wood: UVs & Sculpt", 'UV',
+        ("wood_uvs", "Wood: UVs", 'UV',
          lambda layout, tree, props, context:
          _wood_uvs(layout, tree, props)),
+        ("wood_sculpt", "Wood: Sculpt", 'SCULPTMODE_HLT',
+         lambda layout, tree, props, context:
+         _sculpt.draw_sculpt(layout, tree, props)),
         ("leaves", "Leaves", 'OUTLINER_OB_POINTCLOUD', _card_leaves),
     ]
     if volume_of(tree) is not None:
@@ -2677,9 +3030,9 @@ def window_cards(context):
                  else "Leaves: Cards", 'MESH_PLANE',
                  lambda layout, tree, props, context:
                  _leaf_cards(layout, props))
-        shading = ("leaf_shading", "Leaves: Shading", 'SHADING_RENDERED',
+        normals = ("leaf_shading", "Leaves: Normals", 'NORMALS_VERTEX',
                    lambda layout, tree, props, context:
-                   _leaf_shading(layout, props))
+                   _leaf_normals(layout, tree, props))
         guides = ("leaf_guides", "Leaves: Direction", 'ORIENTATION_GIMBAL',
                   lambda layout, tree, props, context:
                   _leaf_guides(layout, tree, props))
@@ -2691,9 +3044,9 @@ def window_cards(context):
                 _twig_direction(layout, tree, props))
         cards += [twigs, tdir]
         if first:
-            cards += [kards, clumps, guides]
+            cards += [kards, guides, normals]
         else:
-            cards += [clumps, kards, shading, guides]
+            cards += [clumps, kards, guides, normals]
     cards += [("lods", "LODs", 'MOD_DECIM', _card_lods),
               ("advanced", "Advanced", 'PREFERENCES', _card_advanced)]
     # The main card is pinned: always top left.
@@ -2716,7 +3069,9 @@ classes = [
     ARANTOOLS_OT_TreeLeafReseed,
     ARANTOOLS_OT_TreeToggleVolume,
     ARANTOOLS_OT_TreeDrawGuides,
+    ARANTOOLS_OT_TreeMakeNormalsMesh,
     ARANTOOLS_OT_TreeTogglePart,
+    ARANTOOLS_OT_TreePick,
     ARANTOOLS_OT_TreeRemove,
     ARANTOOLS_OT_TreeRebuildAllGroups,
     ARANTOOLS_OT_TreeSetRootHere,
@@ -2764,6 +3119,12 @@ def register():
         setattr(bpy.types.Object, attr, bpy.props.PointerProperty(
             name=label, description=desc, type=bpy.types.Material,
             update=_materials_update))
+    bpy.types.Object.arantools_tree_normals_mesh = bpy.props.PointerProperty(
+        name="Normals Mesh", description="A mesh that only shapes the "
+                    "leaf shading (Normals From: Normals Mesh)",
+        type=bpy.types.Object,
+        poll=lambda self, o: o.type == 'MESH',
+    )
     bpy.types.Object.arantools_tree_leaf_target = bpy.props.PointerProperty(
         name="Target", description="Toward Point: the leaves point toward "
                     "(or away from) this object",
@@ -2783,6 +3144,7 @@ def unregister():
     del bpy.types.Object.arantools_tree_leaf_volume
     del bpy.types.Object.arantools_tree_leaf_guides
     del bpy.types.Object.arantools_tree_leaf_target
+    del bpy.types.Object.arantools_tree_normals_mesh
     for attr in ("arantools_mat_trunk", "arantools_mat_twigs",
                  "arantools_mat_leaves"):
         delattr(bpy.types.Object, attr)

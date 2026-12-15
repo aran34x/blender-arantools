@@ -126,6 +126,11 @@ for old files). Per branch, parent first:
   cap; trunk base capped, child bases open.
 - Every branch is its own island (the encoding needs one UVMap2.U per
   branch).
+- **Continue from Parent** (`wood_uv_match`, default on; bark `UVMap`):
+  a child's V starts at its parent's V at the junction (`uv_track`,
+  nearest parent path point; replaces Random Offset on branches) and its
+  U seam is turned to the underside (−Z, `bpair` handles the wrap). With
+  World Size (ABSOLUTE) the texel density matches everywhere.
 
 Writes POINT `branch_t, branch_id, branch_depth, branch_base_x/y/z,
 radius` (Leaves UV samples these) and CORNER `UVMap` (bark: U around, V =
@@ -242,9 +247,18 @@ rebuilds. Steps in `plan()`:
    INSIDE the closed volume (BVH nearest-face test, no depth push).
    `Clump Noise` / `Noise Size` (Clumps): radial 3D-noise bumps on the
    hemispheres the cards are sampled on (debug Clumps view shows them).
-3. Custom normals: mix(quad normal, soft normal, Smooth Normals). Soft =
-   clump sphere normal (CLUMPS), else `leaf_normal_source`: nearest
-   group's sphere (invisible normal spheres) or the volume's smooth normal.
+3. **Normals** (panel block after Direction): mix(quad normal, soft
+   normal, Smooth Normals). Soft normal per vertex from
+   `leaf_normal_source`: CLUMPS (nearest group sphere; Twigs First: the
+   twig-end sphere), SURFACE (volume smooth normal at the nearest point,
+   BVH, `_surface_normals`), TWIG (radial from the twig / nearest skeleton
+   or twig axis, `_nearest_axis`), RANDOM (`Spheres` random centres inside
+   the volume, own seed), CENTER (volume bbox centre), MESH (a separate
+   Normals Mesh `obj.arantools_tree_normals_mesh`, `["arantools_normals_of"]`;
+   **New** copies the volume, wire, not rendered; its evaluated geometry is
+   in the watcher's card signature). `Noise` (`_noise_vec`, sums of sines)
+   wobbles any source. Clumps style (Cards First) always uses its
+   hemispheres.
 3b. **Direction Guides** (`obj.arantools_tree_leaf_guides`: Curve, hair
    Curves or edge mesh; `guide["arantools_guides_of"]` = tree): each card's
    local Y (a spray's Z) turns to the guides' TANGENT (segment direction,
@@ -269,19 +283,52 @@ rebuilds. Steps in `plan()`:
    From` to its tip) to the real targets; only the last level has
    `tw["leaf"]` (Twigs First puts leaves on those).
    **Visibility row** at the top of the Tree panel (`_visibility_row`,
-   `arantools.tree_toggle_part`): Skeleton / Trunk / Twigs / Leaves /
-   Volume, independent and viewport only. Trunk vs Twigs: the Wood gets a
-   FACE bool `is_twig`; with exactly one of them shown the Wood is hidden
-   and `<Tree>_WoodView` (same mesh data, child of the Wood, GN
-   `AranTools_WoodPartView` deletes the other part, not rendered) shows it,
-   so the Wood itself (leaves sampling, exports, LODs) stays whole. State
-   in `tree["arantools_show_trunk" / "_twigs"]`. `leaf_connect` is the
-   Twigs block's on/off (twigs in the geometry at all).
-**Method** `leaf_method`: VOLUME ("Cards First", above) or TWIGS ("Twigs
+   `arantools.tree_toggle_part` → `toggle_part`): Skeleton / Trunk / Twigs
+   / Leaves / Volume, independent and viewport only.
+   - **No stored flags.** A button's state is read from the objects
+     (`part_shown` → `_visible` = `visible_get()`; trunk / twigs →
+     `wood_state`), so undo, file reload, H / Alt+H and the outliner can't
+     desync it. The old `tree["arantools_show_*"]` props are ignored.
+   - Trunk vs Twigs: the Wood has a FACE bool `is_twig`. Both shown = the
+     Wood itself, no view. Exactly one = the Wood hidden and
+     `<Tree>_WoodView` shows it (same mesh data, child of the Wood, GN
+     `AranTools_WoodPartView` deletes the other part, `hide_render`,
+     SELECTABLE, `["arantools_woodview_of"]` = tree,
+     `["arantools_woodview_part"]` = TRUNK / TWIGS). Neither = Wood
+     hidden, no view. The Wood is never modified (leaves sampling,
+     validator, LODs, exports stay whole) — that's why it is a proxy and
+     not a viewport-only modifier on the Wood.
+   - `set_wood_state` applies a state; `sync_wood_visibility` (every
+     watcher tick, after each rebuild, on Select Tree) re-derives it and
+     repairs: removes the view once the Wood is visible, fixes its data /
+     parent / modifier, drops duplicates. It writes nothing when all is
+     well. `wood_shown_obj` = what is on screen (Wood or view).
+   - **Never a hidden active object**: `keep_selection` moves active +
+     selection to a visible, selectable part of the tree after a toggle
+     (and sets `_last_active`, so the tab doesn't jump). With everything
+     hidden the skeleton stays active. In the 3D viewport
+     `context.active_object` is None for a hidden active object, so every
+     tree operator / the panel use `active_obj(context)` (tree_branch.py),
+     which falls back to `view_layer.objects.active`.
+   - Tabs (`tree_select_part`) never unhide: a hidden part's tab only
+     switches the tab; Wood / Twigs select `wood_shown_obj`.
+   - Edit Mode: only the object being edited can't be hidden. A part
+     whose collection is hidden / excluded gives a warning, no error.
+   - No active object or a non-tree: the panel lists the scene's trees
+     (`_draw_tree_list`, `arantools.tree_pick`).
+   `leaf_connect` is the Twigs block's on/off (twigs in the geometry at
+   all).
+**Method** `leaf_method` (default TWIGS): VOLUME ("Cards First", above) or TWIGS ("Twigs
 First": groups = twig ends (UI: Twig Density / End Depth), twigs grown
 first, `Leaves per Twig` cards along each from `Start` to the tip, golden-
 angle spiral, `Angle` off the twig, blade in the twig/side plane facing up,
-pivot at base; soft normal = the twig's group sphere; then guides). The
+pivot at base; then guides). `Spread` (`leaf_spread`): TWIGS, VIRTUAL
+(+ `Virtual per Twig` invisible twigs off each twig, `_virtual_twigs`,
+never in the wood), FAN (only virtual twigs fanning from each tip),
+SCATTER (positions pushed up to `Radius`). `Leaves on Branches` adds the
+outermost skeleton branches (`_outer_branch_paths`, `Levels` 1-3: no
+children, + parents …) as extra holders split into twig-length pieces
+(`_branch_holders`). Holders carry their own `start`. The
 panel order and labels change with the method. Twigs are computed even
 with Twigs to Clumps off in TWIGS (then they're only kept out of the wood).
 **Materials**: `obj.arantools_mat_trunk / _twigs / _leaves` on the tree;

@@ -72,6 +72,7 @@ class GenSettings:
         self.flare = getattr(p, "wood_flare", 0.35)
         self.flare_len = getattr(p, "wood_flare_length", 2.0)
         self.uv_scale = getattr(p, "wood_uv_scale", 1.0)
+        self.uv_match = getattr(p, "wood_uv_match", True)
         self.weld_segments = getattr(p, "wood_weld_segments", 4)
         self.spread_top = getattr(p, "wood_spread_top", 0.5)
         self.spread_bottom = getattr(p, "wood_spread_bottom", 0.25)
@@ -676,6 +677,8 @@ def generate(skel_obj, root_index, cfg, twigs=None):
                     pdir = (co[j] - co[chain[pk - 1]]).normalized()
         v0 = b["vert_indices"][0]
         items.append({"id": b["id"], "depth": b["depth"], "path": path,
+                      "parent": (pb["id"] if has_parent and pb is not None
+                                 else -1),
                       "has_parent": has_parent, "cyls": cyls, "pdir": pdir,
                       "par_r": par_r, "parent_id": b["parent_id"],
                       "twister": bool(b.get("twister")),
@@ -707,6 +710,7 @@ def generate(skel_obj, root_index, cfg, twigs=None):
         q = path[0][0]
         # Twigs are cheap: few sides, no flare rings.
         items.append({"id": next_id, "depth": tw["depth"], "path": path,
+                      "parent": tw["parent_id"],
                       "parent_id": tw["parent_id"],
                       "has_parent": True, "cyls": cyls,
                       "pdir": (bb - a).normalized() if L > 1e-9 else None,
@@ -722,6 +726,7 @@ def generate(skel_obj, root_index, cfg, twigs=None):
     rmuls = {}         # id → radius multiplier (same)
 
     ranges = []        # per branch: (id, first vert, end vert, sides)
+    uv_track = {}      # id → (path points, bark V) for Matched Bark UV
     for it in items:
         path, has_parent, cyls = it["path"], it["has_parent"], it["cyls"]
         S = it.get("sides", cfg.sides)
@@ -1043,18 +1048,45 @@ def generate(skel_obj, root_index, cfg, twigs=None):
         else:
             per_m = around / (2 * math.pi * r_base * max(cfg.uv_scale, 1e-6))
         ou, ov = cfg.uv_off_u, cfg.uv_off_v
-        if cfg.uv_random > 0:
+        s0 = 0.0
+        par = uv_track.get(it.get("parent", -1))
+        if cfg.uv_match and has_parent and par is not None:
+            # Continue from Parent: V starts at the parent's V at the
+            # junction (the grain runs on) and the U seam is turned to
+            # the underside of the branch, where it's least seen.
+            P, VC = par
+            p0 = np.array(tuple(path[0][0]))
+            ov = float(VC[int(np.argmin(np.sum((P - p0) ** 2, axis=1)))])
+            down = Vector((0.0, 0.0, -1.0))
+            d = down - T[0] * down.dot(T[0])
+            if d.length_squared > 1e-4:
+                s0 = math.atan2(d.dot(T[0].cross(N[0])),
+                                d.dot(N[0])) / (2 * math.pi)
+        elif cfg.uv_random > 0:
             rr = random.Random(bid * 7919 + 13)
             ou += rr.random() * cfg.uv_random
             ov += rr.random() * cfg.uv_random
         vcoord = [c * per_m + ov for c in cum]
+        uv_track[bid] = (np.array([tuple(p[0]) for p in path]),
+                         np.array(vcoord))
 
         u_tw = ([a / (2 * math.pi) * around for a in tw_ang]
                 if tw_rate and cfg.twist_uv else None)
 
+        def _tw(i):
+            return u_tw[i] if (u_tw and i is not None) else 0.0
+
         def bu(k, i=None):
-            return k / S * around + ou - (u_tw[i] if u_tw and i is not None
-                                          else 0.0)
+            return ((k / S - s0) % 1.0) * around + ou - _tw(i)
+
+        def bpair(k, i=None):
+            a_ = (k / S - s0) % 1.0
+            b_ = ((k + 1) / S - s0) % 1.0
+            if b_ <= a_ + 1e-9:
+                b_ += 1.0
+            sh = ou - _tw(i)
+            return a_ * around + sh, b_ * around + sh
+
 
         # Sculpt atlas island (see _atlas_islands): metres → UV.
         isl = None if is_twig else a_isl.get(bid)
@@ -1092,9 +1124,10 @@ def generate(skel_obj, root_index, cfg, twigs=None):
             for k in range(S):
                 k2 = (k + 1) % S
                 faces.append((ra[k], ra[k2], rb[k2], rb[k]))
-                f_uv.append(((bu(k, i), vcoord[i]), (bu(k + 1, i), vcoord[i]),
-                             (bu(k + 1, i + 1), vcoord[i + 1]),
-                             (bu(k, i + 1), vcoord[i + 1])))
+                u0, u1 = bpair(k, i)
+                u2, u3 = bpair(k, i + 1)
+                f_uv.append(((u0, vcoord[i]), (u1, vcoord[i]),
+                             (u3, vcoord[i + 1]), (u2, vcoord[i + 1])))
                 c = a_chunk(i)
                 f_uv4.append((a_ring(i, k, c), a_ring(i, k + 1, c),
                               a_ring(i + 1, k + 1, c), a_ring(i + 1, k, c)))
@@ -1106,8 +1139,9 @@ def generate(skel_obj, root_index, cfg, twigs=None):
             for k in range(S):
                 k2 = (k + 1) % S
                 faces.append((last[k], last[k2], tip))
-                f_uv.append(((bu(k, i), vcoord[i]), (bu(k + 1, i), vcoord[i]),
-                             (bu(k + 0.5, i), vcoord[-1])))
+                u0, u1 = bpair(k, i)
+                f_uv.append(((u0, vcoord[i]), (u1, vcoord[i]),
+                             ((u0 + u1) * 0.5, vcoord[-1])))
                 c = a_chunk(i)
                 f_uv4.append((a_ring(i, k, c), a_ring(i, k + 1, c),
                               a_pt(c, 0.0, isl.local(c, a_v[-1]))
@@ -1130,9 +1164,10 @@ def generate(skel_obj, root_index, cfg, twigs=None):
             for k in range(S):
                 k2 = (k + 1) % S
                 faces.append((last[k], last[k2], rim[k2], rim[k]))
-                f_uv.append(((bu(k, i), vcoord[i]), (bu(k + 1, i), vcoord[i]),
-                             (bu(k + 1, i), vcoord[i] + 0.05),
-                             (bu(k, i), vcoord[i] + 0.05)))
+                u0, u1 = bpair(k, i)
+                f_uv.append(((u0, vcoord[i]), (u1, vcoord[i]),
+                             (u1, vcoord[i] + 0.05),
+                             (u0, vcoord[i] + 0.05)))
                 f_uv4.append((a_ring(i, k, c4) if isl is not None
                               else ATLAS_DUMP,
                               a_ring(i, k + 1, c4) if isl is not None
