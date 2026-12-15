@@ -184,8 +184,8 @@ class ARANTOOLS_PG_Kimodo(PropertyGroup):
                     "sentence separated by spaces (e.g. '3 4 2')")
     num_samples: IntProperty(
         name="Variations", default=1, min=1, max=8,
-        description="How many different takes to generate. Each one becomes its own "
-                    "action; the first is put on the rig")
+        description="How many different takes to generate. The first goes into the "
+                    "rig's current action, the others become their own actions")
     seed: IntProperty(
         name="Seed", default=-1, min=-1,
         description="Same seed + same prompt = same motion. -1 = random every time")
@@ -205,7 +205,7 @@ class ARANTOOLS_PG_Kimodo(PropertyGroup):
         description="Keep the hips over the same spot (no travel on X/Y)")
     fit_timeline: BoolProperty(
         name="Fit Timeline", default=True,
-        description="Set the scene frame range to the new animation")
+        description="Make the scene's frame range long enough for the new motion")
     keep_source: BoolProperty(
         name="Keep Kimodo Skeleton", default=False,
         description="Keep the imported SOMA skeleton (hidden) to compare with the rig")
@@ -477,17 +477,23 @@ def _new_fcurve(ob, action, path, index, group):
 
 
 def _write_curve(fc, frames, values):
+    """Replace the keys of `fc` inside [first, last frame] with the new
+    ones; keys outside that range are kept (writing into the artist's
+    own action)."""
     kp = fc.keyframe_points
+    lo, hi = frames[0] - 0.5, frames[-1] + 0.5
+    for k in reversed(list(kp)):
+        if lo <= k.co.x <= hi:
+            kp.remove(k, fast=True)
+    start = len(kp)
     kp.add(len(frames))
-    co = [0.0] * (2 * len(frames))
-    co[0::2] = frames
-    co[1::2] = values
-    kp.foreach_set("co", co)
-    kp.foreach_set("interpolation", [2] * len(frames))  # LINEAR (dense keys)
+    for k, f, v in zip(list(kp)[start:], frames, values):
+        k.co = (f, v)
+        k.interpolation = 'LINEAR'  # dense keys
     fc.update()
 
 
-def _bake(context, tgt, pairs, frame_start, frame_end, action_name):
+def _bake(context, tgt, pairs, frame_start, frame_end, action_name, into=None):
     """Visual-bake the constrained controls into a new action."""
     scene = context.scene
     names = [p[1] for p in pairs]
@@ -528,9 +534,20 @@ def _bake(context, tgt, pairs, frame_start, frame_end, action_name):
             if c:
                 pb.constraints.remove(c)
 
-    action = bpy.data.actions.new(action_name)
-    action.use_fake_user = True
-    _assign_action(tgt, action)
+    if into is not None:  # the rig's current action (slot kept)
+        action, slot = into
+        tgt.animation_data.action = action
+        if slot is not None and hasattr(tgt.animation_data, "action_slot"):
+            try:
+                tgt.animation_data.action_slot = slot
+            except Exception:
+                pass
+        if hasattr(tgt.animation_data, "action_slot") and tgt.animation_data.action_slot is None:
+            _assign_action(tgt, action)
+    else:
+        action = bpy.data.actions.new(action_name)
+        action.use_fake_user = True
+        _assign_action(tgt, action)
     for pb in order:
         data = samples[pb.name]
         base = f'pose.bones["{bpy.utils.escape_identifier(pb.name)}"]'
@@ -555,7 +572,8 @@ def _bake(context, tgt, pairs, frame_start, frame_end, action_name):
     return action
 
 
-def retarget_bvh(context, filepath, tgt, action_name, in_place=False, keep_source=False):
+def retarget_bvh(context, filepath, tgt, action_name, in_place=False, keep_source=False,
+                 into_current=True):
     """Import one Kimodo (SOMA) BVH and bake it onto the ARP rig `tgt`.
     Returns (action, info string)."""
     if not is_arp_rig(tgt):
@@ -631,9 +649,11 @@ def retarget_bvh(context, filepath, tgt, action_name, in_place=False, keep_sourc
         # --- clean rig state ----------------------------------------------
         ad = tgt.animation_data or tgt.animation_data_create()
         old = ad.action
+        old_slot = getattr(ad, "action_slot", None)
         if old is not None:
             old.use_fake_user = True
         _assign_action(tgt, None)
+        into = (old, old_slot) if (into_current and old is not None) else None
         for tr in ad.nla_tracks:
             if not tr.mute:
                 tr.mute = True
@@ -665,7 +685,7 @@ def retarget_bvh(context, filepath, tgt, action_name, in_place=False, keep_sourc
                     c.use_x = c.use_y = False
                     c.use_offset = False
 
-        action = _bake(context, tgt, pairs, f0, f1, action_name)
+        action = _bake(context, tgt, pairs, f0, f1, action_name, into=into)
         info = (f"{len(pairs)} controls, frames {f0}-{f1}, scale {k:.3f}")
         return action, info
     finally:
@@ -828,12 +848,13 @@ class ARANTOOLS_OT_KimodoGenerate(Operator):
         _redraw()
 
 
-def _fit_timeline(context, action, on):
+def _fit_timeline(context, action, on, f1=None):
+    """Make the timeline long enough for the new motion (never shorter)."""
     if on and action is not None:
-        f0, f1 = action.frame_range
-        context.scene.frame_start = int(f0)
-        context.scene.frame_end = int(f1)
-        context.scene.frame_set(int(f0))
+        end = int(f1 if f1 is not None else action.frame_range[1])
+        if context.scene.frame_end < end:
+            context.scene.frame_end = end
+        context.scene.frame_set(context.scene.frame_start)
 
 
 def apply_result(context, job):
@@ -847,22 +868,33 @@ def apply_result(context, job):
         return False, "no rig or no motion returned"
     folder = os.path.join(tempfile.gettempdir(), "arantools_kimodo")
     os.makedirs(folder, exist_ok=True)
-    first, info = None, ""
+    first, info, slot = None, "", None
     try:
         for i, text in enumerate(bvhs):
             name = _action_name(st.prompt, i, len(bvhs))
             path = os.path.join(folder, f"{name}_{int(time.time())}.bvh")
             with open(path, "w", encoding="utf-8", newline="\n") as fh:
                 fh.write(text)
+            # take 1 goes into the rig's current action; extra takes
+            # become their own actions to pick from
             act, info = retarget_bvh(context, path, tgt, name,
-                                     in_place=st.in_place, keep_source=st.keep_source)
-            first = first or act
+                                     in_place=st.in_place, keep_source=st.keep_source,
+                                     into_current=(i == 0))
+            if first is None:
+                first = act
+                slot = getattr(tgt.animation_data, "action_slot", None)
     except Exception as exc:
         return False, str(exc)
-    _assign_action(tgt, first)
+    tgt.animation_data.action = first
+    if slot is not None and hasattr(tgt.animation_data, "action_slot"):
+        try:
+            tgt.animation_data.action_slot = slot
+        except Exception:
+            pass
     _fit_timeline(context, first, st.fit_timeline)
-    msg = (f"Done in {res.get('seconds', 0):.0f} s: {first.name}"
-           + (f" (+{len(bvhs) - 1} more)" if len(bvhs) > 1 else "") + f". {info}")
+    msg = (f"Done in {res.get('seconds', 0):.0f} s, in {first.name}"
+           + (f" (other takes: {len(bvhs) - 1} new actions)" if len(bvhs) > 1 else "")
+           + f". {info}")
     return True, msg
 
 
@@ -889,9 +921,8 @@ class ARANTOOLS_OT_KimodoRetargetFile(Operator, ImportHelper):
         except Exception as exc:
             self.report({'ERROR'}, str(exc))
             return {'CANCELLED'}
-        _assign_action(tgt, act)
         _fit_timeline(context, act, st.fit_timeline)
-        _state["status"] = f"Retargeted {act.name}. {info}"
+        _state["status"] = f"Retargeted into {act.name}. {info}"
         self.report({'INFO'}, _state["status"])
         return {'FINISHED'}
 
