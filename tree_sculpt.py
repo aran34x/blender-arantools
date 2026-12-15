@@ -24,12 +24,16 @@ import bpy
 import numpy as np
 from bpy.types import Operator
 
+from mathutils import Vector
+from mathutils.bvhtree import BVHTree
+
 from . import tree_wood_gen as _gen
 
 SCULPT_OF_KEY = "arantools_sculpt_of"       # OBJECT prop on the sculpt
 BAKED_SIG_KEY = "arantools_sculpt_baked_sig"   # tree prop: wood sig at bake
 WOOD_SIG_KEY = "arantools_wood_sig"            # wood MESH prop (write_mesh)
 NODE_TAG = "arantools_sculpt_normal"
+CONFORM_V_KEY = "arantools_sculpt_conform_v"  # tree prop: bumped per bake
 MAX_POLYS = 6_000_000
 
 
@@ -123,24 +127,8 @@ def _ctx_tree(context):
 # Start Sculpt
 # ============================================================================
 
-def make_sculpt(context, tree, props):
-    """Build (or replace) <Tree>_Sculpt from the current Wood.
-    Returns (object, message) or (None, error)."""
-    to = _tree_object()
-    wood = to.wood_of(tree)
-    if wood is None or not len(wood.data.polygons):
-        return None, "Make the tree first (no Wood)."
-    voxel = _trunk_radius(tree, props) * props.sculpt_detail
-    src = _wood_without_twigs(wood)
-    if not len(src.polygons):
-        bpy.data.meshes.remove(src)
-        return None, "The Wood has no trunk / branch faces."
-    est = _area(src) / (voxel * voxel)
-    if est > MAX_POLYS:
-        bpy.data.meshes.remove(src)
-        return None, (f"About {est / 1e6:.0f} M polygons: raise Sculpt "
-                      "Detail (bigger voxels).")
-    # Voxel remesh through a modifier (no operator context needed).
+def _voxel_copy(context, src, voxel):
+    """Voxel remesh through a modifier (no operator context needed)."""
     tmp = bpy.data.objects.new("_arantools_sculpt_tmp", src)
     context.scene.collection.objects.link(tmp)
     try:
@@ -151,11 +139,69 @@ def make_sculpt(context, tree, props):
         m.use_smooth_shade = True
         dg = context.evaluated_depsgraph_get()
         dg.update()
-        new = bpy.data.meshes.new_from_object(tmp.evaluated_get(dg),
-                                              depsgraph=dg)
+        return bpy.data.meshes.new_from_object(tmp.evaluated_get(dg),
+                                               depsgraph=dg)
     finally:
         bpy.data.objects.remove(tmp)
         bpy.data.meshes.remove(src)
+
+
+def _add_multires(context, obj, levels):
+    """Multires, Catmull-Clark subdivided `levels` times, everything set
+    to that level (the bake reads the render level)."""
+    m = obj.modifiers.new("Multires", 'MULTIRES')
+    with context.temp_override(object=obj, active_object=obj,
+                               selected_objects=[obj],
+                               selected_editable_objects=[obj]):
+        for _ in range(levels):
+            bpy.ops.object.multires_subdivide(modifier=m.name,
+                                              mode='CATMULL_CLARK')
+    m.levels = m.sculpt_levels = m.render_levels = levels
+    return m
+
+
+def make_sculpt(context, tree, props):
+    """Build (or replace) <Tree>_Sculpt from the current Wood.
+    Returns (object, message) or (None, error).
+
+    MULTIRES (default): the Wood itself (no twigs) + a Multires modifier,
+    Catmull-Clark subdivided. Every branch is kept however thin, and the
+    unsculpted surface is the smooth version of the wood, which matches
+    the wood's smooth shading → an untouched sculpt bakes flat.
+    VOXEL: even detail everywhere, but voxels bigger than a branch lose
+    it, and the copy keeps the wood's flat facets (they bake in as
+    stripes)."""
+    to = _tree_object()
+    wood = to.wood_of(tree)
+    if wood is None or not len(wood.data.polygons):
+        return None, "Make the tree first (no Wood)."
+    src = _wood_without_twigs(wood)
+    if not len(src.polygons):
+        bpy.data.meshes.remove(src)
+        return None, "The Wood has no trunk / branch faces."
+    # The sculpt must shade like the plain smooth surface (the bake's low
+    # mesh uses its own normals; a copy with the wood's custom normals
+    # would bake their difference in).
+    ca = src.attributes.get("custom_normal")
+    if ca is not None:
+        src.attributes.remove(ca)
+    multires = props.sculpt_method == 'MULTIRES'
+    if multires:
+        levels = int(props.sculpt_levels)
+        est = len(src.polygons) * 4 ** levels
+        if est > MAX_POLYS:
+            bpy.data.meshes.remove(src)
+            return None, (f"About {est / 1e6:.0f} M polygons: lower "
+                          "Subdivisions.")
+        new = src
+    else:
+        voxel = _trunk_radius(tree, props) * props.sculpt_detail
+        est = _area(src) / (voxel * voxel)
+        if est > MAX_POLYS:
+            bpy.data.meshes.remove(src)
+            return None, (f"About {est / 1e6:.0f} M polygons: raise Sculpt "
+                          "Detail (bigger voxels).")
+        new = _voxel_copy(context, src, voxel)
     name = f"{tree.name}_Sculpt"
     old = sculpt_of(tree) or getattr(tree, "arantools_tree_sculpt", None)
     if old is not None:
@@ -164,6 +210,7 @@ def make_sculpt(context, tree, props):
         if old_me is not None and old_me.users == 0:
             bpy.data.meshes.remove(old_me)
     new.name = name
+    new.shade_smooth()
     obj = bpy.data.objects.new(name, new)
     for c in wood.users_collection:
         c.objects.link(obj)
@@ -173,6 +220,10 @@ def make_sculpt(context, tree, props):
     obj.hide_render = True
     obj[SCULPT_OF_KEY] = tree
     tree.arantools_tree_sculpt = obj
+    if multires:
+        _add_multires(context, obj, levels)
+        return obj, (f"Sculpt copy: {len(new.polygons):,} base faces, "
+                     f"Multires level {levels} (~{est:,} faces).")
     return obj, f"Sculpt copy: {len(new.polygons):,} faces."
 
 
@@ -215,6 +266,210 @@ normal map on UVMap4. Replaces an existing sculpt"""
             pass
         self.report({'INFO'}, msg)
         return {'FINISHED'}
+
+
+# ============================================================================
+# Conform: the Wood takes the sculpt's shape (before the bake)
+# ============================================================================
+
+# key → (conformed vertex coords, corner normals, faces-mesh snapshot or
+# None). Rebuilds that give the same raw wood reuse it (no ray casts).
+_CONFORM_CACHE = {}
+
+
+def _np(coll, attr, n, width, dtype=np.float64):
+    a = np.empty(n * width, dtype=dtype)
+    coll.foreach_get(attr, a)
+    return a.reshape(-1, width) if width > 1 else a
+
+
+def _wood_mask(me):
+    """Vertices of trunk / branch faces (material 0): twigs never move."""
+    nf = len(me.polygons)
+    mi = _np(me.polygons, "material_index", nf, 1, np.int32)
+    lt = _np(me.polygons, "loop_total", nf, 1, np.int32)
+    lv = _np(me.loops, "vertex_index", len(me.loops), 1, np.int32)
+    on = np.zeros(len(me.vertices), dtype=bool)
+    on[lv[np.repeat(mi == 0, lt)]] = True
+    return on
+
+
+def _face_normals(co, me):
+    """Area normals per face (numpy, fan from each face's first corner)."""
+    nf = len(me.polygons)
+    ls = _np(me.polygons, "loop_start", nf, 1, np.int32)
+    lt = _np(me.polygons, "loop_total", nf, 1, np.int32)
+    lv = _np(me.loops, "vertex_index", len(me.loops), 1, np.int32)
+    fn = np.zeros((nf, 3))
+    p0 = co[lv[ls]]
+    for k in range(1, int(lt.max()) - 1):
+        ok = lt > k + 1
+        a = co[lv[ls[ok] + k]] - p0[ok]
+        b = co[lv[ls[ok] + k + 1]] - p0[ok]
+        fn[ok] += np.cross(a, b)
+    return fn, lv, ls, lt
+
+
+def _conform_offsets(wood, sculpt, me, co, nrm, mask, rad, d):
+    """Per vertex: the move onto the sculpt surface along its normal
+    (outward up to d (≤ 3 r), inward ≤ 0.8 r so a ray can't cross a
+    branch). 0 where nothing fits."""
+    dg = bpy.context.evaluated_depsgraph_get()
+    bvh = BVHTree.FromObject(sculpt, dg)
+    m = sculpt.matrix_world.inverted() @ wood.matrix_world
+    m3 = m.to_3x3()
+    back = m.inverted()
+    off = np.zeros_like(co)
+    for i in np.nonzero(mask)[0]:
+        p = m @ Vector(co[i])
+        n = (m3 @ Vector(nrm[i])).normalized()
+        r = float(rad[i]) if rad is not None else d
+        best = None
+        for sgn, lim in ((1.0, min(d, max(3.0 * r, d * 0.05))),
+                         (-1.0, max(0.8 * r, 1e-5))):
+            hit, hn, _fi, dist = bvh.ray_cast(p, n * sgn, lim)
+            # Only surfaces facing the same way as the wood (else it's
+            # another branch / the far side of this one).
+            if hit is not None and hn.dot(n) > 0.3 and (
+                    best is None or dist < best[1]):
+                best = (hit, dist)
+        if best is not None:
+            off[i] = np.array(back @ best[0]) - co[i]
+    return off
+
+
+def _unfold(co, off, me, mask, passes=6):
+    """Scale moves back where a face would flip or collapse (its normal
+    turns > ~70° or its area drops under 15 %): no fold-overs."""
+    fn0, lv, ls, lt = _face_normals(co, me)
+    a0 = np.linalg.norm(fn0, axis=1)
+    t = np.ones(len(co))
+    t[~mask] = 0.0
+    face_of = np.repeat(np.arange(len(lt)), lt)
+    for _ in range(passes):
+        fn1 = _face_normals(co + off * t[:, None], me)[0]
+        a1 = np.linalg.norm(fn1, axis=1)
+        cos = (fn0 * fn1).sum(1) / np.maximum(a0 * a1, 1e-20)
+        bad = (cos < 0.35) | (a1 < 0.15 * a0)
+        if not bad.any():
+            break
+        bv = np.unique(lv[np.isin(face_of, np.nonzero(bad)[0])])
+        t[bv] *= 0.5
+    return t
+
+
+def _simplify(me, angle):
+    """Merge near-flat trunk / branch faces (Limited Dissolve: never
+    across UV islands, materials or sharp edges, so the encoding and the
+    sculpt atlas stay intact), then triangulate what isn't a quad. Faces
+    are only merged, never moved: it can't fold."""
+    bm = bmesh.new()
+    bm.from_mesh(me)
+    keep = [f for f in bm.faces if f.material_index == 0]
+    edges = list({e for f in keep for e in f.edges
+                  if all(lf.material_index == 0 for lf in e.link_faces)})
+    verts = list({v for e in edges for v in e.verts
+                  if all(lf.material_index == 0 for lf in v.link_faces)})
+    bmesh.ops.dissolve_limit(bm, angle_limit=angle, verts=verts, edges=edges,
+                             delimit={'UV', 'MATERIAL', 'SHARP'})
+    ngons = [f for f in bm.faces if len(f.verts) > 4]
+    if ngons:
+        bmesh.ops.triangulate(bm, faces=ngons, quad_method='BEAUTY',
+                              ngon_method='BEAUTY')
+    bm.to_mesh(me)
+    bm.free()
+
+
+def conform_wood(tree, props, wood=None, force=False):
+    """Move the Wood's trunk / branch vertices onto the sculpt's surface,
+    guard against folds, optionally simplify, and keep the encoding valid.
+    Runs on every full build once the sculpt was baked (reprojected) at
+    least once, or with force (the bake). Returns the number of moved
+    vertices, or 0."""
+    s = sculpt_of(tree)
+    wood = wood or _tree_object().wood_of(tree)
+    if (s is None or wood is None or not props.sculpt_conform
+            or not (force or tree.get(BAKED_SIG_KEY) is not None)):
+        return 0
+    me = wood.data
+    n = len(me.vertices)
+    if not n or not len(me.polygons):
+        return 0
+    co = _np(me.vertices, "co", n, 3)
+    key = (tree.name, s.name, int(tree.get(CONFORM_V_KEY, 0)),
+           hash(co.tobytes()), round(props.sculpt_ray, 5),
+           round(props.sculpt_simplify, 5))
+    hit = _CONFORM_CACHE.get(key)
+    if hit is not None:
+        if _apply_snapshot(me, hit):
+            return hit[1]
+        del _CONFORM_CACHE[key]
+    mask = _wood_mask(me)
+    nrm = _np(me.vertices, "normal", n, 3)
+    ra = me.attributes.get("radius")
+    rad = _np(ra.data, "value", n, 1, np.float32) \
+        if ra is not None and ra.domain == 'POINT' else None
+    d = _trunk_radius(tree, props) * props.sculpt_ray
+    off = _conform_offsets(wood, s, me, co, nrm, mask, rad, d)
+    t = _unfold(co, off, me, mask)
+    new = co + off * t[:, None]
+    moved = int((np.abs(off * t[:, None]).sum(1) > 1e-7).sum())
+
+    # Normals: keep the wood's custom normals (weld blending) and turn
+    # them by how much the shape turned at each vertex.
+    custom = me.has_custom_normals
+    if custom:
+        cn = _np(me.corner_normals, "vector", len(me.loops), 3)
+    me.vertices.foreach_set("co", new.ravel())
+    me.update()
+    if custom:
+        nrm1 = _np(me.vertices, "normal", n, 3)
+        lv = _np(me.loops, "vertex_index", len(me.loops), 1, np.int32)
+        cn = cn + (nrm1 - nrm)[lv]
+        cn /= np.maximum(np.linalg.norm(cn, axis=1), 1e-12)[:, None]
+        me.normals_split_custom_set(cn.tolist())
+    if props.sculpt_simplify > 0:
+        _simplify(me, props.sculpt_simplify)
+    _restamp_max_z(me)
+    me.update()
+    wood.update_tag()
+    if len(_CONFORM_CACHE) > 8:
+        clear_conform_cache()
+    snap = me.copy()
+    snap.name = "_arantools_conform_cache"
+    _CONFORM_CACHE[key] = (snap.name, moved)
+    return moved
+
+
+def clear_conform_cache():
+    for name, _m in _CONFORM_CACHE.values():
+        snap = bpy.data.meshes.get(name)
+        if snap is not None and snap.users == 0:
+            bpy.data.meshes.remove(snap)
+    _CONFORM_CACHE.clear()
+
+
+def _apply_snapshot(me, entry):
+    snap = bpy.data.meshes.get(entry[0])
+    if snap is None:
+        return False
+    bm = bmesh.new()
+    bm.from_mesh(snap)
+    bm.to_mesh(me)
+    bm.free()
+    me.update()
+    return True
+
+
+def _restamp_max_z(me):
+    """UVMap2.V = the mesh's max Z (the validator's rule) after moving."""
+    lay = me.uv_layers.get("UVMap2")
+    if lay is None or not len(me.vertices):
+        return
+    z = _np(me.vertices, "co", len(me.vertices), 3)[:, 2].max()
+    uv = _np(lay.uv, "vector", len(me.loops), 2, np.float32)
+    uv[:, 1] = z
+    lay.uv.foreach_set("vector", uv.ravel())
 
 
 # ============================================================================
@@ -277,6 +532,7 @@ def _wire_material(tree, img, directx):
     uv.uv_map = _gen.SCULPT_UV
     tex = node('ShaderNodeTexImage', -900)
     tex.image = img
+    img.colorspace_settings.name = 'Non-Color'
     tex.label = "Sculpt Normal (UVMap4)"
     nm = node('ShaderNodeNormalMap', -250)
     nm.space = 'TANGENT'
@@ -336,8 +592,16 @@ def bake(context, tree, props):
     if wood.data.uv_layers.get(_gen.SCULPT_UV) is None:
         return False, "The Wood has no UVMap4: click Recalculate."
     _object_mode(context)
+    # Reproject = 1. the Wood rebuilt raw and its vertices moved onto the
+    # sculpt (silhouette), fold-guarded and simplified; 2. the normal map
+    # bakes only what that low mesh can't hold.
+    tree[CONFORM_V_KEY] = int(tree.get(CONFORM_V_KEY, 0)) + 1
+    to.rebuild_tree(tree, props)
+    moved = conform_wood(tree, props, wood, force=True)
     res = int(props.sculpt_res)
     img, _new = _bk._get_or_create_image(image_name(tree), res)
+    # Data, not colour: an sRGB normal map shades wrong in the viewport.
+    img.colorspace_settings.name = 'Non-Color'
     _bk._fill_image(img, (0.5, 0.5, 1.0, 1.0))
 
     # Temp low: copy of the wood with a bake-only material (the artist's
@@ -372,6 +636,15 @@ def bake(context, tree, props):
         "cage_obj": bk.cage_object,
     }
     vis = (sculpt.hide_get(), sculpt.hide_viewport, sculpt.hide_select)
+    # The high's own shading counts in a selected-to-active normal bake: a
+    # bark material with a normal map (or a missing texture = magenta)
+    # would bake in. Plain material while baking.
+    s_mats = list(sculpt.data.materials)
+    s_link = [sl.link for sl in sculpt.material_slots]
+    s_objm = [sl.material if sl.link == 'OBJECT' else None
+              for sl in sculpt.material_slots]
+    sculpt.data.materials.clear()
+    sculpt.data.materials.append(mat)
     sel = [o for o in context.view_layer.objects if o.select_get()]
     act = context.view_layer.objects.active
     try:
@@ -411,6 +684,13 @@ def bake(context, tree, props):
         bpy.data.objects.remove(low)
         bpy.data.meshes.remove(me)
         bpy.data.materials.remove(mat)
+        sculpt.data.materials.clear()
+        for m_ in s_mats:
+            sculpt.data.materials.append(m_)
+        for sl, link, om in zip(sculpt.material_slots, s_link, s_objm):
+            sl.link = link
+            if link == 'OBJECT':
+                sl.material = om
         sculpt.hide_set(vis[0])
         sculpt.hide_viewport, sculpt.hide_select = vis[1], vis[2]
         _select_only(context, [o for o in sel if o.name in
@@ -424,7 +704,8 @@ def bake(context, tree, props):
     _wire_material(tree, img, props.sculpt_flip_green)
     tree[BAKED_SIG_KEY] = wood.data.get(WOOD_SIG_KEY, "")
     where = os.path.basename(path) if path else "packed in the .blend"
-    return True, f"Baked {res}×{res} normal map ({where})."
+    shape = f" {moved:,} wood vertices follow the sculpt." if moved else ""
+    return True, f"Baked {res}×{res} normal map ({where}).{shape}"
 
 
 class ARANTOOLS_OT_TreeSculptBake(Operator):
@@ -520,12 +801,22 @@ class ARANTOOLS_OT_TreeSculptRemove(Operator):
 # Panel
 # ============================================================================
 
+def _draw_method(col, props, refresh=False):
+    col.prop(props, "sculpt_method", text="")
+    sub = col.row(align=True)
+    sub.prop(props, "sculpt_levels" if props.sculpt_method == 'MULTIRES'
+             else "sculpt_detail")
+    if refresh:
+        sub.operator("arantools.tree_sculpt_start", text="",
+                     icon='FILE_REFRESH')
+
+
 def draw_sculpt(layout, tree, props):
     """The Wood tab's Sculpt block."""
     s = sculpt_of(tree)
     col = layout.column(align=True)
     if s is None:
-        col.prop(props, "sculpt_detail")
+        _draw_method(col, props)
         row = col.row()
         row.scale_y = 1.3
         row.operator("arantools.tree_sculpt_start", icon='SCULPTMODE_HLT')
@@ -537,10 +828,12 @@ def draw_sculpt(layout, tree, props):
                      text="Show Wood" if s.visible_get() else "Show Sculpt",
                      icon='HIDE_OFF')
         row.operator("arantools.tree_sculpt_remove", text="", icon='TRASH')
-        sub = col.row(align=True)
-        sub.prop(props, "sculpt_detail")
-        sub.operator("arantools.tree_sculpt_start", text="",
-                     icon='FILE_REFRESH')
+        _draw_method(col, props, refresh=True)
+    col = layout.column(align=True)
+    col.prop(props, "sculpt_conform")
+    sub = col.row()
+    sub.enabled = props.sculpt_conform
+    sub.prop(props, "sculpt_simplify")
     col = layout.column(align=True)
     col.prop(props, "sculpt_res")
     col.prop(props, "sculpt_ray")

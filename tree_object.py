@@ -481,6 +481,9 @@ def _rebuild(tree, src, props, preview):
     if preview:
         g["connect"] = False
     _gen.write_mesh(wood.data, g)
+    if not preview:
+        # After a sculpt bake the Wood keeps the sculpt's shape.
+        _sculpt.conform_wood(tree, props, wood)
     wood.update_tag()
     sync_wood_visibility(tree)
     vol = volume_of(tree)
@@ -988,7 +991,7 @@ def _signature(obj, props):
         "wood_lobe_depth", "wood_lobe_sharp", "wood_lobe_random",
         "wood_twister_strands", "wood_twister_size", "wood_twister_spread",
         "wood_twister_twist", "wood_twister_random", "wood_twister_pulse",
-        "wood_twister_sides"))
+        "wood_twister_sides", "sculpt_conform", "sculpt_simplify"))
     leaf = tuple(getattr(props, k) for k in _lg.SIGNATURE_PROPS
                  if k not in _lg.CARD_ONLY_PROPS)
     tgt = getattr(obj, "arantools_tree_leaf_target", None)
