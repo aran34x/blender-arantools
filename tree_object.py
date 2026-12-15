@@ -3008,13 +3008,27 @@ def _sel_knob_edges(create=None):
     return bm, edges, lay
 
 
+def _knob_auto(bm, e, name):
+    """What the generator makes for this knob edge when nothing is set:
+    widest radius = branch radius at the knob × Thickness × Swell; length
+    = Stub Length × that branch radius (≤ the edge)."""
+    props = bpy.context.scene.arantools_tree_branch
+    rl = bm.verts.layers.float.get("radius")
+    r = max((v[rl] for v in e.verts), default=0.0) if rl is not None \
+        else 0.0
+    r = max(r, 1e-4) * props.wood_thickness
+    if name == _gen.KNOB_SIZE_ATTR:
+        return r * max(0.3, props.wood_knob_swell)
+    return min(e.calc_length(), props.wood_knob_stub * r)
+
+
 def _knob_get(name):
-    _bm, edges, _l = _sel_knob_edges()
+    bm, edges, _l = _sel_knob_edges()
     if not edges:
-        return 1.0
-    lay = _bm.edges.layers.float.get(name)
+        return 0.0
+    lay = bm.edges.layers.float.get(name)
     v = edges[0][lay] if lay is not None else 0.0
-    return v if v > 0 else 1.0
+    return v if v > 0 else _knob_auto(bm, edges[0], name)
 
 
 def _knob_set(name, value):
@@ -3085,6 +3099,7 @@ def _skeleton_knobs(layout, tree):
                       icon='MESH_CONE')
             col.prop(wm, "arantools_knob_size")
             col.prop(wm, "arantools_knob_stub")
+            col.operator("arantools.tree_knob_auto", icon='LOOP_BACK')
         else:
             box.label(text="Select a knob edge to set its own size.",
                       icon='RESTRICT_SELECT_OFF')
@@ -3184,6 +3199,29 @@ Mode on the skeleton if needed"""
             return {'CANCELLED'}
         self.report({'INFO'}, f"{'Cleared' if self.clear else 'Marked'} "
                     f"{n} {self.kind.lower()} edge(s).")
+        return {'FINISHED'}
+
+
+class ARANTOOLS_OT_TreeKnobAuto(bpy.types.Operator):
+    """Give the selected knob(s) back their automatic radius and length
+(from Wood → Knob Shape)"""
+    bl_idname = "arantools.tree_knob_auto"
+    bl_label = "Automatic Size"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        return bool(_sel_knob_edges()[1])
+
+    def execute(self, context):
+        for name in (_gen.KNOB_SIZE_ATTR, _gen.KNOB_STUB_ATTR):
+            bm, edges, lay = _sel_knob_edges()
+            lay = bm.edges.layers.float.get(name)
+            if lay is not None:
+                for e in edges:
+                    e[lay] = 0.0
+        bmesh.update_edit_mesh(context.edit_object.data,
+                               loop_triangles=False, destructive=False)
         return {'FINISHED'}
 
 
@@ -3450,6 +3488,7 @@ def window_cards(context):
 classes = [
     ARANTOOLS_OT_TreeKnobMark,
     ARANTOOLS_OT_TreeKnobSelect,
+    ARANTOOLS_OT_TreeKnobAuto,
     ARANTOOLS_OT_TreeMake,
     ARANTOOLS_OT_TreeLeavesFromSelection,
     ARANTOOLS_OT_TreeUseAsLeaves,
@@ -3471,16 +3510,16 @@ def register():
     for cls in classes:
         bpy.utils.register_class(cls)
     bpy.types.WindowManager.arantools_knob_size = bpy.props.FloatProperty(
-        name="Knob Radius ×", description="This knob's radius, × the "
-        "branch radius at the knob (Wood → Knob Shape scales it further). "
-        "Applies to the selected knob edges",
-        min=0.05, soft_max=4.0, default=1.0,
+        name="Knob Radius", description="Radius of the selected knob(s) "
+        "at their widest, in scene units. Shows the automatic size until "
+        "you change it (Wood → Knob Shape sets the automatic one)",
+        min=0.0, soft_max=10.0, subtype='DISTANCE', unit='LENGTH',
         get=lambda self: _knob_get(_gen.KNOB_SIZE_ATTR),
         set=lambda self, v: _knob_set(_gen.KNOB_SIZE_ATTR, v))
     bpy.types.WindowManager.arantools_knob_stub = bpy.props.FloatProperty(
-        name="Stub Length ×", description="This knob's stub length, × the "
-        "Wood → Knob Shape Stub Length. Applies to the selected knob edges",
-        min=0.05, soft_max=4.0, default=1.0,
+        name="Knob Length", description="How far the selected knob(s) "
+        "stick out along their edge before the cut, in scene units",
+        min=0.0, soft_max=20.0, subtype='DISTANCE', unit='LENGTH',
         get=lambda self: _knob_get(_gen.KNOB_STUB_ATTR),
         set=lambda self, v: _knob_set(_gen.KNOB_STUB_ATTR, v))
     bpy.types.Object.arantools_tree_leaves = bpy.props.PointerProperty(

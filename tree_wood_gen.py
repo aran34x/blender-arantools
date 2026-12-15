@@ -293,8 +293,8 @@ def _read_point_attr(mesh, name, default=0.0):
 KNOB_ATTR = "arantools_knob"     # EDGE bool on the skeleton
 # Per-knob overrides (EDGE float on the skeleton, set on the Skeleton tab
 # with the knob edge selected): × the Knob Shape values. 0 = not set = 1.
-KNOB_SIZE_ATTR = "arantools_knob_size"
-KNOB_STUB_ATTR = "arantools_knob_stub"
+KNOB_SIZE_ATTR = "arantools_knob_radius_m"   # metres, 0 = automatic
+KNOB_STUB_ATTR = "arantools_knob_length_m"   # metres, 0 = automatic
 TWISTER_ATTR = "arantools_twister"   # EDGE bool: branch = braided strands
 
 
@@ -322,8 +322,8 @@ def _apply_knobs(branches, knob_edges, knob_vals=None):
                 b["vert_indices"] = vi[:keep]
                 b["knob"] = chain[k] if k > 0 or b["entry_vert_idx"] < 0 \
                     else vi[0]
-                b["knob_mul"] = (knob_vals or {}).get(
-                    frozenset((chain[k], chain[k + 1])), (1.0, 1.0))
+                b["knob_abs"] = (knob_vals or {}).get(
+                    frozenset((chain[k], chain[k + 1])), (0.0, 0.0))
                 # Marked on the branch's first edge: the branch IS the
                 # knob (a stub), not a branch: no twigs / leaves on it, no
                 # twig material.
@@ -372,7 +372,7 @@ def read_skeleton(skel_obj, root_index):
     # A knob edge = KNOB_ATTR or a seam (Mark Knob sets both: seams draw
     # red in Edit Mode; the skeleton has no faces, so they mean nothing else).
     knobs = pairs(_edge_flags(mesh, KNOB_ATTR, "use_seam"))
-    # Per-knob overrides (EDGE floats; 0 = not set = 1).
+    # Per-knob sizes (EDGE floats, metres; 0 = automatic).
     knob_vals = {}
     size, stub = (_edge_floats(mesh, KNOB_SIZE_ATTR),
                   _edge_floats(mesh, KNOB_STUB_ATTR))
@@ -382,8 +382,8 @@ def read_skeleton(skel_obj, root_index):
         stub = np.zeros(n_e) if stub is None else stub
         for i in np.nonzero((size > 0) | (stub > 0))[0].tolist():
             a, b_ = float(size[i]), float(stub[i])
-            knob_vals[frozenset(ev[i].tolist())] = (
-                a if a > 0 else 1.0, b_ if b_ > 0 else 1.0)
+            knob_vals[frozenset(ev[i].tolist())] = (max(a, 0.0),
+                                                     max(b_, 0.0))
     # Twister edges: the attribute or "sharp" (drawn cyan in Edit Mode).
     twisters = pairs(_edge_flags(mesh, TWISTER_ATTR, "use_edge_sharp")
                      | _edge_flags(mesh, "sharp_edge"))
@@ -611,18 +611,23 @@ def _relax_bends(path, lo, grow=1.0, thin=True, iters=60):
     return [(P[i], R[i], T_[i]) for i in range(n)]
 
 
-def _knob_tail(path, r_k, seg, cfg, rng, stub_mul=1.0):
+def _knob_tail(path, r_k, seg, cfg, rng, abs_r=0.0, abs_len=0.0):
     """Replace the end of a knob branch: the marked edge is shortened to
     Stub Length × radius, the branch keeps at least the knob radius (no
     taper to a point), then a collar swelling to Swell × radius over
     Knob Length × radius ends in the cut rim. Knob Random varies size
     and lengths per knob."""
     jit = 1.0 + cfg.knob_random * (rng.random() * 2 - 1)
+    jit2 = 1.0 + cfg.knob_random * (rng.random() * 2 - 1)
+    if abs_r > 0:
+        # The artist's own radius (Skeleton tab) = the widest part of the
+        # knob, so the collar swells to exactly that. No random.
+        r_k, jit = abs_r / max(0.3, cfg.knob_swell), 1.0
     r_k = max(r_k, 1e-5) * jit
     cum = _cum_len(path)
     L = cum[-1]
-    stub = max(1e-4, getattr(cfg, "knob_stub", 3.0) * stub_mul * r_k
-               * (1.0 + cfg.knob_random * (rng.random() * 2 - 1)))
+    stub = (abs_len if abs_len > 0 else
+            max(1e-4, getattr(cfg, "knob_stub", 3.0) * r_k * jit2))
     if seg > stub and L > 1e-6:
         s_cut = max(L * 0.05, L - seg + stub)
         end = _resample_at(path, cum, s_cut)
@@ -717,8 +722,9 @@ def _atlas_islands(sk, cfg):
                          * (1.0 + cfg.tw_random)) * (1.0 + cfg.tw_pulse)
         if "knob" in b:
             isl.R = max(isl.R, rad[b["knob"]] * cfg.thickness * grow
-                        * b.get("knob_mul", (1.0, 1.0))[0]
                         * (1 + cfg.knob_random) * max(1.0, cfg.knob_swell))
+            if b.get("knob_abs", (0.0, 0.0))[0] > 0:
+                isl.R = max(isl.R, b["knob_abs"][0] * grow)
         isl.n, isl.cl = 1, isl.L
         out[b["id"]] = isl
     return out
@@ -912,9 +918,8 @@ def generate(skel_obj, root_index, cfg, twigs=None):
                       "par_r": par_r, "parent_id": b["parent_id"],
                       "twister": bool(b.get("twister")),
                       "knob_r": (rad[b["knob"]] * cfg.thickness
-                                 * b.get("knob_mul", (1.0, 1.0))[0]
                                  if "knob" in b else None),
-                      "knob_stub": b.get("knob_mul", (1.0, 1.0))[1],
+                      "knob_abs": b.get("knob_abs", (0.0, 0.0)),
                       "knob_seg": ((co[b["vert_indices"][-1]]
                                     - co[b["knob"]]).length
                                    if "knob" in b else 0.0),
@@ -1097,7 +1102,7 @@ def generate(skel_obj, root_index, cfg, twigs=None):
         knob = it.get("knob_r") is not None and not is_twig
         if knob and len(path) >= 2:
             path = _knob_tail(path, it["knob_r"] * r_mul, it["knob_seg"],
-                              cfg, rng, it.get("knob_stub", 1.0))
+                              cfg, rng, *it.get("knob_abs", (0.0, 0.0)))
             cum = _cum_len(path)
 
         # Twister: enough rings to show the braid (≈16 per strand turn,

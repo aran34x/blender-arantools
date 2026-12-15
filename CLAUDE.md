@@ -208,10 +208,14 @@ r (no taper to a point), collar to `Swell` over `Knob Length` × r, then
 a rim ring (normals = branch direction, flat-shaded cut) and a fan to a
 centre at `Cut Depth` × r. Still a normal child → welded by the union.
 Per knob (Skeleton tab, Edit Mode, knob edges selected): WindowManager
-get/set props `arantools_knob_size` / `_stub` read / write EDGE floats
-`arantools_knob_size` / `arantools_knob_stub` (0 = unset = 1) on the
-selected knob edges → `b["knob_mul"]` (radius ×, stub length ×); the
-watcher signature hashes them.
+get/set props `arantools_knob_size` ("Knob Radius") / `_stub` ("Knob
+Length") read / write EDGE floats `arantools_knob_radius_m` /
+`arantools_knob_length_m` in METRES (0 = automatic) on the selected knob
+edges → `b["knob_abs"]`. Radius = the widest part (collar = it, no
+random), Length = stub before the cut. The getter shows the automatic
+value (`_knob_auto`: skeleton radius × Thickness × Swell / Stub × r) until
+set; **Automatic Size** (`arantools.tree_knob_auto`) clears them. The
+watcher signature hashes them. (A multiplier version was confusing.)
 
 **Sculpt atlas `UVMap4`** (`SCULPT_UV`, created after UVMap3 → TexCoord
 4): one island per SKELETON branch, sized from the skeleton only
