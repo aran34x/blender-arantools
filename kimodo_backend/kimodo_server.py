@@ -46,6 +46,7 @@ _state = {
     "foot_fix": False,   # motion_correction (C++) installed?
 }
 _gen_lock = threading.Lock()
+_last_used = [time.time()]  # last generate (health checks don't count)
 
 # ----------------------------------------------------------------------------
 # Progress for Blender's bar. Real numbers where there are some (the
@@ -245,6 +246,11 @@ class _Handler(BaseHTTPRequestHandler):
             self._send(404, {"ok": False, "error": "not found"})
 
     def do_POST(self):
+        if self.path.rstrip("/") == "/shutdown":
+            self._send(200, {"ok": True})
+            print("[kimodo-server] shutdown asked by Blender", flush=True)
+            threading.Timer(0.3, lambda: os._exit(0)).start()
+            return
         if self.path.rstrip("/") != "/generate":
             self._send(404, {"ok": False, "error": "not found"})
             return
@@ -265,6 +271,7 @@ class _Handler(BaseHTTPRequestHandler):
                     res = _generate(req)
                 finally:
                     _prog["phase"] = ""
+            _last_used[0] = time.time()
             res["ok"] = True
             res["seconds"] = round(time.time() - t0, 2)
             print(f"[kimodo-server] done in {res['seconds']} s", flush=True)
@@ -280,7 +287,20 @@ def main():
     ap.add_argument("--port", type=int, default=9560)
     ap.add_argument("--model", default="kimodo-soma-rp",
                     help="Kimodo model name (SOMA models only), e.g. kimodo-soma-rp")
+    ap.add_argument("--idle-hours", type=float, default=0.0,
+                    help="Quit after this many hours without a generate, to free "
+                         "the memory (0 = never)")
     args = ap.parse_args()
+
+    if args.idle_hours > 0:
+        def idle_watch():
+            while True:
+                time.sleep(60)
+                if (_state["state"] != "loading" and not _gen_lock.locked()
+                        and time.time() - _last_used[0] > args.idle_hours * 3600):
+                    print("[kimodo-server] idle, quitting to free memory", flush=True)
+                    os._exit(0)
+        threading.Thread(target=idle_watch, daemon=True).start()
 
     if os.environ.get("TEXT_ENCODER_DEVICE"):
         print(f"[kimodo-server] TEXT_ENCODER_DEVICE={os.environ['TEXT_ENCODER_DEVICE']}", flush=True)

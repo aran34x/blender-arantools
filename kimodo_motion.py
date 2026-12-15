@@ -160,6 +160,16 @@ class ARANTOOLS_PG_KimodoPrefs(PropertyGroup):
         name="Model", default="kimodo-soma-rp",
         description="Kimodo model name. SOMA models only (they export BVH): "
                     "kimodo-soma-rp (best, 700 h of mocap) or kimodo-soma-seed")
+    keep_loaded: BoolProperty(
+        name="Keep Kimodo Loaded", default=True,
+        description="Leave Kimodo running when Blender closes, so the next Blender "
+                    "connects to it at once instead of loading again for 5-10 min. "
+                    "It holds memory until you press Stop, restart the PC, or it "
+                    "has been unused for the hours below")
+    idle_hours: FloatProperty(
+        name="Unload After (hours unused)", default=4.0, min=0.0, max=72.0,
+        description="Kimodo quits by itself after this many hours without a Generate, "
+                    "to free the memory. 0 = never")
     install_drive: EnumProperty(
         name="Install On", items=lambda self, ctx: _drive_items(),
         description="The drive Kimodo is installed on (about 30 GB). It makes its "
@@ -347,16 +357,28 @@ def start_server(p):
     env["PYTHONUNBUFFERED"] = "1"
     if not p.python_exe:  # our install: its models and token are on the chosen drive
         env.update(kimodo_setup.hf_env())
-    args = [exe, _SERVER_SCRIPT, "--model", p.model or "kimodo-soma-rp"]
+    args = [exe, _SERVER_SCRIPT, "--model", p.model or "kimodo-soma-rp",
+            "--idle-hours", f"{p.idle_hours:g}"]
     if port.isdigit():
         args += ["--port", port]
     kw = {}
     if sys.platform == "win32":
-        kw["creationflags"] = subprocess.CREATE_NO_WINDOW
+        # own process group, out of Blender's job, so it can outlive Blender
+        kw["creationflags"] = (subprocess.CREATE_NO_WINDOW
+                               | subprocess.CREATE_NEW_PROCESS_GROUP
+                               | 0x01000000)  # CREATE_BREAKAWAY_FROM_JOB
+    else:
+        kw["start_new_session"] = True
     try:
         os.makedirs(kimodo_setup.install_dir(), exist_ok=True)
         log = open(kimodo_setup.server_log_path(), "w", encoding="utf-8")
-        proc = subprocess.Popen(args, env=env, stdout=log, stderr=subprocess.STDOUT, **kw)
+        try:
+            proc = subprocess.Popen(args, env=env, stdout=log, stderr=subprocess.STDOUT, **kw)
+        except OSError:
+            if sys.platform != "win32":
+                raise
+            kw["creationflags"] &= ~0x01000000  # job doesn't allow breakaway
+            proc = subprocess.Popen(args, env=env, stdout=log, stderr=subprocess.STDOUT, **kw)
     except OSError as exc:
         return f"Could not start the Kimodo server: {exc}"
     bpy.app.driver_namespace[_NS_PROC] = proc
@@ -369,13 +391,30 @@ def start_server(p):
 
 @atexit.register
 def _stop_server_at_exit():
-    # Blender closing: don't leave the model sitting in GPU memory
+    # Blender closing: stop Kimodo only if it shouldn't stay loaded
     try:
+        p = prefs()
+        if p is not None and p.keep_loaded:
+            return
         proc = bpy.app.driver_namespace.get(_NS_PROC)
         if proc is not None and proc.poll() is None:
             proc.terminate()
     except Exception:
         pass
+
+
+def _server_up():
+    h = _state["health"]
+    return bool(h and h.get("state") in ("ready", "loading"))
+
+
+def _startup_check():
+    """Blender just started: is a Kimodo from a previous session still up?"""
+    p = prefs()
+    if p is not None and python_exe(p):
+        _check_health_async(p.server_url)
+        bpy.app.timers.register(lambda: (_redraw(), None)[1], first_interval=3.0)
+    return None
 
 
 # ============================================================================
@@ -746,18 +785,24 @@ def _clean_line(text):
     return t + "." if t else ""
 
 
-def prompt_and_duration(st):
-    """The lines as Kimodo's prompt ('A. B. C.') and durations ('5' or '5 3 2')."""
-    lines = [(_clean_line(st.prompt), None)]
-    lines += [(_clean_line(l.text), l.seconds) for l in st.more_lines]
-    lines = [(t, sec) for t, sec in lines if t]
+def timeline_seconds(scene):
+    """Length of the scene's frame range in real seconds."""
+    fps = scene.render.fps / (scene.render.fps_base or 1.0)
+    frames = scene.frame_end - scene.frame_start + 1
+    return max(0.5, frames / fps), frames, fps
+
+
+def prompt_and_duration(st, scene=None):
+    """The lines as Kimodo's prompt ('A. B. C.') and durations: the
+    timeline's length in seconds, shared evenly by the lines."""
+    scene = scene or bpy.context.scene
+    lines = [_clean_line(st.prompt)] + [_clean_line(l.text) for l in st.more_lines]
+    lines = [t for t in lines if t]
     if not lines:
         return "", ""
-    first = st.duration.strip().split()[0] if st.duration.strip() else "5"
-    if len(lines) == 1:
-        return lines[0][0], first
-    secs = [first if sec is None else f"{sec:g}" for _t, sec in lines]
-    return " ".join(t for t, _s in lines), " ".join(secs)
+    total = timeline_seconds(scene)[0]
+    each = total / len(lines)
+    return " ".join(lines), " ".join(f"{each:.3f}" for _t in lines)
 
 
 class ARANTOOLS_OT_KimodoLineAdd(Operator):
@@ -796,7 +841,7 @@ class ARANTOOLS_OT_KimodoGenerate(Operator):
     def invoke(self, context, event):
         st = context.scene.arantools_kimodo
         p = prefs(context)
-        prompt, duration = prompt_and_duration(st)
+        prompt, duration = prompt_and_duration(st, context.scene)
         if not prompt:
             self.report({'ERROR'}, "Type a prompt first")
             return {'CANCELLED'}
@@ -937,7 +982,8 @@ def apply_result(context, job):
     first, info, slot = None, "", None
     try:
         for i, text in enumerate(bvhs):
-            name = _action_name(prompt_and_duration(st)[0] or st.prompt, i, len(bvhs))
+            name = _action_name(prompt_and_duration(st, context.scene)[0] or st.prompt,
+                                i, len(bvhs))
             path = os.path.join(folder, f"{name}_{int(time.time())}.bvh")
             with open(path, "w", encoding="utf-8", newline="\n") as fh:
                 fh.write(text)
@@ -1055,12 +1101,16 @@ class ARANTOOLS_OT_KimodoStopServer(Operator):
 
     @classmethod
     def poll(cls, context):
-        proc = bpy.app.driver_namespace.get(_NS_PROC)
-        return proc is not None and proc.poll() is None
+        return server_running() or _server_up()
 
     def execute(self, context):
+        try:  # also stops one left running by an earlier Blender
+            _http_json(prefs(context).server_url.rstrip("/") + "/shutdown", {}, timeout=3.0)
+        except Exception:
+            pass
         proc = bpy.app.driver_namespace.get(_NS_PROC)
-        proc.terminate()
+        if proc is not None and proc.poll() is None:
+            proc.terminate()
         bpy.app.driver_namespace.pop(_NS_PROC, None)
         _state["health"] = None
         _state["health_err"] = "stopped"
@@ -1089,6 +1139,8 @@ def draw_prefs(layout, p):
     col.prop(p, "server_url")
     col.prop(p, "model")
     col.prop(p, "text_encoder")
+    col.prop(p, "keep_loaded")
+    col.prop(p, "idle_hours")
 
 
 def _progress(layout, factor, text):
@@ -1188,7 +1240,7 @@ def _server_line(layout, p):
         row.label(text="Kimodo: loading (5-10 min after opening Blender)", icon='TIME')
     else:
         row.label(text="Kimodo: off (Generate starts it)", icon='RADIOBUT_OFF')
-    if server_running():
+    if server_running() or _server_up():
         row.operator(ARANTOOLS_OT_KimodoStopServer.bl_idname, text="", icon='PAUSE')
     else:
         row.operator(ARANTOOLS_OT_KimodoStartServer.bl_idname, text="", icon='PLAY')
@@ -1216,19 +1268,28 @@ def draw_inline(layout, context):
 
     # Blender has no multi-line text box: one box per line instead. Each line
     # is one part of the motion, played in order, with its own length.
+    # A text box can't wrap either, so a long line is also shown in full
+    # (wrapped) under its box.
+    region = context.region
+    chars = 40
+    if region is not None:
+        chars = max(20, int(region.width / (7.0 * context.preferences.system.ui_scale)) - 4)
     col = layout.column(align=True)
-    row = col.row(align=True)
-    row.prop(st, "prompt", text="")
-    sub = row.row(align=True)
-    sub.ui_units_x = 3.5
-    sub.prop(st, "duration", text="")
+    col.prop(st, "prompt", text="")
+    if len(st.prompt) > chars - 6:
+        _wrap(col.box(), st.prompt, width=chars)
     for i, line in enumerate(st.more_lines):
         row = col.row(align=True)
         row.prop(line, "text", text="")
-        sub = row.row(align=True)
-        sub.ui_units_x = 3.5
-        sub.prop(line, "seconds", text="")
         row.operator(ARANTOOLS_OT_KimodoLineRemove.bl_idname, text="", icon='X').index = i
+        if len(line.text) > chars - 6:
+            _wrap(col.box(), line.text, width=chars)
+    secs, frames, fps = timeline_seconds(context.scene)
+    n = 1 + sum(1 for l in st.more_lines if l.text.strip())
+    txt = f"Length: {secs:.1f} s ({frames} frames at {fps:g} fps, from the timeline)"
+    if n > 1:
+        txt = f"Length: {secs:.1f} s, {secs / n:.1f} s per line (from the timeline)"
+    layout.label(text=txt, icon='TIME')
     row = layout.row(align=True)
     row.operator(ARANTOOLS_OT_KimodoLineAdd.bl_idname, text="Add Line", icon='ADD')
     row.prop(st, "num_samples")
@@ -1241,9 +1302,6 @@ def draw_inline(layout, context):
     sub.active = not (h and h.get("state") == "ready" and not h.get("foot_fix", True))
     sub.prop(st, "postprocess", toggle=True)
     row.prop(st, "in_place", toggle=True)
-    row = layout.row(align=True)
-    row.prop(st, "fit_timeline", toggle=True)
-    row.prop(st, "keep_source", toggle=True, text="Keep Skeleton")
 
     job = _state["job"]
     if job is not None:
@@ -1271,6 +1329,11 @@ def draw_inline(layout, context):
         box = adv.box()
         box.operator(ARANTOOLS_OT_KimodoRetargetFile.bl_idname, icon='IMPORT',
                      text="Retarget a Kimodo BVH...")
+        box.prop(st, "keep_source")
+        box.prop(p, "keep_loaded")
+        sub = box.row()
+        sub.active = p.keep_loaded
+        sub.prop(p, "idle_hours")
         box.prop(p, "text_encoder")
         box.label(text="Installed in " + kimodo_setup.install_dir(), icon='FILE_FOLDER')
         box.prop(p, "python_exe", text="Python")
@@ -1303,6 +1366,7 @@ def register():
     for c in classes:
         bpy.utils.register_class(c)
     bpy.types.Scene.arantools_kimodo = PointerProperty(type=ARANTOOLS_PG_Kimodo)
+    bpy.app.timers.register(_startup_check, first_interval=2.0)
     # not saved in the .blend: the installer writes it to Hugging Face's own token file
     bpy.types.WindowManager.arantools_kimodo_token = StringProperty(
         name="Hugging Face Token", subtype='PASSWORD', options={'SKIP_SAVE'},
