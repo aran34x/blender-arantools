@@ -41,6 +41,7 @@ _state = {
     "model_name": "",
     "fps": 30.0,
     "device": "cpu",
+    "foot_fix": False,   # motion_correction (C++) installed?
 }
 _gen_lock = threading.Lock()
 
@@ -50,6 +51,12 @@ def _load(model_name):
         import torch
         from kimodo import load_model
 
+        try:
+            import motion_correction  # noqa: F401  optional C++ module
+            _state["foot_fix"] = True
+        except ImportError:
+            print("[kimodo-server] motion_correction not installed: foot-skate "
+                  "clean-up is off", flush=True)
         device = "cuda:0" if torch.cuda.is_available() else "cpu"
         _state["device"] = device
         print(f"[kimodo-server] device: {device}", flush=True)
@@ -115,7 +122,7 @@ def _generate(req):
         num_samples=n,
         multi_prompt=True,
         num_transition_frames=int(req.get("num_transition_frames", 5)),
-        post_processing=bool(req.get("postprocess", True)),
+        post_processing=bool(req.get("postprocess", True)) and _state["foot_fix"],
         return_numpy=True,
     )
 
@@ -157,6 +164,7 @@ class _Handler(BaseHTTPRequestHandler):
                 "fps": _state["fps"],
                 "device": _state["device"],
                 "busy": _gen_lock.locked(),
+                "foot_fix": _state["foot_fix"],
             })
         else:
             self._send(404, {"ok": False, "error": "not found"})

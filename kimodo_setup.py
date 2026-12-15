@@ -485,6 +485,7 @@ def _step_python(ctx):
     if os.path.isfile(env_python()):
         return
     ok, tail = _run([_uv_exe(), "venv", "--python", "3.10", "--seed",
+                     "--python-preference", "only-managed",  # never the PC's own Python
                      os.path.join(install_dir(), "env")], "python", env=_uv_env())
     if not ok or not os.path.isfile(env_python()):
         _fail("Could not make the Python environment. See the install log.\n" + tail[-300:])
@@ -515,9 +516,13 @@ def _step_torch(ctx):
 def _step_kimodo(ctx):
     if _py_ok("import kimodo, bvhio, huggingface_hub"):
         return
+    # Kimodo's setup.py also compiles a small C++ module (motion_correction,
+    # the optional foot-skate clean-up) with CMake + a C++ compiler, which
+    # an artist's PC doesn't have. Kimodo's own switch skips it; the server
+    # then simply runs without that clean-up.
     ok, tail = _run([_uv_exe(), "pip", "install", "--python", env_python(),
                      "https://github.com/nv-tlabs/kimodo/archive/refs/heads/main.zip"],
-                    "kimodo", env=_uv_env())
+                    "kimodo", env=dict(_uv_env(), SKIP_MOTION_CORRECTION_IN_SETUP="1"))
     if not ok or not _py_ok("import kimodo, bvhio, huggingface_hub"):
         _fail("Kimodo could not be installed. See the install log.\n" + tail[-300:])
 

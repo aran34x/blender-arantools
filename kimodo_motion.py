@@ -1122,7 +1122,10 @@ def draw_inline(layout, context):
     row.prop(st, "seed")
     row.prop(st, "diffusion_steps")
     row = layout.row(align=True)
-    row.prop(st, "postprocess", toggle=True)
+    sub = row.row(align=True)
+    h = _state["health"]
+    sub.active = not (h and h.get("state") == "ready" and not h.get("foot_fix", True))
+    sub.prop(st, "postprocess", toggle=True)
     row.prop(st, "in_place", toggle=True)
     row = layout.row(align=True)
     row.prop(st, "fit_timeline", toggle=True)
