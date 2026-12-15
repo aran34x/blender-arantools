@@ -338,8 +338,13 @@ rebuilds. Steps in `plan()`:
      switches the tab; Wood / Twigs select `wood_shown_obj`.
    - Edit Mode: only the object being edited can't be hidden. A part
      whose collection is hidden / excluded gives a warning, no error.
-   - No active object or a non-tree: the panel lists the scene's trees
-     (`_draw_tree_list`: name field + select, `arantools.tree_pick`).
+   - No active object, a non-tree, or NOTHING SELECTED in Object Mode
+     (`_nothing_selected`; Blender keeps an active object after a
+     deselect): the panel is only the scene's trees (`_draw_tree_list`:
+     name field + select, `arantools.tree_pick`) and **New Tree**
+     (`tree_make(new=True)`, ignores the active object). Exception: a
+     HIDDEN active tree part (everything hidden) keeps the tree's panel
+     and eye row; `keep_selection` re-selects it once it is shown again.
    - **One collection per tree** (`ensure_tree_collection`, end of every
      `_rebuild` and on pick): `tree["arantools_tree_collection"]`, made
      under the skeleton's collection; every part in `tree_parts` (incl.

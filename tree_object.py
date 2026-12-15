@@ -933,6 +933,13 @@ def keep_selection(context, tree, prefer=None):
         return
     if prefer is None and act is not None and tree_of(act) == tree \
             and _visible(act):
+        # Shown again after everything was hidden: it is active but not
+        # selected, and with nothing selected the panel is the tree list.
+        if not act.select_get():
+            try:
+                act.select_set(True)
+            except RuntimeError:
+                pass
         return
     cands = [prefer] + tree_part_objects(tree)
     pick = next((o for o in cands
@@ -1495,8 +1502,20 @@ Object Mode)"""
     def poll(cls, context):
         return context.mode in ('OBJECT', 'EDIT_MESH')
 
+    new: bpy.props.BoolProperty(
+        name="New", default=False, options={'SKIP_SAVE'},
+        description="Always start a new tree (ignore the active object)")
+
+    @classmethod
+    def description(cls, context, properties):
+        if properties.new:
+            return ("Start a new tree: a trunk skeleton at the 3D cursor, "
+                    "made into a tree")
+        return ("Make the active skeleton a tree (or recalculate it); with "
+                "nothing usable active, start a new tree")
+
     def execute(self, context):
-        active = active_obj(context)
+        active = None if self.new else active_obj(context)
         props = context.scene.arantools_tree_branch
         was_edit = active is not None and active.mode == 'EDIT'
         if was_edit:
@@ -2671,7 +2690,7 @@ def _draw_tree_list(layout, context):
     box = layout.box()
     box.label(text=f"Trees ({len(trees)})", icon='OUTLINER_OB_CURVES')
     if not trees:
-        box.label(text="No trees yet: Make Tree below.")
+        box.label(text="No trees yet: New Tree below.")
         return
     col = box.column(align=True)
     for t in sorted(trees, key=lambda o: o.name):
@@ -2682,23 +2701,29 @@ def _draw_tree_list(layout, context):
                      icon='RESTRICT_SELECT_OFF').tree_name = t.name
 
 
+def _nothing_selected(context, obj):
+    """Object Mode with no object selected: the panel is only the tree
+    list + New Tree, even though Blender keeps an active object. Not when
+    the active object is a hidden tree part (everything hidden): then the
+    tree's controls, with its eye row, stay so it can be shown again."""
+    if context.mode != 'OBJECT':
+        return False
+    if any(True for _o in context.view_layer.objects.selected):
+        return False
+    return obj is None or _visible(obj)
+
+
 def draw_tree_panel(layout, context):
     from . import tree_lod as _lod
     obj = active_obj(context)
     props = context.scene.arantools_tree_branch
 
-    if obj is None or obj.type != 'MESH':
+    if obj is None or obj.type != 'MESH' or _nothing_selected(context, obj):
         _draw_tree_list(layout, context)
         row = layout.row()
         row.scale_y = 1.8
-        row.operator("arantools.tree_make", text="Make Tree",
-                     icon='OUTLINER_OB_CURVES')
-        col = layout.column(align=True)
-        col.label(text="Starts a new tree with a trunk.", icon='INFO')
-        col.prop(props, "base_radius", text="Trunk Radius")
-        col.separator()
-        col.operator("arantools.tree_new_skeleton",
-                     text="New Tree Skeleton", icon='ADD')
+        row.operator("arantools.tree_make", text="New Tree",
+                     icon='ADD').new = True
         return
 
     tree = tree_of(obj)
