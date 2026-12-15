@@ -40,12 +40,14 @@ Encoding written (matches tree_uv_geonode.py exactly):
 """
 
 import math
+import random
 from itertools import chain
 
 import bmesh
 import bpy
 import numpy as np
 from mathutils import Vector
+from mathutils import noise as mnoise
 
 from . import tree_branch as _tb
 
@@ -56,6 +58,7 @@ TRUNK_COLOR = (0.0001, 0.0, 0.0, 1.0)
 BRANCH_R = 0.001
 
 WOOD_FLAG = "arantools_generated_wood"   # custom prop on the wood object
+SCULPT_UV = "UVMap4"     # sculpt normal-map atlas (first free UV layer)
 
 
 class GenSettings:
@@ -76,6 +79,11 @@ class GenSettings:
         self.connect = getattr(p, "wood_connect", True)
         self.weld_smooth = getattr(p, "wood_weld_smooth", 3)
         self.twig_mat_below = getattr(p, "wood_twig_material_below", 0.0)
+        self.noise = getattr(p, "wood_noise", 0.0)
+        self.noise_scale = getattr(p, "wood_noise_scale", 0.5)
+        self.noise_detail = getattr(p, "wood_noise_detail", 3)
+        self.noise_stretch = getattr(p, "wood_noise_stretch", 2.0)
+        self.noise_seed = getattr(p, "wood_noise_seed", 0)
         self.prune = 0.0          # fraction of trunk radius (LODs)
         for k, v in over.items():
             setattr(self, k, v)
@@ -247,6 +255,177 @@ def skeleton_segments(skel_obj, root_index, thickness=1.0):
     return out
 
 
+# ============================================================================
+# Bark noise (trunk + branches, not twigs)
+# ============================================================================
+
+def _noise_fn(cfg):
+    """f(pos, tangent) → radius multiplier, or None when Noise is 0.
+    One 3D noise field for the whole tree (seams at junctions match),
+    stretched along each branch by Stretch so the bumps run like bark."""
+    amt = float(getattr(cfg, "noise", 0.0))
+    if amt <= 0.0:
+        return None
+    scale = max(1e-4, float(cfg.noise_scale))
+    octaves = max(1, int(cfg.noise_detail))
+    k_along = 1.0 / max(1e-3, float(cfg.noise_stretch)) - 1.0
+    rnd = random.Random(int(cfg.noise_seed))
+    seed_off = Vector((rnd.uniform(-500, 500), rnd.uniform(-500, 500),
+                       rnd.uniform(-500, 500)))
+    norm = sum(0.5 ** o for o in range(octaves))
+    _n = mnoise.noise
+
+    def f(pos, tan):
+        q = pos + tan * (tan.dot(pos) * k_along)
+        q = q / scale + seed_off
+        v, amp = 0.0, 1.0
+        for _o in range(octaves):
+            v += amp * _n(q)
+            q = q * 2.0
+            amp *= 0.5
+        # ×1.6: the octave sum then spans about ±1 (Noise = peak bump).
+        return max(0.2, 1.0 + amt * 1.6 * v / norm)
+    return f
+
+
+# ============================================================================
+# Sculpt atlas (UVMap4): one non-overlapping island per skeleton branch
+# ============================================================================
+#
+# The sculpt normal map lives on UVMap4 (the first free TexCoord after the
+# encoding). Every skeleton branch gets one island: U around (in metres,
+# so the texel density is even and tapering keeps its shape), V along the
+# branch, normalised to the skeleton length. Island sizes and positions
+# come from the SKELETON only (not sides / smoothness / pruning), so every
+# LOD of the tree maps onto the same normal map. Twigs and the hidden child
+# base caps go to ATLAS_DUMP, a corner kept flat after the bake.
+
+ATLAS_DUMP = (0.002, 0.002)
+ATLAS_PAD = 0.006            # gap between islands (0..1 UV space)
+ATLAS_START = 0.012          # islands keep clear of the dump corner
+
+
+class _Island:
+    """One skeleton branch in the atlas. Metres; v runs 0..L along the
+    branch. Tall branches are cut into `n` chunks side by side (a tall
+    trunk would otherwise set the atlas scale). A face belongs to the
+    chunk its lower ring is in and may run `ov` past the chunk's top."""
+    __slots__ = ("R", "L", "n", "cl", "ov", "lo", "hi", "place")
+
+    def rect(self, c):
+        return (2 * math.pi * self.R,
+                (self.lo if c == 0 else 0.0) + self.cl
+                + (self.ov if self.n > 1 else 0.0)
+                + (self.hi if c == self.n - 1 else 0.0))
+
+    def chunk(self, v):
+        return min(self.n - 1, max(0, int(v / self.cl + 1e-6)))
+
+    def local(self, c, v):
+        return (self.lo if c == 0 else 0.0) + v - c * self.cl
+
+
+def _atlas_islands(sk, cfg):
+    """{branch id: _Island}, from the skeleton only (stable across LODs)."""
+    co, rad = sk["co"], sk["radius"]
+    grow = ((1.0 + max(0.0, cfg.flare))
+            * (1.0 + max(0.0, getattr(cfg, "noise", 0.0))))
+    out = {}
+    for b in sk["branches"]:
+        idx = list(b["vert_indices"])
+        if b["entry_vert_idx"] >= 0:
+            idx.insert(0, b["entry_vert_idx"])
+        segs = [(co[idx[i + 1]] - co[idx[i]]).length
+                for i in range(len(idx) - 1)]
+        isl = _Island()
+        isl.R = max(1e-5, max(rad[i] for i in b["vert_indices"])
+                    * cfg.thickness * grow)
+        isl.L = max(1e-5, sum(segs))
+        isl.ov = 1.1 * max(segs, default=0.0)
+        isl.lo = 2.2 * isl.R if b["entry_vert_idx"] < 0 else 0.0
+        tip_r = rad[b["vert_indices"][-1]]
+        isl.hi = 2.2 * isl.R if tip_r > 1e-5 / max(cfg.thickness, 1e-6) \
+            else 0.0
+        isl.n, isl.cl = 1, isl.L
+        out[b["id"]] = isl
+    return out
+
+
+def _atlas_layout(sk, cfg):
+    """Islands placed in the unit square → ({id: _Island}, scale). Tries
+    a few chunk heights (cutting tall branches) and keeps the layout with
+    the most texels per metre."""
+    out = _atlas_islands(sk, cfg)
+    if not out:
+        return out, 1.0
+    area = sum(2 * math.pi * i.R * i.L for i in out.values())
+    best = None
+    for f in (None, 1.0, 0.7, 0.5, 0.35, 0.25):
+        h_max = math.sqrt(area) * f if f else None
+        for isl in out.values():
+            n = 1
+            if h_max and isl.L > h_max:
+                n = min(16, int(math.ceil(isl.L / h_max)))
+            isl.n, isl.cl = n, isl.L / n
+        scale = _atlas_pack(out)
+        if best is None or scale > best[0] * 1.02:
+            best = (scale, f)
+    h_max = math.sqrt(area) * best[1] if best[1] else None
+    for isl in out.values():
+        n = 1
+        if h_max and isl.L > h_max:
+            n = min(16, int(math.ceil(isl.L / h_max)))
+        isl.n, isl.cl = n, isl.L / n
+    return out, _atlas_pack(out)
+
+
+def _atlas_pack(islands):
+    """Shelf-pack every island chunk into the unit square. Sets
+    island.place = [(cx, y0) per chunk]; returns the metres → UV scale."""
+    rects = {(i, c): isl.rect(c) for i, isl in islands.items()
+             for c in range(isl.n)}
+    if not rects:
+        return 1.0
+    order = sorted(rects, key=lambda k: (-rects[k][1], k))
+    area = sum(w * h for w, h in rects.values())
+    widest = max(w for w, h in rects.values())
+    room = 1.0 - ATLAS_START - ATLAS_PAD
+
+    def shelf(W, gap):
+        x = y = shelf_h = 0.0
+        pos = {}
+        for k in order:
+            w, h = rects[k]
+            if x > 0 and x + w > W:
+                y += shelf_h + gap
+                x = shelf_h = 0.0
+            pos[k] = (x, y)
+            x += w + gap
+            shelf_h = max(shelf_h, h)
+        return pos, y + shelf_h
+
+    best = None
+    for f in (0.5, 0.6, 0.7, 0.8, 0.9, 1.0, 1.1, 1.2, 1.35, 1.5, 1.75,
+              2.0, 2.5, 3.0):
+        W = max(widest, math.sqrt(area) * f)
+        gap = 0.0
+        for _it in range(3):      # the gap is a fraction of the final size
+            pos, H = shelf(W, gap)
+            scale = room / max(W, H)
+            gap = ATLAS_PAD / scale
+        if best is None or scale > best[0]:
+            best = (scale, pos)
+    scale, pos = best
+    for i, isl in islands.items():
+        isl.place = []
+        for c in range(isl.n):
+            x, y = pos[(i, c)]
+            w, _h = rects[(i, c)]
+            isl.place.append((ATLAS_START + (x + w * 0.5) * scale,
+                              ATLAS_START + y * scale))
+    return scale
+
+
 def generate(skel_obj, root_index, cfg, twigs=None):
     """Build the wood geometry. Returns a dict of plain lists ready for
     write_mesh(): verts, faces, point attrs and per-corner data.
@@ -282,6 +461,7 @@ def generate(skel_obj, root_index, cfg, twigs=None):
     p_t, p_id, p_depth, p_bx, p_by, p_bz, p_rad = [], [], [], [], [], [], []
     p_nrm = []
     f_uv, f_kind = [], []          # per face: list of (u,v) per corner, kind
+    f_uv4 = []                     # per face: sculpt atlas (UVMap4) corners
 
     items = []
     for b in branches:
@@ -353,10 +533,15 @@ def generate(skel_obj, root_index, cfg, twigs=None):
                       "sides": min(cfg.sides, 4), "flare": False})
         next_id += 1
 
+    n_sk_br = len(branches)
+    a_isl, a_scale = _atlas_layout(sk, cfg)
+    noise_f = _noise_fn(cfg)
+
     ranges = []        # per branch: (id, first vert, end vert, sides)
     for it in items:
         path, has_parent, cyls = it["path"], it["has_parent"], it["cyls"]
         S = it.get("sides", cfg.sides)
+        is_twig = it["id"] >= n_sk_br
         v_first = len(verts)
 
         # ── Weld: start the tube where the path leaves the parent ─────
@@ -465,15 +650,20 @@ def generate(skel_obj, root_index, cfg, twigs=None):
 
         tip_point = path[-1][1] < 1e-5
         ring_count = n - 1 if tip_point else n
+        nf = None if is_twig else noise_f
         rings = []
         for i in range(ring_count):
             pos, r, t = path[i]
             Bv = T[i].cross(N[i])
+            # The hidden base ring of a child stays inside its parent.
+            bump = nf if (nf is not None and not (i == 0 and has_parent)) \
+                else None
             ring = []
             for k in range(S):
                 ang = 2 * math.pi * k / S
                 off = N[i] * math.cos(ang) + Bv * math.sin(ang)
-                ring.append(add_vert(pos + off * r, r, t, off.copy()))
+                rr = r * bump(pos + off * r, T[i]) if bump else r
+                ring.append(add_vert(pos + off * rr, r, t, off.copy()))
             rings.append(ring)
 
         # ── Weld (SpeedTree style) ────────────────────────────────────
@@ -531,9 +721,60 @@ def generate(skel_obj, root_index, cfg, twigs=None):
                     if np_[1] is not None:
                         p_nrm[vi] = p_nrm[vi].lerp(np_[1], blend).normalized()
 
+        # Noise: the radial normals would shade the bumps flat — use the
+        # bumpy surface's own normals (ring neighbours' cross product).
+        if nf is not None and len(rings) > 1:
+            nr = len(rings)
+            for i in range(nr):
+                ia, ib = max(0, i - 1), min(nr - 1, i + 1)
+                for k in range(S):
+                    vi = rings[i][k]
+                    around = (verts[rings[i][(k + 1) % S]]
+                              - verts[rings[i][k - 1]])
+                    along = verts[rings[ib][k]] - verts[rings[ia][k]]
+                    nn = around.cross(along)
+                    if nn.length_squared < 1e-16:
+                        continue
+                    nn.normalize()
+                    if nn.dot(p_nrm[vi]) < 0:
+                        nn.negate()
+                    p_nrm[vi] = nn
+
         # ── Faces + bark UVs ──────────────────────────────────────────
         circ = 2 * math.pi * r_base * max(cfg.uv_scale, 1e-6)
         vcoord = [c / circ for c in cum]
+
+        # Sculpt atlas island (see _atlas_islands): metres → UV.
+        isl = None if is_twig else a_isl.get(bid)
+        if isl is None:
+            a_v = [0.0] * len(cum)
+
+            def a_ring(i, k, c=0):
+                return ATLAS_DUMP
+
+            def a_pt(c, u, v):
+                return ATLAS_DUMP
+        else:
+            a_v = [isl.L * (c_ / cum[-1] if cum[-1] > 1e-9 else 0.0)
+                   for c_ in cum]
+
+            def a_pt(c, u, v):
+                cx, y0 = isl.place[c]
+                return (cx + u * a_scale, y0 + v * a_scale)
+
+            def a_ring(i, k, c):
+                return a_pt(c, (k / S - 0.5) * 2 * math.pi * path[i][1],
+                            isl.local(c, a_v[i]))
+
+        def a_disk(c, cy, r, ks):
+            r = min(r, isl.R) * 0.9 if isl is not None else 0.0
+            return tuple(a_pt(c, r * math.cos(2 * math.pi * k / S),
+                              cy + r * math.sin(2 * math.pi * k / S))
+                         for k in ks)
+
+        def a_chunk(i):
+            return isl.chunk(a_v[i]) if isl is not None else 0
+
         for i in range(len(rings) - 1):
             ra, rb = rings[i], rings[i + 1]
             for k in range(S):
@@ -542,6 +783,9 @@ def generate(skel_obj, root_index, cfg, twigs=None):
                 u0, u1 = k / S, (k + 1) / S
                 f_uv.append(((u0, vcoord[i]), (u1, vcoord[i]),
                              (u1, vcoord[i + 1]), (u0, vcoord[i + 1])))
+                c = a_chunk(i)
+                f_uv4.append((a_ring(i, k, c), a_ring(i, k + 1, c),
+                              a_ring(i + 1, k + 1, c), a_ring(i + 1, k, c)))
                 f_kind.append(bid)
         last = rings[-1]
         if tip_point:
@@ -552,12 +796,24 @@ def generate(skel_obj, root_index, cfg, twigs=None):
                 faces.append((last[k], last[k2], tip))
                 f_uv.append(((k / S, vcoord[i]), ((k + 1) / S, vcoord[i]),
                              ((k + 0.5) / S, vcoord[-1])))
+                c = a_chunk(i)
+                f_uv4.append((a_ring(i, k, c), a_ring(i, k + 1, c),
+                              a_pt(c, 0.0, isl.local(c, a_v[-1]))
+                              if isl is not None else ATLAS_DUMP))
                 f_kind.append(bid)
         else:
             faces.append(tuple(last))
             f_uv.append(tuple((0.5 + 0.5 * math.cos(2 * math.pi * k / S),
                                0.5 + 0.5 * math.sin(2 * math.pi * k / S))
                               for k in range(S)))
+            if isl is not None and isl.hi > 0:
+                c = isl.n - 1
+                f_uv4.append(a_disk(c, isl.local(c, isl.L)
+                                    + (isl.ov if isl.n > 1 else 0.0)
+                                    + 1.1 * isl.R,
+                                    path[len(rings) - 1][1], range(S)))
+            else:
+                f_uv4.append((ATLAS_DUMP,) * S)
             f_kind.append(bid)
         if not has_parent or cfg.connect:
             # Trunk base; with Connect also child bases (closed tubes are
@@ -567,11 +823,19 @@ def generate(skel_obj, root_index, cfg, twigs=None):
             f_uv.append(tuple((0.5 + 0.5 * math.cos(2 * math.pi * k / S),
                                0.5 + 0.5 * math.sin(2 * math.pi * k / S))
                               for k in reversed(range(S))))
+            if has_parent:          # hidden inside the parent
+                f_uv4.append((ATLAS_DUMP,) * S)
+            else:
+                f_uv4.append(a_disk(0, 1.1 * isl.R, path[0][1],
+                                    reversed(range(S)))
+                             if isl is not None and isl.lo > 0
+                             else (ATLAS_DUMP,) * S)
             f_kind.append(bid)
         ranges.append((bid, v_first, len(verts), S))
 
     return {
-        "verts": verts, "faces": faces, "uv": f_uv, "normals": p_nrm,
+        "verts": verts, "faces": faces, "uv": f_uv, "uv4": f_uv4,
+        "normals": p_nrm,
         "point": {"branch_t": p_t, "branch_id": p_id,
                   "branch_depth": p_depth, "branch_base_x": p_bx,
                   "branch_base_y": p_by, "branch_base_z": p_bz,
@@ -616,6 +880,12 @@ def write_mesh(mesh, g):
         return
     co = _np_verts(g)
     mesh.from_pydata(co, [], g["faces"])
+    # Skeleton-part signature: the sculpt bake compares it to tell when
+    # the wood changed under a baked normal map (twig changes don't count).
+    n_sk = g.get("n_skeleton_branches",
+                 len(g["face_branch"]) and max(g["face_branch"]) + 1)
+    wkey = _union_key(g, n_sk)
+    mesh["arantools_wood_sig"] = str(wkey)
 
     pt = g["point"]
     for name, typ in (("branch_t", 'FLOAT'), ("branch_id", 'INT'),
@@ -647,9 +917,12 @@ def write_mesh(mesh, g):
     col[:, 0] = BRANCH_R
     col[:, 3] = per_loop("branch_t")
     col[np.asarray(pt["branch_depth"])[loop_v] == 0] = TRUNK_COLOR
-    # Creation order = TexCoord index in Unreal.
+    uv4 = np.fromiter(chain.from_iterable(chain.from_iterable(g["uv4"])),
+                      dtype=np.float32, count=n_l * 2)
+    # Creation order = TexCoord index in Unreal. UVMap4 = sculpt atlas.
     for name, data in (("UVMap", uv0), ("UVMap1", uv1.ravel()),
-                       ("UVMap2", uv2.ravel()), ("UVMap3", uv3.ravel())):
+                       ("UVMap2", uv2.ravel()), ("UVMap3", uv3.ravel()),
+                       (SCULPT_UV, uv4)):
         layer = mesh.uv_layers.new(name=name)
         layer.uv.foreach_set("vector", data)
     mesh.uv_layers.active_index = 0
@@ -671,13 +944,12 @@ def write_mesh(mesh, g):
         # Twigs stay out of the boolean union (they only poke into their
         # branch) and are joined back unchanged: that keeps the union
         # result cacheable while leaf settings change.
-        n_sk = g.get("n_skeleton_branches", len(fb) and max(fb) + 1)
         a = mesh.attributes.new(TWIG_ATTR, 'BOOLEAN', 'FACE')
         a.data.foreach_set("value", [b >= n_sk for b in fb])
         a = mesh.attributes.new("weld_n", 'FLOAT_VECTOR', 'POINT')
         a.data.foreach_set("vector", np.array(
             [n[:] for n in g["normals"]], dtype=np.float32).ravel())
-        joined = connect_mesh(mesh, _union_key(g, n_sk), g)
+        joined = connect_mesh(mesh, wkey, g)
         if joined:
             _finish_connected(mesh, g.get("weld_smooth", 3),
                               g.get("weld_rings", 3), _branch_radii(g))
@@ -986,6 +1258,8 @@ def _union_key(g, n_sk):
          np.fromiter(chain.from_iterable(faces), dtype=np.int64).tobytes(),
          np.fromiter(map(len, faces), dtype=np.int32, count=nf).tobytes(),
          np.fromiter(chain.from_iterable(chain.from_iterable(g["uv"][:nf])),
+                     dtype=np.float64).tobytes(),
+         np.fromiter(chain.from_iterable(chain.from_iterable(g["uv4"][:nf])),
                      dtype=np.float64).tobytes(),
          tuple(np.asarray(pt[k][:nv], dtype=np.float64).tobytes()
                for k in sorted(pt)),

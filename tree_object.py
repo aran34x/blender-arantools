@@ -37,6 +37,7 @@ from . import tree_blend_geonode as _blend
 from . import tree_uv_geonode as _uv
 from . import tree_wood_gen as _gen
 from . import tree_leaves_gen as _lg
+from . import tree_sculpt as _sculpt
 
 
 TREE_KEY = "arantools_tree"              # OBJECT prop on the skeleton
@@ -233,7 +234,7 @@ def tree_of(obj):
     if is_tree(obj):
         return obj
     for key in (WOOD_OF_KEY, _lg.VOLUME_OF_KEY, _lg.LEAVES_OF_KEY,
-                GUIDES_OF_KEY, LEAFDEBUG_OF_KEY):
+                GUIDES_OF_KEY, LEAFDEBUG_OF_KEY, _sculpt.SCULPT_OF_KEY):
         sk = obj.get(key)
         if is_tree(sk):
             return sk
@@ -609,7 +610,8 @@ def _signature(obj, props):
         "wood_flare", "wood_flare_length", "wood_uv_scale",
         "wood_weld_segments", "wood_spread_top", "wood_spread_bottom",
         "wood_normal_blend", "wood_connect", "wood_weld_smooth",
-        "wood_twig_material_below"))
+        "wood_twig_material_below", "wood_noise", "wood_noise_scale",
+        "wood_noise_detail", "wood_noise_stretch", "wood_noise_seed"))
     leaf = tuple(getattr(props, k) for k in _lg.SIGNATURE_PROPS
                  if k not in _lg.CARD_ONLY_PROPS)
     tgt = getattr(obj, "arantools_tree_leaf_target", None)
@@ -1432,7 +1434,7 @@ def part_kind(obj):
         return None
     if is_tree(obj):
         return 'SKELETON'
-    if is_tree(obj.get(WOOD_OF_KEY)):
+    if is_tree(obj.get(WOOD_OF_KEY)) or is_tree(obj.get(_sculpt.SCULPT_OF_KEY)):
         return 'WOOD'
     if tree_of(obj) is not None:
         return 'LEAVES'
@@ -1904,14 +1906,34 @@ def _draw_wood_stack(layout, tree, props):
     if b is not None:
         _wood_shape(b, props)
         b.prop(props, "wood_uv_scale")
+    _h, b = _stack_block(stack, props, "ui_wood_noise", "Noise",
+                         'MOD_NOISE')
+    if b is not None:
+        _wood_noise(b, props)
     _h, b = _stack_block(stack, props, "ui_wood_junctions", "Junctions",
                          'MOD_BOOLEAN')
     if b is not None:
         _wood_junctions(b, props)
+    _h, b = _stack_block(stack, props, "ui_wood_sculpt",
+                         "Sculpt → Normal Map", 'SCULPTMODE_HLT')
+    if b is not None:
+        _sculpt.draw_sculpt(b, tree, props)
     _h, b = _stack_block(stack, props, "ui_wood_materials", "Materials",
                          'MATERIAL')
     if b is not None:
         _wood_materials_body(b, tree, props)
+
+
+def _wood_noise(box, props):
+    box.prop(props, "wood_noise")
+    sub = box.column(align=True)
+    sub.active = props.wood_noise > 0
+    sub.prop(props, "wood_noise_scale")
+    sub.prop(props, "wood_noise_stretch")
+    sub.prop(props, "wood_noise_detail")
+    sub.prop(props, "wood_noise_seed")
+    if props.wood_noise > 0 and props.wood_subdiv < 2:
+        box.label(text="Raise Smoothness for finer bumps.", icon='INFO')
 
 
 def _wood_junctions(box, props):
@@ -2074,6 +2096,11 @@ def window_cards(context):
         ("wood", "Wood", 'MESH_CYLINDER', _card_wood),
         ("junctions", "Wood: Junctions", 'MESH_CYLINDER',
          lambda layout, tree, props, context: _wood_junctions(layout, props)),
+        ("wood_noise", "Wood: Noise", 'MOD_NOISE',
+         lambda layout, tree, props, context: _wood_noise(layout, props)),
+        ("wood_sculpt", "Wood: Sculpt", 'SCULPTMODE_HLT',
+         lambda layout, tree, props, context:
+         _sculpt.draw_sculpt(layout, tree, props)),
         ("leaves", "Leaves", 'OUTLINER_OB_POINTCLOUD', _card_leaves),
     ]
     if volume_of(tree) is not None:

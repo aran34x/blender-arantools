@@ -375,6 +375,49 @@ class ARANTOOLS_TreeBranch_Props(bpy.types.PropertyGroup):
                     "per circumference of the branch base",
         default=1.0, min=0.01, soft_max=10.0,
     )
+    # ── Bark noise (trunk + branches, not twigs) ──
+    wood_noise: bpy.props.FloatProperty(
+        name="Noise", description="Bumpy bark: each ring is pushed in / "
+        "out by a 3D noise, as a fraction of the branch radius. Trunk and "
+        "branches only (twigs stay smooth). 0 = off",
+        default=0.0, min=0.0, soft_max=0.5, subtype='FACTOR')
+    wood_noise_scale: bpy.props.FloatProperty(
+        name="Noise Size", description="Size of the bumps, in metres",
+        default=0.4, min=0.001, soft_max=5.0, subtype='DISTANCE')
+    wood_noise_detail: bpy.props.IntProperty(
+        name="Detail", description="Noise octaves (finer bumps on top)",
+        default=3, min=1, max=8)
+    wood_noise_stretch: bpy.props.FloatProperty(
+        name="Stretch", description="Stretch the bumps along each branch "
+        "(1 = round, higher = long ridges like bark)",
+        default=2.5, min=0.1, soft_max=10.0)
+    wood_noise_seed: bpy.props.IntProperty(
+        name="Seed", description="Noise variation", default=0, min=0)
+    # ── Sculpt → normal map (tree_sculpt.py) ──
+    sculpt_detail: bpy.props.FloatProperty(
+        name="Sculpt Detail", description="Voxel size of the sculpt copy, "
+        "as a fraction of the trunk radius (smaller = more polygons to "
+        "sculpt on)", default=0.04, min=0.002, soft_max=0.25)
+    sculpt_res: bpy.props.EnumProperty(
+        name="Resolution", description="Size of the baked normal map",
+        items=(('512', "512", ""), ('1024', "1024", ""),
+               ('2048', "2048", ""), ('4096', "4096", "")),
+        default='2048')
+    sculpt_ray: bpy.props.FloatProperty(
+        name="Ray Distance", description="How far the bake searches for "
+        "the sculpt from the wood surface, as a fraction of the trunk "
+        "radius. Raise it if the sculpt moved far from the current wood",
+        default=0.35, min=0.001, soft_max=2.0)
+    sculpt_flip_green: bpy.props.BoolProperty(
+        name="DirectX (Unreal)", description="Flip the green channel of "
+        "the saved map (Unreal's DirectX convention). The Blender preview "
+        "flips it back", default=True)
+    ui_wood_noise: bpy.props.BoolProperty(
+        name="Noise", description="Show or hide these settings",
+        default=True)
+    ui_wood_sculpt: bpy.props.BoolProperty(
+        name="Sculpt", description="Show or hide these settings",
+        default=True)
     show_lods: bpy.props.BoolProperty(name="Show LODs", default=False)
     tree_tab: bpy.props.EnumProperty(
         name="Tree Tab",
