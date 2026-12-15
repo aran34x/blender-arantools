@@ -179,6 +179,9 @@ def _smooth(x):
     return x * x * (3 - 2 * x)
 
 
+BASE_GROW = 0.12     # radius a child may gain per metre from its hidden base
+
+
 def _dist_to_segment(p, a, b):
     ab = b - a
     L2 = ab.length_squared
@@ -1078,6 +1081,17 @@ def generate(skel_obj, root_index, cfg, twigs=None):
             r_in /= (1.0 + e_ov) * (1.0 + max(0.0, lobe_d))
             if path[0][1] > r_in:
                 path[0] = (path[0][0], r_in, path[0][2])
+            # ...and a thick child (Branch Start near 1, Flare) may only
+            # GROW GENTLY out of that hidden ring: BASE_GROW per metre of
+            # path. Jumping back to the full (flared) radius at the next
+            # ring made a short steep cone whose heel poked through the
+            # parent's bark right at the junction — a stepped ledge /
+            # collar, worst on shallow branches as thick as their parent.
+            for j in range(1, len(path) - 1):
+                lim = r_in + BASE_GROW * cum[j]
+                if path[j][1] <= lim:
+                    break          # free from here on
+                path[j] = (path[j][0], lim, path[j][2])
 
         # ── Knob: the branch ends in a short swollen stub with a cut end
         knob = it.get("knob_r") is not None and not is_twig
