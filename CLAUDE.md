@@ -166,7 +166,10 @@ radius at fixed vertex angles (rings never rotate, so faces don't shear):
 Oval (polar ellipse, random phase), Lobes (n ridges, `Sharpness` =
 exponent), all turned along the branch by `Twist` (deg/m, Random,
 Right/Left/Random); `Twist Noise` rotates the noise sample point,
-`Twist Bark UVs` shifts UVMap U per ring. Shaped rings get normals from
+`Twist Bark UVs` shifts UVMap U per ring. A twisted shape is densified so a ring turns
+it ≤ 1/8 of its symmetry period (lobes 2π/n, oval π; ≤ ~800 rings) —
+long segments otherwise sheared the faces into folds; a child's hidden
+base ring is also divided by its own max shape factor. Shaped rings get normals from
 the ring neighbours (same block as noise).
 
 **Twister** (skeleton edges flagged `arantools_twister` or SHARP, drawn
@@ -213,9 +216,13 @@ garbage that way). Refuses > 6 M faces. `tree.arantools_tree_sculpt` ↔
 `sculpt["arantools_sculpt_of"]`; `tree_of` resolves it (WOOD tab).
 **Bake / Rebake = reproject**: bumps `tree["arantools_sculpt_conform_v"]`,
 rebuilds the Wood raw, then `conform_wood` (with `Follow Sculpt Shape`)
-moves trunk/branch verts (material 0) onto the evaluated sculpt along
-their normals (BVH rays: out ≤ min(Ray × trunk r, 3 r), in ≤ 0.8 r, hit
-normal must face the same way), `_unfold` halves moves of verts whose
+moves trunk/branch verts (material 0) by the SCULPTED DIFFERENCE
+(Multires: nearest point q on the sculpt's base mesh = the Wood at Start
+Sculpt, ray from q along its normal to the sculpted surface within
+min(Ray × trunk r, r); a changed Wood keeps its new shape + the sculpt;
+Voxel: nearest point on the sculpt within min(d, r), facing check). Long
+rays / snapping pulled fins out of the bark. `_clean_offsets` fills
+verts without a hit from neighbours, replaces spikes, smooths the field, `_unfold` halves moves of verts whose
 faces would flip / lose 85 % area, custom normals turned by the change of
 the geometric normal, optional `Simplify` (Limited Dissolve, delimit UV /
 material / sharp, ngons triangulated), UVMap2.V restamped. After the first
