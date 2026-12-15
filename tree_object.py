@@ -412,16 +412,30 @@ def _outer_branch_paths(tree, root, thickness, levels):
         return []
     br = sk["branches"]
     co, rad = sk["co"], sk["radius"]
+    by_id = {b["id"]: b for b in br}
+    # Roots never get leaves: a branch that starts below the trunk base
+    # (or mostly lies below it), and everything growing from a root.
+    root_z = co[root].z
+    roots = set()
+    for b in br:                       # parent-first (DFS order)
+        if b["parent_id"] < 0:
+            continue
+        zs = [co[v].z for v in b["vert_indices"]]
+        if (b["parent_id"] in roots or zs[0] < root_z
+                or sum(z < root_z for z in zs) * 2 > len(zs)):
+            roots.add(b["id"])
     kids = {}
     for b in br:
-        kids.setdefault(b["parent_id"], []).append(b["id"])
-    by_id = {b["id"]: b for b in br}
+        if b["id"] not in roots:
+            kids.setdefault(b["parent_id"], []).append(b["id"])
     pick = {b["id"] for b in br if not kids.get(b["id"])
-            and b["parent_id"] >= 0}
+            and b["parent_id"] >= 0 and b["id"] not in roots
+            and not b.get("cut")}
     ring = set(pick)
     for _l in range(1, max(1, int(levels))):
         ring = {by_id[i]["parent_id"] for i in ring
-                if by_id[i]["parent_id"] > 0}       # never the trunk (0)
+                if by_id[i]["parent_id"] > 0
+                and by_id[i]["parent_id"] not in roots}   # never the trunk
         pick |= ring
     out = []
     for i in sorted(pick):
@@ -507,7 +521,132 @@ def _rebuild(tree, src, props, preview):
     if vol is None:
         _remove_debug_obj(tree)
     apply_materials(tree)
+    try:
+        ensure_tree_collection(tree)
+    except Exception as e:          # never let housekeeping stop a build
+        print("arantools tree: collection skipped:", e)
     return msg, note
+
+
+# ── One collection per tree; renaming the tree renames its parts ──────
+
+TREE_COLL_KEY = "arantools_tree_collection"
+TREE_NAME_KEY = "arantools_tree_name"
+# part getter → name suffix (generated parts only are renamed)
+_PART_SUFFIX = (("_Wood", lambda t: wood_of(t)),
+                ("_Leaves", lambda t: _generated_leaves(t)),
+                ("_WoodView", lambda t: _woodview_of(t)),
+                ("_LeafDebug", lambda t: _debug_obj_of(t)),
+                ("_LeafGuides", lambda t: _generated(t, guides_of(t),
+                                                     GUIDES_OF_KEY)),
+                ("_NormalsMesh", lambda t: _generated(t, normals_mesh_of(t),
+                                                      NORMALS_OF_KEY)),
+                ("_Sculpt", lambda t: _sculpt.sculpt_of(t)))
+
+
+def _generated(tree, obj, key):
+    return obj if obj is not None and obj.get(key) == tree else None
+
+
+def _generated_leaves(tree):
+    return _generated(tree, leaves_obj_of(tree), _lg.LEAVES_OF_KEY)
+
+
+def tree_parts(tree):
+    """Every object that belongs to the tree (skeleton first)."""
+    out = [tree]
+    for _suf, get in _PART_SUFFIX:
+        try:
+            o = get(tree)
+        except Exception:
+            o = None
+        if o is not None and o not in out:
+            out.append(o)
+    for o in (leaves_obj_of(tree), volume_of(tree), guides_of(tree),
+              normals_mesh_of(tree)):
+        if o is not None and o not in out:
+            out.append(o)
+    return out
+
+
+def tree_collection(tree):
+    c = tree.get(TREE_COLL_KEY)
+    return c if isinstance(c, bpy.types.Collection) and \
+        bpy.data.collections.get(c.name) == c else None
+
+
+def ensure_tree_collection(tree, scene=None):
+    """Put the tree's parts in its own collection (made under the
+    collection the skeleton was in) and nothing else."""
+    scene = scene or bpy.context.scene
+    coll = tree_collection(tree)
+    if coll is None:
+        parent = next((c for c in tree.users_collection
+                       if c != scene.collection and c.get(TREE_COLL_KEY)
+                       is None), scene.collection)
+        coll = bpy.data.collections.new(tree.name)
+        coll[TREE_COLL_KEY + "_of"] = tree
+        parent.children.link(coll)
+        tree[TREE_COLL_KEY] = coll
+    if tree.get(TREE_NAME_KEY) is None:
+        tree[TREE_NAME_KEY] = tree.name
+    for o in tree_parts(tree):
+        if coll in o.users_collection and len(o.users_collection) == 1:
+            continue
+        try:
+            hid = o.hide_get()          # relinking makes a new base
+        except RuntimeError:
+            hid = None
+        if coll not in o.users_collection:
+            coll.objects.link(o)
+        for c in list(o.users_collection):
+            if c != coll:
+                c.objects.unlink(o)
+        if hid is not None:
+            try:
+                o.hide_set(hid)
+            except RuntimeError:
+                pass
+    lods = bpy.data.collections.get(f"{tree.name}_LODs")
+    if lods is not None and lods.name not in coll.children:
+        for c in bpy.data.collections:
+            if lods.name in c.children:
+                c.children.unlink(lods)
+        if lods.name in scene.collection.children:
+            scene.collection.children.unlink(lods)
+        coll.children.link(lods)
+    return coll
+
+
+def sync_tree_names(scene):
+    """A renamed skeleton renames its collection and generated parts."""
+    for tree in scene.objects:
+        if not is_tree(tree):
+            continue
+        old = tree.get(TREE_NAME_KEY)
+        if old == tree.name:
+            continue
+        tree[TREE_NAME_KEY] = tree.name
+        if old is None:
+            continue
+        coll = tree_collection(tree)
+        if coll is not None and coll.name != tree.name:
+            coll.name = tree.name
+        for suf, get in _PART_SUFFIX:
+            try:
+                o = get(tree)
+            except Exception:
+                o = None
+            if o is not None and o.name.startswith(old):
+                o.name = tree.name + suf
+                if o.type == 'MESH' and o.data.users == 1:
+                    o.data.name = o.name
+        lods = bpy.data.collections.get(f"{old}_LODs")
+        if lods is not None:
+            lods.name = f"{tree.name}_LODs"
+            for o in lods.all_objects:
+                if o.name.startswith(old + "_LOD"):
+                    o.name = tree.name + o.name[len(old):]
 
 
 LEAFDEBUG_OF_KEY = "arantools_leafdebug_of"
@@ -1074,6 +1213,8 @@ def _watch():
     global _last_active
     try:
         ctx = bpy.context
+        if getattr(ctx, "scene", None) is not None:
+            sync_tree_names(ctx.scene)
         view_layer = getattr(ctx, "view_layer", None)
         active = view_layer.objects.active if view_layer else None
         uid = active.session_uid if active is not None else None
@@ -1485,6 +1626,10 @@ class ARANTOOLS_OT_TreePick(Operator):
             bpy.ops.object.mode_set(mode='OBJECT')
         sync_wood_visibility(tree)
         keep_selection(context, tree, prefer=tree)
+        try:
+            ensure_tree_collection(tree, context.scene)
+        except Exception as e:
+            print("arantools tree: collection skipped:", e)
         return {'FINISHED'}
 
 
@@ -2418,15 +2563,20 @@ def _draw_leaves_box(layout, tree, props):
 
 
 def _draw_tree_list(layout, context):
-    """Trees in the scene, each a button that selects it."""
+    """Trees in the scene: a name field (renames the tree, its parts and
+    its collection) and a button that selects it."""
     trees = [o for o in context.scene.objects if is_tree(o)]
-    if not trees:
-        return
     box = layout.box()
-    box.label(text="Trees in this scene:", icon='OUTLINER_OB_CURVES')
+    box.label(text=f"Trees ({len(trees)})", icon='OUTLINER_OB_CURVES')
+    if not trees:
+        box.label(text="No trees yet: Make Tree below.")
+        return
     col = box.column(align=True)
     for t in sorted(trees, key=lambda o: o.name):
-        col.operator("arantools.tree_pick", text=t.name,
+        row = col.row(align=True)
+        row.prop(t, "name", text="", icon='OUTLINER_COLLECTION'
+                 if tree_collection(t) is not None else 'OBJECT_DATA')
+        row.operator("arantools.tree_pick", text="",
                      icon='RESTRICT_SELECT_OFF').tree_name = t.name
 
 
