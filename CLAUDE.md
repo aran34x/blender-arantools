@@ -188,14 +188,41 @@ rebuilds. Steps in `plan()`:
    From` to its tip) to the real targets; only the last level has
    `tw["leaf"]` (Twigs First puts leaves on those).
    **Visibility row** at the top of the Tree panel (`_visibility_row`,
-   `arantools.tree_toggle_part`): Skeleton / Trunk / Twigs / Leaves /
-   Volume, independent and viewport only. Trunk vs Twigs: the Wood gets a
-   FACE bool `is_twig`; with exactly one of them shown the Wood is hidden
-   and `<Tree>_WoodView` (same mesh data, child of the Wood, GN
-   `AranTools_WoodPartView` deletes the other part, not rendered) shows it,
-   so the Wood itself (leaves sampling, exports, LODs) stays whole. State
-   in `tree["arantools_show_trunk" / "_twigs"]`. `leaf_connect` is the
-   Twigs block's on/off (twigs in the geometry at all).
+   `arantools.tree_toggle_part` → `toggle_part`): Skeleton / Trunk / Twigs
+   / Leaves / Volume, independent and viewport only.
+   - **No stored flags.** A button's state is read from the objects
+     (`part_shown` → `_visible` = `visible_get()`; trunk / twigs →
+     `wood_state`), so undo, file reload, H / Alt+H and the outliner can't
+     desync it. The old `tree["arantools_show_*"]` props are ignored.
+   - Trunk vs Twigs: the Wood has a FACE bool `is_twig`. Both shown = the
+     Wood itself, no view. Exactly one = the Wood hidden and
+     `<Tree>_WoodView` shows it (same mesh data, child of the Wood, GN
+     `AranTools_WoodPartView` deletes the other part, `hide_render`,
+     SELECTABLE, `["arantools_woodview_of"]` = tree,
+     `["arantools_woodview_part"]` = TRUNK / TWIGS). Neither = Wood
+     hidden, no view. The Wood is never modified (leaves sampling,
+     validator, LODs, exports stay whole) — that's why it is a proxy and
+     not a viewport-only modifier on the Wood.
+   - `set_wood_state` applies a state; `sync_wood_visibility` (every
+     watcher tick, after each rebuild, on Select Tree) re-derives it and
+     repairs: removes the view once the Wood is visible, fixes its data /
+     parent / modifier, drops duplicates. It writes nothing when all is
+     well. `wood_shown_obj` = what is on screen (Wood or view).
+   - **Never a hidden active object**: `keep_selection` moves active +
+     selection to a visible, selectable part of the tree after a toggle
+     (and sets `_last_active`, so the tab doesn't jump). With everything
+     hidden the skeleton stays active. In the 3D viewport
+     `context.active_object` is None for a hidden active object, so every
+     tree operator / the panel use `active_obj(context)` (tree_branch.py),
+     which falls back to `view_layer.objects.active`.
+   - Tabs (`tree_select_part`) never unhide: a hidden part's tab only
+     switches the tab; Wood / Twigs select `wood_shown_obj`.
+   - Edit Mode: only the object being edited can't be hidden. A part
+     whose collection is hidden / excluded gives a warning, no error.
+   - No active object or a non-tree: the panel lists the scene's trees
+     (`_draw_tree_list`, `arantools.tree_pick`).
+   `leaf_connect` is the Twigs block's on/off (twigs in the geometry at
+   all).
 **Method** `leaf_method`: VOLUME ("Cards First", above) or TWIGS ("Twigs
 First": groups = twig ends (UI: Twig Density / End Depth), twigs grown
 first, `Leaves per Twig` cards along each from `Start` to the tip, golden-

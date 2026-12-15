@@ -244,12 +244,12 @@ along the chosen axis"""
 
     @classmethod
     def poll(cls, context):
-        t = _to.tree_of(context.active_object)
+        t = _to.tree_of(_to.active_obj(context))
         return (t is not None and _to.wood_of(t) is not None
                 and context.mode == 'OBJECT')
 
     def execute(self, context):
-        tree = _to.tree_of(context.active_object)
+        tree = _to.tree_of(_to.active_obj(context))
         props = context.scene.arantools_tree_branch
         lod = context.scene.arantools_tree_lod
         wood = _to.wood_of(tree)

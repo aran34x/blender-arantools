@@ -720,6 +720,17 @@ class ARANTOOLS_TreeBranch_Props(bpy.types.PropertyGroup):
 ROOT_VERT_KEY = "arantools_root_vert"
 
 
+def active_obj(context):
+    """The active object, also when it is hidden. In the 3D viewport
+    `context.active_object` is None for a hidden active object, and the
+    Tree panel (and every operator's poll) would lose the tree."""
+    o = context.active_object
+    if o is None:
+        vl = getattr(context, "view_layer", None)
+        o = vl.objects.active if vl is not None else None
+    return o
+
+
 def get_root_vert_index(mesh):
     """Return the stored root vertex index, or None if unset."""
     if mesh is None:
@@ -753,12 +764,12 @@ exactly one selected vertex."""
 
     @classmethod
     def poll(cls, context):
-        obj = context.active_object
+        obj = active_obj(context)
         return (obj is not None and obj.type == 'MESH'
                 and obj.mode == 'EDIT')
 
     def execute(self, context):
-        obj = context.active_object
+        obj = active_obj(context)
         bm = bmesh.from_edit_mesh(obj.data)
         bm.verts.ensure_lookup_table()
         selected = [v for v in bm.verts if v.select]
@@ -785,13 +796,13 @@ designated the trunk base."""
 
     @classmethod
     def poll(cls, context):
-        obj = context.active_object
+        obj = active_obj(context)
         if obj is None or obj.type != 'MESH':
             return False
         return get_root_vert_index(obj.data) is not None
 
     def execute(self, context):
-        obj = context.active_object
+        obj = active_obj(context)
         idx = get_root_vert_index(obj.data)
         # Ensure we're in edit mode so the user can see the selection.
         if obj.mode != 'EDIT':
@@ -842,13 +853,13 @@ until a new root is designated."""
 
     @classmethod
     def poll(cls, context):
-        obj = context.active_object
+        obj = active_obj(context)
         if obj is None or obj.type != 'MESH':
             return False
         return get_root_vert_index(obj.data) is not None
 
     def execute(self, context):
-        clear_root_vert_index(context.active_object.data)
+        clear_root_vert_index(active_obj(context).data)
         self.report({'INFO'}, "Root vertex cleared.")
         return {'FINISHED'}
 
@@ -1081,13 +1092,13 @@ reads the current selection. Run again after edits to re-analyze."""
 
     @classmethod
     def poll(cls, context):
-        obj = context.active_object
+        obj = active_obj(context)
         if obj is None or obj.type != 'MESH' or obj.mode != 'EDIT':
             return False
         return get_root_vert_index(obj.data) is not None
 
     def execute(self, context):
-        obj = context.active_object
+        obj = active_obj(context)
         props = context.scene.arantools_tree_branch
         # The root is stored on the mesh as a single integer (custom prop
         # ROOT_VERT_KEY). We NEVER infer it from the current selection.
@@ -1123,11 +1134,11 @@ before re-authoring from scratch."""
 
     @classmethod
     def poll(cls, context):
-        obj = context.active_object
+        obj = active_obj(context)
         return obj is not None and obj.type == 'MESH'
 
     def execute(self, context):
-        mesh = context.active_object.data
+        mesh = active_obj(context).data
         removed = 0
         for name, _dtype, _domain in _ATTR_SPEC:
             attr = mesh.attributes.get(name)
