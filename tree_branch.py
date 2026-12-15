@@ -384,6 +384,40 @@ class ARANTOOLS_TreeBranch_Props(bpy.types.PropertyGroup):
                ('LODS', "LODs", "", 'MOD_DECIM', 3)),
         default='SKELETON',
     )
+    # ── UI only: open / closed stack blocks (never in the signatures) ──
+    ui_leaf_volume: bpy.props.BoolProperty(
+        name="Volume", description="Show or hide these settings",
+        default=True)
+    ui_leaf_clumps: bpy.props.BoolProperty(
+        name="Clumps", description="Show or hide these settings",
+        default=False)
+    ui_leaf_cards: bpy.props.BoolProperty(
+        name="Cards", description="Show or hide these settings",
+        default=True)
+    ui_leaf_shading: bpy.props.BoolProperty(
+        name="Shading", description="Show or hide these settings",
+        default=False)
+    ui_leaf_direction: bpy.props.BoolProperty(
+        name="Direction", description="Show or hide these settings",
+        default=False)
+    ui_leaf_twigs: bpy.props.BoolProperty(
+        name="Twigs", description="Show or hide these settings",
+        default=True)
+    ui_leaf_debug: bpy.props.BoolProperty(
+        name="Debug View", description="Show or hide these settings",
+        default=False)
+    ui_leaf_flutter: bpy.props.BoolProperty(
+        name="Flutter", description="Show or hide these settings",
+        default=False)
+    ui_wood_shape: bpy.props.BoolProperty(
+        name="Shape", description="Show or hide these settings",
+        default=True)
+    ui_wood_junctions: bpy.props.BoolProperty(
+        name="Junctions", description="Show or hide these settings",
+        default=True)
+    ui_wood_materials: bpy.props.BoolProperty(
+        name="Materials", description="Show or hide these settings",
+        default=True)
     # ── Leaves (tree_leaves_gen; sizes are for a 10 m tree, Fit to Tree) ──
     leaf_debug: bpy.props.EnumProperty(
         name="Debug", description="Show one step of the leaf generator as "

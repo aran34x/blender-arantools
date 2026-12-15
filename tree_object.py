@@ -1399,8 +1399,43 @@ def _draw_tabs(layout, props):
         op.part = key
 
 
-def _leaf_head(box, tree, props):
-    """Volume picker and leaf counts. False when there is no volume yet (no
+# ── Stack blocks: every generator step is a collapsible box, like a
+# modifier (triangle, icon, name, on/off switch), in pipeline order. ──
+
+def _stack_block(layout, props, flag, title, icon, enable=None):
+    """One block of the stack. -> (header row, body column or None when
+    collapsed). `enable` = (data, attr): on/off checkbox in the header;
+    off greys the body."""
+    box = layout.box()
+    head = box.row(align=True)
+    is_open = getattr(props, flag, True)
+    head.prop(props, flag, text="", icon_only=True, emboss=False,
+              icon='DOWNARROW_HLT' if is_open else 'RIGHTARROW')
+    on = True
+    if enable is not None:
+        data, attr = enable
+        on = bool(getattr(data, attr))
+    lab = head.row(align=True)
+    lab.active = on
+    lab.label(text=title, icon=icon)
+    if enable is not None:
+        head.prop(data, attr, text="")
+    if not is_open:
+        return head, None
+    body = box.column()
+    body.active = on
+    return head, body
+
+
+def _seed_row(layout, props, attr, target):
+    row = layout.row(align=True)
+    row.prop(props, attr, text="Seed")
+    row.operator("arantools.tree_leaf_reseed", text="",
+                 icon='FILE_REFRESH').target = target
+
+
+def _leaf_volume_pick(box, tree):
+    """Volume picker + eye. False when there is no volume yet (no
     generator settings to show)."""
     vol = volume_of(tree)
     row = box.row(align=True)
@@ -1412,18 +1447,22 @@ def _leaf_head(box, tree, props):
         shown = volume_shown(tree)
         row.operator("arantools.tree_toggle_volume", text="",
                      icon='HIDE_OFF' if shown else 'HIDE_ON')
-    if vol is None:
-        box.operator("arantools.tree_leaves_from_selection",
-                     icon='RESTRICT_SELECT_OFF')
-        col = box.column(align=True)
-        col.label(text="Pick the blob mesh that shows where")
-        col.label(text="the leaves go: it turns into a wireframe")
-        col.label(text="and fills with leaf cards in its shape.")
-        own = leaves_obj_of(tree)
-        if own is not None:
-            box.label(text=f"Using your own leaf mesh '{own.name}'.",
-                      icon='INFO')
-        return False
+        return True
+    box.operator("arantools.tree_leaves_from_selection",
+                 icon='RESTRICT_SELECT_OFF')
+    col = box.column(align=True)
+    col.label(text="Pick the blob mesh that shows where")
+    col.label(text="the leaves go: it turns into a wireframe")
+    col.label(text="and fills with leaf cards in its shape.")
+    own = leaves_obj_of(tree)
+    if own is not None:
+        box.label(text=f"Using your own leaf mesh '{own.name}'.",
+                  icon='INFO')
+    return False
+
+
+def _leaf_volume_body(box, tree, props):
+    """Counts, method / style, fit, leaf material (a volume is picked)."""
     lv = leaves_obj_of(tree)
     if lv is None:
         box.label(text="Leaves object missing: click Recalculate.",
@@ -1433,28 +1472,51 @@ def _leaf_head(box, tree, props):
                        f"{lv.get('arantools_cards', 0)} cards, "
                        f"{lv.get('arantools_twigs', 0)} twigs",
                   icon='CHECKMARK')
-    box.prop(tree, "arantools_mat_leaves", text="Material")
-    box.prop(props, "leaf_method", text="Method")
-    box.prop(props, "leaf_style", text="Style")
+    col = box.column(align=True)
+    col.prop(props, "leaf_method", text="Method")
+    col.prop(props, "leaf_style", text="Style")
     row = box.row(align=True)
     row.prop(props, "leaf_fit_tree")
     if lv is not None and props.leaf_fit_tree and "arantools_leaf_size" in lv:
         size = lv["arantools_leaf_size"]
         row.label(text=f"{size:.1f} m tree: sizes ×{size / _lg.REF_SIZE:.2f}")
-    row = box.row()
-    row.prop(props, "leaf_debug", text="Debug")
-    if props.leaf_debug != 'FINAL':
+    box.prop(tree, "arantools_mat_leaves", text="Leaf Material")
+
+
+def _leaf_debug_body(box, props):
+    box.prop(props, "leaf_debug", text="Show")
+    if props.leaf_debug == 'TWIGS':
+        box.label(text="Only the twigs: the leaves are hidden.", icon='INFO')
+    elif props.leaf_debug != 'FINAL':
         box.label(text="Wire overlay on top of the leaves (not rendered).",
                   icon='INFO')
+    else:
+        box.label(text="Pick a step to see it as a wire overlay.")
 
+
+def _leaf_head(box, tree, props):
+    """Volume picker, counts, method / style, debug (the Leaves card).
+    False when there is no volume yet."""
+    if not _leaf_volume_pick(box, tree):
+        return False
+    _leaf_volume_body(box, tree, props)
+    _leaf_debug_body(box, props)
     return True
+
+
+def _clumps_title(props):
+    if props.leaf_method == 'TWIGS':
+        return "Shading Spheres"
+    if props.leaf_style == 'CLUMPS':
+        return "Clumps"
+    return "Clumps (hidden helpers)"
 
 
 def _leaf_clumps(cb, props):
     if props.leaf_method == 'TWIGS':
-        # Twigs First: the spots are the twig ends (Twigs section); the
+        # Twigs First: the spots are the twig ends (Twigs block); the
         # spheres only shade the leaves.
-        cb.label(text="Shading Spheres", icon='MESH_UVSPHERE')
+        cb.label(text="Invisible: they only shade the leaves.")
         col = cb.column(align=True)
         col.prop(props, "leaf_clump_scale", text="Sphere Size")
         r = col.row(align=True)
@@ -1463,12 +1525,10 @@ def _leaf_clumps(cb, props):
         cb.prop(props, "leaf_smooth_normals")
         return
     blob = props.leaf_style == 'CLUMPS'
-    head = cb.row(align=True)
-    head.label(text="Clumps (hemispheres)" if blob else
-               "Clump Spheres (normals, twig ends)", icon='MESH_UVSPHERE')
-    head.prop(props, "leaf_clump_seed", text="")
-    head.operator("arantools.tree_leaf_reseed", text="",
-                  icon='FILE_REFRESH').target = 'CLUMPS'
+    if not blob:
+        cb.label(text="Invisible in this style: they only shade")
+        cb.label(text="the cards and are where the twigs end.")
+    _seed_row(cb, props, "leaf_clump_seed", 'CLUMPS')
     col = cb.column(align=True)
     col.prop(props, "leaf_clump_density")
     col.prop(props, "leaf_clump_scale")
@@ -1477,9 +1537,6 @@ def _leaf_clumps(cb, props):
         r = col.row(align=True)
         r.prop(props, "leaf_clump_noise")
         r.prop(props, "leaf_clump_noise_scale")
-    else:
-        cb.label(text="Invisible: they only shade the cards and")
-        cb.label(text="give the twigs somewhere to grow to.")
     col = cb.column(align=True)
     col.label(text="Randomness")
     r = col.row(align=True)
@@ -1491,16 +1548,11 @@ def _leaf_clumps(cb, props):
     col.prop(props, "leaf_clump_rot_random")
 
 
-
 def _leaf_cards(kb, props):
-    head = kb.row(align=True)
-    head.label(text="Leaves on Twigs" if props.leaf_method == 'TWIGS'
-               else "Cards", icon='MESH_PLANE')
-    head.prop(props, "leaf_card_seed", text="")
-    head.operator("arantools.tree_leaf_reseed", text="",
-                  icon='FILE_REFRESH').target = 'CARDS'
+    """Cards (Cards First) / Leaves on Twigs (Twigs First)."""
     style = props.leaf_style
     twigs = props.leaf_method == 'TWIGS'
+    _seed_row(kb, props, "leaf_card_seed", 'CARDS')
     col = kb.column(align=True)
     if twigs:
         col.prop(props, "leaf_twig_leaves")
@@ -1532,18 +1584,20 @@ def _leaf_cards(kb, props):
         r.prop(props, "leaf_card_depth_min")
         r.prop(props, "leaf_card_depth_max")
     col.prop(props, "leaf_card_rot_random")
-    if twigs:
-        return          # shading lives in the Shading Spheres box
-    col = kb.column(align=True)
-    if style != 'CLUMPS':
+
+
+def _leaf_shading(sb, props):
+    """Card normals (Cards First; Twigs First shades in Shading Spheres)."""
+    col = sb.column(align=True)
+    if props.leaf_style != 'CLUMPS':
         col.prop(props, "leaf_normal_source")
+    else:
+        col.label(text="Normals come from each clump's hemisphere.")
     col.prop(props, "leaf_smooth_normals")
 
 
-
 def _leaf_guides(gb, tree, props):
-    head = gb.row(align=True)
-    head.label(text="Direction", icon='ORIENTATION_GIMBAL')
+    """Direction: what the leaves point along."""
     gb.label(text="Mix what the leaves point along:")
     col = gb.column(align=True)
     col.prop(props, "leaf_dir_branch")
@@ -1566,13 +1620,18 @@ def _leaf_guides(gb, tree, props):
     gb.prop(props, "leaf_card_from_base")
 
 
-def _leaf_twigs(tb, props):
+def _leaf_twigs(tb, props, switch=True):
+    """Twigs. `switch`: draw the on/off toggle here (cards; the stack
+    block has it in its header)."""
     first = props.leaf_method == 'TWIGS'
-    head = tb.row(align=True)
-    head.label(text="Twigs", icon='OUTLINER_OB_CURVES')
-    head.prop(props, "leaf_twig_seed", text="")
-    head.operator("arantools.tree_leaf_reseed", text="",
-                  icon='FILE_REFRESH').target = 'TWIGS'
+    if not first:
+        if switch:
+            tb.prop(props, "leaf_connect")
+            tb = tb.column()
+            tb.active = props.leaf_connect
+        elif not props.leaf_connect:
+            tb.label(text="Off: no twigs. Tick the box above.", icon='INFO')
+    _seed_row(tb, props, "leaf_twig_seed", 'TWIGS')
     if first:
         col = tb.column(align=True)
         col.prop(props, "leaf_clump_density", text="Twig Density")
@@ -1585,9 +1644,6 @@ def _leaf_twigs(tb, props):
         tb.label(text="Depth < 0 ends them inside it.")
         tb.prop(props, "leaf_connect", text="Show Twigs in the Wood")
     else:
-        tb.prop(props, "leaf_connect")
-        if not props.leaf_connect:
-            return
         tb.prop(props, "leaf_twig_amount")
         tb.label(text="One twig per clump (× Amount).", icon='INFO')
     col = tb.column(align=True)
@@ -1599,29 +1655,91 @@ def _leaf_twigs(tb, props):
     r.prop(props, "leaf_attach_max")
 
 
-def _leaf_flutter(box, tree):
+def _flutter_mod(tree):
     lv = leaves_obj_of(tree)
-    if lv is not None:
-        m = find_group_mod(lv, _uv.GEONODE_LEAVES_NAME)
-        if m is not None:
-            draw_mod_input(box, m, "Random Blue Seed", text="Flutter Seed")
+    if lv is None:
+        return None
+    return find_group_mod(lv, _uv.GEONODE_LEAVES_NAME)
+
+
+def _leaf_flutter(box, tree):
+    m = _flutter_mod(tree)
+    if m is not None:
+        draw_mod_input(box, m, "Random Blue Seed", text="Flutter Seed")
 
 
 def _draw_leaves_box(layout, tree, props):
-    box = layout.column()
-    if not _leaf_head(box, tree, props):
+    """The Leaves tab: one block per generator step, in running order."""
+    stack = layout.column()
+    head, body = _stack_block(stack, props, "ui_leaf_volume", "Volume",
+                              'MESH_ICOSPHERE')
+    vol = volume_of(tree)
+    if body is None and vol is not None:
+        head.label(text=vol.name)
+    has_vol = vol is not None
+    if body is not None:
+        has_vol = _leaf_volume_pick(body, tree)
+        if has_vol:
+            _leaf_volume_body(body, tree, props)
+    elif not has_vol:
+        stack.label(text="Open Volume and pick where the leaves go.",
+                    icon='INFO')
+    if not has_vol:
         return
-    if props.leaf_method == 'TWIGS':
-        _leaf_twigs(box.box(), props)
-        _leaf_cards(box.box(), props)
-        _leaf_clumps(box.box(), props)
-        _leaf_guides(box.box(), tree, props)
+
+    first = props.leaf_method == 'TWIGS'
+
+    def clumps():
+        _h, b = _stack_block(stack, props, "ui_leaf_clumps",
+                             _clumps_title(props), 'MESH_UVSPHERE')
+        if b is not None:
+            _leaf_clumps(b, props)
+
+    def cards():
+        _h, b = _stack_block(
+            stack, props, "ui_leaf_cards",
+            "Leaves on Twigs" if first else "Cards", 'MESH_PLANE')
+        if b is not None:
+            _leaf_cards(b, props)
+
+    def shading():
+        _h, b = _stack_block(stack, props, "ui_leaf_shading", "Shading",
+                             'SHADING_RENDERED')
+        if b is not None:
+            _leaf_shading(b, props)
+
+    def direction():
+        _h, b = _stack_block(stack, props, "ui_leaf_direction", "Direction",
+                             'ORIENTATION_GIMBAL')
+        if b is not None:
+            _leaf_guides(b, tree, props)
+
+    def twigs():
+        # Twigs First always grows twigs; Cards First can switch them off.
+        _h, b = _stack_block(
+            stack, props, "ui_leaf_twigs", "Twigs", 'OUTLINER_OB_CURVES',
+            enable=None if first else (props, "leaf_connect"))
+        if b is not None:
+            _leaf_twigs(b, props, switch=False)
+
+    if first:
+        steps = (twigs, cards, clumps, direction)
     else:
-        _leaf_clumps(box.box(), props)
-        _leaf_cards(box.box(), props)
-        _leaf_guides(box.box(), tree, props)
-        _leaf_twigs(box.box(), props)
-    _leaf_flutter(box, tree)
+        steps = (clumps, cards, shading, direction, twigs)
+    for step in steps:
+        step()
+
+    h, b = _stack_block(stack, props, "ui_leaf_debug", "Debug View",
+                        'VIEWZOOM')
+    if b is None:
+        h.prop(props, "leaf_debug", text="")
+    else:
+        _leaf_debug_body(b, props)
+    if _flutter_mod(tree) is not None:
+        _h, b = _stack_block(stack, props, "ui_leaf_flutter", "Flutter",
+                             'FORCE_WIND')
+        if b is not None:
+            _leaf_flutter(b, tree)
 
 
 def draw_tree_panel(layout, context):
@@ -1686,16 +1804,17 @@ def draw_tree_panel(layout, context):
     # ── Tree: tabs ───────────────────────────────────────────────────────
     _draw_tabs(layout, props)
     tab = props.tree_tab
+    missing = _draw_missing(layout, tree)
     if tab != 'LODS':
-        row = layout.row(align=True)
-        row.operator("arantools.tree_make", text="Recalculate",
-                     icon='FILE_REFRESH')
+        if not missing:
+            row = layout.row(align=True)
+            row.operator("arantools.tree_make", text="Recalculate",
+                         icon='FILE_REFRESH')
         if tree.mode == 'EDIT':
             layout.label(text="Quick preview until you leave Edit Mode.",
                          icon='INFO')
-        if wood_of(tree) is None:
-            layout.label(text="Wood is missing: click Recalculate.",
-                         icon='ERROR')
+        if missing:
+            pass
         elif any(
                 find_group_mod(tree, g) for g in _OLD_SKELETON_GROUPS):
             layout.label(text="Old setup: click Recalculate to upgrade.",
@@ -1710,10 +1829,7 @@ def draw_tree_panel(layout, context):
         _draw_advanced(layout, tree, props)
 
     elif tab == 'WOOD':
-        _wood_shape(layout, props)
-        _wood_junctions(layout.box(), props)
-        layout.prop(props, "wood_uv_scale")
-        _wood_materials(layout.box(), tree, props)
+        _draw_wood_stack(layout, tree, props)
 
     elif tab == 'LEAVES':
         _draw_leaves_box(layout, tree, props)
@@ -1729,6 +1845,24 @@ def _wood_shape(layout, props):
     col.prop(props, "wood_thickness")
     col.prop(props, "wood_sides")
     col.prop(props, "wood_subdiv")
+
+
+def _draw_wood_stack(layout, tree, props):
+    """The Wood tab as stack blocks: Shape, Junctions, Materials."""
+    stack = layout.column()
+    _h, b = _stack_block(stack, props, "ui_wood_shape", "Shape",
+                         'MESH_CYLINDER')
+    if b is not None:
+        _wood_shape(b, props)
+        b.prop(props, "wood_uv_scale")
+    _h, b = _stack_block(stack, props, "ui_wood_junctions", "Junctions",
+                         'MOD_BOOLEAN')
+    if b is not None:
+        _wood_junctions(b, props)
+    _h, b = _stack_block(stack, props, "ui_wood_materials", "Materials",
+                         'MATERIAL')
+    if b is not None:
+        _wood_materials_body(b, tree, props)
 
 
 def _wood_junctions(box, props):
@@ -1771,16 +1905,45 @@ def _tree_card(fn):
     return draw
 
 
+def missing_parts(tree):
+    """Generated parts the artist deleted (the skeleton is still there)."""
+    out = []
+    if wood_of(tree) is None:
+        out.append("Wood")
+    if volume_of(tree) is not None and leaves_obj_of(tree) is None:
+        out.append("Leaves")
+    return out
+
+
+def _draw_missing(layout, tree):
+    """Big Rebuild Tree button when generated meshes were deleted."""
+    missing = missing_parts(tree)
+    if not missing:
+        return False
+    box = layout.box()
+    box.alert = True
+    box.label(text=f"{' and '.join(missing)} deleted.", icon='ERROR')
+    row = box.row()
+    row.scale_y = 1.6
+    row.operator("arantools.tree_make", text="Rebuild Tree",
+                 icon='FILE_REFRESH')
+    box.label(text="Makes them again from the skeleton and settings.")
+    return True
+
+
 def _card_main(layout, tree, props, context):
     _draw_tabs(layout, props)
-    row = layout.row()
-    row.scale_y = 1.4
-    row.operator("arantools.tree_make", text="Recalculate", icon='FILE_REFRESH')
+    missing = _draw_missing(layout, tree)
+    if not missing:
+        row = layout.row()
+        row.scale_y = 1.4
+        row.operator("arantools.tree_make", text="Recalculate",
+                     icon='FILE_REFRESH')
     if tree.mode == 'EDIT':
         layout.label(text="Quick preview until you leave Edit Mode.",
                      icon='INFO')
-    if wood_of(tree) is None:
-        layout.label(text="Wood is missing: click Recalculate.", icon='ERROR')
+    if missing:
+        pass
     elif any(find_group_mod(tree, g) for g in _OLD_SKELETON_GROUPS):
         layout.label(text="Old setup: click Recalculate to upgrade.", icon='ERROR')
     layout.operator("arantools.tree_validate", icon='CHECKMARK')
@@ -1817,6 +1980,10 @@ def _card_wood(layout, tree, props, context):
 
 def _wood_materials(box, tree, props):
     box.label(text="Materials", icon='MATERIAL')
+    _wood_materials_body(box, tree, props)
+
+
+def _wood_materials_body(box, tree, props):
     col = box.column(align=True)
     col.prop(tree, "arantools_mat_trunk", text="Trunk")
     col.prop(tree, "arantools_mat_twigs", text="Twigs")
@@ -1861,21 +2028,29 @@ def window_cards(context):
         ("leaves", "Leaves", 'OUTLINER_OB_POINTCLOUD', _card_leaves),
     ]
     if volume_of(tree) is not None:
-        leaf = [
-            ("leaf_clumps", "Leaves: Clumps", 'MESH_UVSPHERE',
-             lambda layout, tree, props, context: _leaf_clumps(layout, props)),
-            ("leaf_cards", "Leaves: Cards", 'MESH_PLANE',
-             lambda layout, tree, props, context: _leaf_cards(layout, props)),
-            ("leaf_guides", "Leaves: Direction", 'ORIENTATION_GIMBAL',
-             lambda layout, tree, props, context: _leaf_guides(layout, tree,
-                                                                props)),
-            ("leaf_twigs", "Leaves: Twigs", 'OUTLINER_OB_CURVES',
-             lambda layout, tree, props, context: _leaf_twigs(layout, props)),
-        ]
-        if context.scene.arantools_tree_branch.leaf_method == 'TWIGS':
-            # Twigs First: twigs, leaves on them, shading, guides.
-            leaf = [leaf[3], leaf[1], leaf[0], leaf[2]]
-        cards += leaf
+        # Same bodies as the panel's stack blocks, in generator order.
+        first = context.scene.arantools_tree_branch.leaf_method == 'TWIGS'
+        clumps = ("leaf_clumps", "Leaves: Shading Spheres" if first
+                  else "Leaves: Clumps", 'MESH_UVSPHERE',
+                  lambda layout, tree, props, context:
+                  _leaf_clumps(layout, props))
+        kards = ("leaf_cards", "Leaves: Leaves on Twigs" if first
+                 else "Leaves: Cards", 'MESH_PLANE',
+                 lambda layout, tree, props, context:
+                 _leaf_cards(layout, props))
+        shading = ("leaf_shading", "Leaves: Shading", 'SHADING_RENDERED',
+                   lambda layout, tree, props, context:
+                   _leaf_shading(layout, props))
+        guides = ("leaf_guides", "Leaves: Direction", 'ORIENTATION_GIMBAL',
+                  lambda layout, tree, props, context:
+                  _leaf_guides(layout, tree, props))
+        twigs = ("leaf_twigs", "Leaves: Twigs", 'OUTLINER_OB_CURVES',
+                 lambda layout, tree, props, context:
+                 _leaf_twigs(layout, props))
+        if first:
+            cards += [twigs, kards, clumps, guides]
+        else:
+            cards += [clumps, kards, shading, guides, twigs]
     cards += [("lods", "LODs", 'MOD_DECIM', _card_lods),
               ("advanced", "Advanced", 'PREFERENCES', _card_advanced)]
     # The main card is pinned: always top left.
