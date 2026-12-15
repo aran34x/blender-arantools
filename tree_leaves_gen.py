@@ -725,7 +725,7 @@ def _plan_cards(cfg, unit, vol, vtotal, clumps, gsegs=None, twigs=None,
     crng = np.random.default_rng((int(cfg.card_seed) * 7919 + 13)
                                  & 0x7fffffff)
     style = cfg.style if cfg.style in STYLES else 'CLUMPS'
-    empty = {"n": 0, "verts": np.zeros((0, 1, 4, 3)),
+    empty = {"n": 0, "spheres": None, "verts": np.zeros((0, 1, 4, 3)),
              "normals": np.zeros((0, 1, 4, 3)), "sample": np.zeros((0, 3)),
              "dir": np.zeros((0, 3)), "size": np.zeros(0)}
     dens = cfg.card_density / 10.0 / unit ** 2
@@ -868,6 +868,7 @@ def _plan_cards(cfg, unit, vol, vtotal, clumps, gsegs=None, twigs=None,
     if style == 'CLUMPS' and not twig_mode:
         src = 'CLUMPS'                  # the blob's own hemispheres
     sn = None
+    spheres = None              # helper spheres (centres, radii), debug
     if src == 'SURFACE' or (src == 'MESH' and nvol is not None):
         sn = _surface_normals(nvol if src == 'MESH' else vol,
                               verts.reshape(-1, 3)).reshape(verts.shape)
@@ -890,12 +891,20 @@ def _plan_cards(cfg, unit, vol, vtotal, clumps, gsegs=None, twigs=None,
         if len(cen):
             d = np.sum((pos[:, None, :] - cen[None]) ** 2, axis=2)
             sn = _norm(verts - cen[np.argmin(d, axis=1)][:, None, None, :])
+            spheres = _point_spheres(cen, unit)
     elif src == 'CENTER' and vol is not None:
         c = (vol["co"].min(0) + vol["co"].max(0)) * 0.5
         sn = _norm(verts - c)
+        spheres = (c[None], np.array(
+            [0.5 * float(np.min(vol["co"].max(0) - vol["co"].min(0)))]))
     if sn is None:
         if soft_center is not None:
             sn = _norm(verts - soft_center[:, None, None, :])
+            if not twig_mode and len(clumps["center"]):
+                spheres = (clumps["center"], clumps["scale"])
+            else:
+                spheres = _point_spheres(np.unique(soft_center, axis=0),
+                                         unit)
         else:
             sn = np.broadcast_to(soft_n[:, None, None, :], verts.shape)
     if cfg.normal_noise > 0:
@@ -905,7 +914,24 @@ def _plan_cards(cfg, unit, vol, vtotal, clumps, gsegs=None, twigs=None,
     t = float(cfg.smooth)
     normals = _norm(fnc * (1 - t) + sn * t)
     return {"n": n, "verts": verts, "normals": normals, "flat": fn,
-            "sample": sample, "dir": nrm, "size": s}
+            "sample": sample, "dir": nrm, "size": s, "spheres": spheres}
+
+
+def _point_spheres(cen, unit):
+    """Display spheres for bare centre points: radius = half the distance
+    to the nearest other centre (each leaf's normal points away from its
+    nearest centre, so these show the regions), at least 0.05 × unit."""
+    cen = np.asarray(cen, dtype=float).reshape(-1, 3)
+    rmin = 0.05 * unit
+    if len(cen) < 2:
+        return cen, np.full(len(cen), max(rmin, 0.5 * unit))
+    from mathutils.kdtree import KDTree
+    kd = KDTree(len(cen))
+    for i, p in enumerate(cen):
+        kd.insert(p, i)
+    kd.balance()
+    r = np.array([kd.find_n(p, 2)[1][2] for p in cen]) * 0.5
+    return cen, np.maximum(r, rmin)
 
 
 def _surface_normals(meshd, pts):
@@ -1297,6 +1323,15 @@ def _debug_geometry(cfg, res):
             add_clumps()
         markers(cd["sample"], np.maximum(0.03 * res["unit"],
                                          cd["size"] * 0.06))
+    elif mode == 'SPHERES':
+        sp = (cd or {}).get("spheres")
+        if sp is not None and len(sp[0]):
+            tv, tf = hemisphere_template(-1.01, segments=16, rings=8)
+            for c, r in zip(sp[0], sp[1]):
+                i0 = count[0]
+                vparts.append(c + tv * float(r))
+                faces.extend(tuple(i0 + i for i in f) for f in tf)
+                count[0] += len(tv)
     elif mode in ('CARDS_FLAT', 'NORMALS'):
         quads(cd["verts"])
         if mode == 'NORMALS':

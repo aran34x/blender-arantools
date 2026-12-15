@@ -984,6 +984,8 @@ def toggle_part(context, tree, part):
                         part, "This tree has no leaves")
         if not show and obj.mode != 'OBJECT':
             return "Leave Edit Mode first"
+        if _DEBUG_HID_KEY in obj.keys():
+            del obj[_DEBUG_HID_KEY]      # the artist's eye wins
         if part in ('VOLUME', 'NORMALS') and show:
             obj.display_type = 'WIRE'
         ok = _set_shown(obj, show)
@@ -994,18 +996,34 @@ def toggle_part(context, tree, part):
     return None
 
 
+_DEBUG_HID_KEY = "_arantools_debug_hid"
+
+
+def leaf_debug_visibility(tree, mode):
+    """Helper Spheres view: hide the leaves (remembered on them); any other
+    view: show them again if a debug view hid them. Leaves the artist hid
+    with the eye stay hidden."""
+    lv = leaves_obj_of(tree)
+    if lv is None:
+        return
+    if mode == 'SPHERES':
+        if _visible(lv) and _set_shown(lv, False):
+            lv[_DEBUG_HID_KEY] = True
+            keep_selection(bpy.context, tree)
+    elif lv.get(_DEBUG_HID_KEY):
+        del lv[_DEBUG_HID_KEY]
+        _set_shown(lv, True)
+
+
 def _write_leaf_outputs(tree, lv, res, lcfg):
     """Final cards into the leaves object; a debug view (if any) into its
     own overlay object (wire, in front, never rendered)."""
     _lg.write_leaves(lv.data, res, lcfg)
     lv.update_tag()
-    # Old files: the removed "Twigs Only" debug view hid the leaves.
-    if lv.get("_arantools_debug_hid"):
-        del lv["_arantools_debug_hid"]
-        try:
-            lv.hide_set(False)
-        except RuntimeError:
-            pass
+    # The leaves hidden by a debug view come back once it is off (also
+    # old files from the removed "Twigs Only" view).
+    if lv.get(_DEBUG_HID_KEY) and lcfg.debug != 'SPHERES':
+        leaf_debug_visibility(tree, lcfg.debug)
     if res.get("debug") is None:
         _remove_debug_obj(tree)
         return
@@ -1018,10 +1036,11 @@ def _write_leaf_outputs(tree, lv, res, lcfg):
         dbg.parent = tree
         dbg.matrix_parent_inverse.identity()
         dbg[LEAFDEBUG_OF_KEY] = tree
-        dbg.display_type = 'WIRE'
-        dbg.show_in_front = True
         dbg.hide_render = True
         dbg.hide_select = True
+    solid = lcfg.debug == 'SPHERES'
+    dbg.display_type = 'SOLID' if solid else 'WIRE'
+    dbg.show_in_front = not solid
     _lg.write_debug(dbg.data, res)
     dbg.update_tag()
 
@@ -2219,7 +2238,17 @@ def _leaf_volume_body(box, tree, props):
 
 def _leaf_debug_body(box, props):
     box.prop(props, "leaf_debug", text="Show")
-    if props.leaf_debug != 'FINAL':
+    if props.leaf_debug == 'SPHERES':
+        src = props.leaf_normal_source
+        if props.leaf_style == 'CLUMPS' and props.leaf_method != 'TWIGS':
+            src = 'CLUMPS'
+        if src in ('CLUMPS', 'RANDOM', 'CENTER'):
+            box.label(text="Spheres shown instead of the leaves.",
+                      icon='INFO')
+        else:
+            box.label(text="This Normals source has no spheres.",
+                      icon='ERROR')
+    elif props.leaf_debug != 'FINAL':
         box.label(text="Wire overlay on top of the leaves (not rendered).",
                   icon='INFO')
     else:
