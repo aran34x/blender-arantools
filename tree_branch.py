@@ -286,6 +286,18 @@ def _eval_taper(curves, label, t):
     return mapping.evaluate(curve, t)
 
 
+
+def _leaf_debug_changed(props, context):
+    """The Helper Spheres view hides the leaves while it is on."""
+    from . import tree_object as _to
+    try:
+        tree = _to.tree_of(active_obj(context))
+    except Exception:
+        tree = None
+    if tree is not None:
+        _to.leaf_debug_visibility(tree, props.leaf_debug)
+
+
 class ARANTOOLS_TreeBranch_Props(bpy.types.PropertyGroup):
     """Persistent N-panel settings for the Branch Skeleton tool.
 
@@ -669,8 +681,13 @@ class ARANTOOLS_TreeBranch_Props(bpy.types.PropertyGroup):
                ('CARDS_FLAT', "4 Cards (flat normals)", "Cards without the "
                 "smoothed hemisphere normals"),
                ('NORMALS', "5 Normals", "Cards + a tick along every "
-                "smoothed normal")),
-        default='FINAL')
+                "smoothed normal"),
+               ('SPHERES', "Helper Spheres", "The spheres the leaf normals "
+                "point away from (Normals source Helper Spheres, Random "
+                "Spheres or Crown Centre), shown solid INSTEAD of the "
+                "leaves (the leaves come back when you leave this view)")),
+        default='FINAL', update=lambda self, ctx: _leaf_debug_changed(
+            self, ctx))
     leaf_method: bpy.props.EnumProperty(
         name="Method", description="How the leaves are placed",
         items=(('VOLUME', "Cards First", "Cards scattered on (and in) the "

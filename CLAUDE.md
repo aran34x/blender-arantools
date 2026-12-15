@@ -338,8 +338,13 @@ rebuilds. Steps in `plan()`:
      switches the tab; Wood / Twigs select `wood_shown_obj`.
    - Edit Mode: only the object being edited can't be hidden. A part
      whose collection is hidden / excluded gives a warning, no error.
-   - No active object or a non-tree: the panel lists the scene's trees
-     (`_draw_tree_list`: name field + select, `arantools.tree_pick`).
+   - No active object, a non-tree, or NOTHING SELECTED in Object Mode
+     (`_nothing_selected`; Blender keeps an active object after a
+     deselect): the panel is only the scene's trees (`_draw_tree_list`:
+     name field + select, `arantools.tree_pick`) and **New Tree**
+     (`tree_make(new=True)`, ignores the active object). Exception: a
+     HIDDEN active tree part (everything hidden) keeps the tree's panel
+     and eye row; `keep_selection` re-selects it once it is shown again.
    - **One collection per tree** (`ensure_tree_collection`, end of every
      `_rebuild` and on pick): `tree["arantools_tree_collection"]`, made
      under the skeleton's collection; every part in `tree_parts` (incl.
@@ -375,6 +380,12 @@ skeleton segment tangent; Twigs First: own twig), Up, Toward Point
 Reach fade); strength min(1, Σ|w|); steers like the guides.
 **Debug** views go to `<Tree>_LeafDebug` (wire overlay, in front, not
 rendered, `["arantools_leafdebug_of"]`); the leaves always stay final.
+`Helper Spheres` (SPHERES) draws the normal source's spheres SOLID
+(`cards["spheres"]`: clump spheres; twig-end / random centres sized half
+the distance to the nearest other centre, `_point_spheres`; crown centre)
+and HIDES the leaves (`leaf_debug_visibility`, flag `_arantools_debug_hid`
+on the leaves; any other view shows them again; the Leaves eye clears the
+flag so the artist's choice wins).
 **Volume signature** hashes the EVALUATED volume (modifiers count).
 Cards carry FACE `card_id` (a crossed card / a
 spray is one id; LOD Remove groups by it) and POINT `Leaf`.
