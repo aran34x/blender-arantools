@@ -229,6 +229,10 @@ def _apply_knobs(branches, knob_edges):
                 b["vert_indices"] = vi[:keep]
                 b["knob"] = chain[k] if k > 0 or b["entry_vert_idx"] < 0 \
                     else vi[0]
+                # Marked on the branch's first edge: the branch IS the
+                # knob (a stub), not a branch: no twigs / leaves on it, no
+                # twig material.
+                b["is_knob"] = k == 0 and b["parent_id"] >= 0
                 break
     return branches
 
@@ -332,7 +336,7 @@ def skeleton_segments(skel_obj, root_index, thickness=1.0):
     co, rad = sk["co"], sk["radius"]
     out = []
     for b in sk["branches"]:
-        if b.get("cut"):
+        if b.get("cut") or b.get("is_knob"):
             continue
         idx = list(b["vert_indices"])
         if b["entry_vert_idx"] >= 0:
@@ -1235,6 +1239,7 @@ def generate(skel_obj, root_index, cfg, twigs=None):
                   "radius": p_rad},
         "n_branches": len(items),
         "n_skeleton_branches": len(branches),   # higher ids are twigs
+        "knob_ids": {b["id"] for b in branches if b.get("is_knob")},
         "face_branch": f_kind,
         "branch_ranges": ranges,
         "connect": cfg.connect,
@@ -1433,6 +1438,7 @@ def assign_material_indices(mesh, g):
                 rmax[b] = r
         trunk = max(rmax.values())
         small = {b for b, r in rmax.items() if r < frac * trunk}
+        small -= g.get("knob_ids", set())      # knobs stay bark
     fa = mesh.attributes.get("branch_id_face")
     if fa is None or fa.domain != 'FACE':
         fa = mesh.attributes.get("branch_id")

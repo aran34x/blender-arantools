@@ -424,13 +424,15 @@ def _outer_branch_paths(tree, root, thickness, levels):
         if (b["parent_id"] in roots or zs[0] < root_z
                 or sum(z < root_z for z in zs) * 2 > len(zs)):
             roots.add(b["id"])
+    # Knob stubs are not branches: they neither hold leaves nor stop
+    # their parent from being outermost.
     kids = {}
     for b in br:
-        if b["id"] not in roots:
+        if b["id"] not in roots and not b.get("is_knob"):
             kids.setdefault(b["parent_id"], []).append(b["id"])
     pick = {b["id"] for b in br if not kids.get(b["id"])
             and b["parent_id"] >= 0 and b["id"] not in roots
-            and not b.get("cut")}
+            and not b.get("cut") and not b.get("is_knob")}
     ring = set(pick)
     for _l in range(1, max(1, int(levels))):
         ring = {by_id[i]["parent_id"] for i in ring
