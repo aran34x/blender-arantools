@@ -554,6 +554,7 @@ def generate(skel_obj, root_index, cfg, twigs=None):
                   "branch_base_y": p_by, "branch_base_z": p_bz,
                   "radius": p_rad},
         "n_branches": len(items),
+        "n_skeleton_branches": len(branches),   # higher ids are twigs
         "face_branch": f_kind,
         "connect": cfg.connect,
         "weld_smooth": cfg.weld_smooth,
@@ -625,12 +626,23 @@ def write_mesh(mesh, g):
         a.data.foreach_set("value", fb)
         a = mesh.attributes.new("branch_base_z_face", 'FLOAT', 'FACE')
         a.data.foreach_set("value", [base_z_of.get(b, 0.0) for b in fb])
+        # Twigs stay out of the boolean union (they only poke into their
+        # branch): the EXACT self-union gets very slow with every extra
+        # piece (48 twigs: ~20 s), so they're joined back unchanged.
+        n_sk = g.get("n_skeleton_branches", len(fb) and max(fb) + 1)
+        a = mesh.attributes.new(TWIG_ATTR, 'BOOLEAN', 'FACE')
+        a.data.foreach_set("value", [b >= n_sk for b in fb])
         a = mesh.attributes.new("weld_n", 'FLOAT_VECTOR', 'POINT')
         a.data.foreach_set("vector",
                            [c for n in g["normals"] for c in n])
-        if connect_mesh(mesh):
+        joined = connect_mesh(mesh)
+        if joined:
             _finish_connected(mesh, g.get("weld_smooth", 3),
                               g.get("weld_rings", 3))
+        ta = mesh.attributes.get(TWIG_ATTR)
+        if ta is not None:
+            mesh.attributes.remove(ta)
+        if joined:
             mesh.update()
             return
     if g.get("normals") and len(g["normals"]) == len(mesh.vertices):
@@ -644,7 +656,8 @@ def write_mesh(mesh, g):
 # Connect: boolean-union all branches into one connected mesh
 # ============================================================================
 
-UNION_GROUP = "AranTools_WoodConnect"
+UNION_GROUP = "AranTools_WoodConnect2"   # 2: twigs bypass the union
+TWIG_ATTR = "_arantools_twig"           # FACE bool, removed after
 
 
 def _union_group(solver):
@@ -659,6 +672,11 @@ def _union_group(solver):
                             socket_type='NodeSocketGeometry')
     gi = ng.nodes.new('NodeGroupInput')
     go = ng.nodes.new('NodeGroupOutput')
+    na = ng.nodes.new('GeometryNodeInputNamedAttribute')
+    na.data_type = 'BOOLEAN'
+    na.inputs['Name'].default_value = TWIG_ATTR
+    sep = ng.nodes.new('GeometryNodeSeparateGeometry')
+    sep.domain = 'FACE'
     bo = ng.nodes.new('GeometryNodeMeshBoolean')
     bo.operation = 'UNION'
     bo.solver = solver
@@ -666,8 +684,13 @@ def _union_group(solver):
         bo.inputs['Self Intersection'].default_value = True
     if 'Hole Tolerant' in bo.inputs:
         bo.inputs['Hole Tolerant'].default_value = True
-    ng.links.new(gi.outputs[0], bo.inputs['Mesh 2'])
-    ng.links.new(bo.outputs[0], go.inputs[0])
+    join = ng.nodes.new('GeometryNodeJoinGeometry')
+    ng.links.new(gi.outputs[0], sep.inputs['Geometry'])
+    ng.links.new(na.outputs['Attribute'], sep.inputs['Selection'])
+    ng.links.new(sep.outputs['Inverted'], bo.inputs['Mesh 2'])
+    ng.links.new(bo.outputs[0], join.inputs[0])
+    ng.links.new(sep.outputs['Selection'], join.inputs[0])
+    ng.links.new(join.outputs[0], go.inputs[0])
     return ng
 
 
@@ -768,10 +791,17 @@ def _finish_connected(mesh, smooth_iters=3, rings=3):
                     seen.add(o)
                     stack.append(o)
         islands.append(isl)
+    twig_lay = bm.faces.layers.bool.get(TWIG_ATTR)
+
+    def _is_twig(isl):
+        if twig_lay is None:
+            return False
+        return any(f[twig_lay] for f in isl[0].link_faces)
     if len(islands) > 1:
         biggest = max(len(i) for i in islands)
         junk = [v for isl in islands
-                if len(isl) < max(12, biggest * 0.01) for v in isl]
+                if len(isl) < max(12, biggest * 0.01)
+                and not _is_twig(isl) for v in isl]
         if junk:
             bmesh.ops.delete(bm, geom=junk, context='VERTS')
     bm.verts.index_update()
