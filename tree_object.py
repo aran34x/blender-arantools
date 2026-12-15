@@ -379,9 +379,10 @@ def ensure_leaves_obj(tree):
     return lv
 
 
-def plan_leaves(tree, props, root, depsgraph=None, **over):
+def plan_leaves(tree, props, root, depsgraph=None, twigs_from=None, **over):
     """(result dict, LeafSettings) for the tree's leaf volume, or
-    (None, None) without one. Deterministic (seeded)."""
+    (None, None) without one. Deterministic (seeded). twigs_from: see
+    tree_leaves_gen.plan()."""
     vol = volume_of(tree)
     if vol is None:
         return None, None
@@ -401,7 +402,8 @@ def plan_leaves(tree, props, root, depsgraph=None, **over):
             tree, root, props.wood_thickness, props.leaf_branch_levels)
     return _lg.plan(tree, vol, segs, trunk_r, cfg, dg,
                     guides=guides_of(tree),
-                    normals_obj=normals_mesh_of(tree)), cfg
+                    normals_obj=normals_mesh_of(tree),
+                    twigs_from=twigs_from), cfg
 
 
 def _outer_branch_paths(tree, root, thickness, levels):
@@ -465,14 +467,24 @@ class _EditProxy:
         return self._tree.get(*a)
 
 
-def rebuild_tree(tree, props, preview=False):
+_plan_stash = {}   # skeleton session_uid → (signature, plan of that build)
+_twig_stash = {}   # skeleton session_uid → (wood signature, twig paths)
+
+
+def rebuild_tree(tree, props, preview=False, sig=None):
     """Bake the skeleton, regenerate the Wood and (with a leaf volume) the
     leaf cards + twigs. Returns (message or None, note).
 
     preview=True skips the slow boolean union of Connect Meshes (the
     tubes just overlap at the junctions): used by the live watcher while
     the artist is still dragging, the full build follows once they stop.
-    In Edit Mode it reads the live edit mesh."""
+    In Edit Mode it reads the live edit mesh.
+
+    sig: the watcher's signature of what is being built. The plan (bake,
+    leaf plan, generated wood arrays) is kept under it, and a later call
+    with the SAME signature reuses it: the full build that follows a
+    preview only has to do the union. Without sig (Make Tree, Recalculate,
+    LODs) everything is always computed afresh."""
     tmp = None
     src = tree
     if tree.mode == 'EDIT':
@@ -480,23 +492,38 @@ def rebuild_tree(tree, props, preview=False):
         tmp = tree.data.copy()
         src = _EditProxy(tree, tmp)
     try:
-        return _rebuild(tree, src, props, preview)
+        return _rebuild(tree, src, props, preview, sig)
     finally:
         if tmp is not None:
             bpy.data.meshes.remove(tmp)
 
 
-def _rebuild(tree, src, props, preview):
+def _rebuild(tree, src, props, preview, sig=None):
     root, note = _resolve_root(src.data)
     if root is None:
         return None, note
-    msg = _tb.bake_skeleton(src, props, root)
-    res, lcfg = plan_leaves(src, props, root)
+    key = tree.session_uid
+    plan = _plan_stash.get(key) if sig is not None else None
+    if plan is not None and plan[0] == sig and tree.mode != 'EDIT':
+        msg, res, lcfg, g = plan[1]
+    else:
+        msg = _tb.bake_skeleton(src, props, root)
+        res, lcfg = plan_leaves(src, props, root)
+        g = _gen.generate(src, root, _gen.GenSettings(props),
+                          twigs=res["twigs"] if res else None)
+        _plan_stash.clear()          # (one tree's arrays are plenty)
+        if sig is not None and tree.mode != 'EDIT':
+            _plan_stash[key] = (sig, (msg, res, lcfg, g))
     twigs = res["twigs"] if res else None
+    # The twigs of this build, for card-only changes (rebuild_leaves_only).
+    _twig_stash.pop(key, None)
+    if res is not None and sig is not None and tree.mode != 'EDIT':
+        if len(_twig_stash) > 8:
+            _twig_stash.clear()
+        _twig_stash[key] = (sig[0], res.get("twig_paths"))
     wood = ensure_wood(tree)
-    g = _gen.generate(src, root, _gen.GenSettings(props), twigs=twigs)
-    if preview:
-        g["connect"] = False
+    # (a copy of the dict: the stashed plan keeps its own Connect setting)
+    g = dict(g, connect=False) if preview else g
     _gen.write_mesh(wood.data, g)
     if not preview:
         # After a sculpt bake the Wood keeps the sculpt's shape.
@@ -1085,9 +1112,12 @@ def _materials_update(self, context):
         apply_materials(self)
 
 
-def rebuild_leaves_only(tree, props):
+def rebuild_leaves_only(tree, props, sig=None):
     """Only card settings changed: rewrite the leaf cards, leave the
-    skeleton and the wood alone (the twigs don't depend on the cards)."""
+    skeleton and the wood alone (the twigs don't depend on the cards).
+    sig: the watcher's signature; when its wood part is the one the twigs
+    of the last build were grown for, those twigs are reused instead of
+    grown again (most of the time of a card change on a twiggy tree)."""
     vol = volume_of(tree)
     if vol is None:
         return False
@@ -1097,7 +1127,13 @@ def rebuild_leaves_only(tree, props):
     root, _note = _resolve_root(src.data)
     if root is None:
         return False
-    res, lcfg = plan_leaves(src, props, root)
+    kept = _twig_stash.get(tree.session_uid) if sig is not None else None
+    res, lcfg = plan_leaves(
+        src, props, root,
+        twigs_from=(kept[1] if kept is not None and kept[0] == sig[0]
+                    and kept[1] is not None else None))
+    if sig is not None and kept is None:
+        _twig_stash[tree.session_uid] = (sig[0], res.get("twig_paths"))
     lv = ensure_leaves_obj(tree)
     _write_leaf_outputs(tree, lv, res, lcfg)
     lv["arantools_cards"] = res["n_cards"]
@@ -1125,7 +1161,8 @@ def _signature(obj, props):
         ed = [v.index for e in bm.edges for v in e.verts]
         kl = bm.edges.layers.bool.get(_gen.KNOB_ATTR)
         tl = bm.edges.layers.bool.get(_gen.TWISTER_ATTR)
-        knobs = (tuple(e.index for e in bm.edges
+        knobs = (_knob_vals_bm(bm),
+                 tuple(e.index for e in bm.edges
                        if _mark_flag(e, 'KNOB', kl)),
                  tuple(e.index for e in bm.edges
                        if _mark_flag(e, 'TWISTER', tl)))
@@ -1134,7 +1171,8 @@ def _signature(obj, props):
         mesh.vertices.foreach_get("co", co)
         ed = [0] * (len(mesh.edges) * 2)
         mesh.edges.foreach_get("vertices", ed)
-        knobs = (tuple(np.nonzero(_knob_mask(mesh))[0].tolist()),
+        knobs = (_knob_vals_mesh(mesh),
+                 tuple(np.nonzero(_knob_mask(mesh))[0].tolist()),
                  tuple(np.nonzero(_knob_mask(mesh, 'TWISTER'))[0].tolist()))
     curves = []
     for label in (_tb.CURVE_TRUNK, _tb.CURVE_BRANCH, _tb.CURVE_ROOT):
@@ -1294,7 +1332,7 @@ def _watch():
         if (old != sig and not editing and isinstance(old, tuple)
                 and old[0] == sig[0] and key not in _pending):
             # Only card settings moved: the wood stays, cards are instant.
-            if rebuild_leaves_only(tree, props):
+            if rebuild_leaves_only(tree, props, sig):
                 _last_sig[skey] = sig
                 _redraw(ctx)
                 return 0.05
@@ -1304,7 +1342,7 @@ def _watch():
                 tree.update_from_editmode()
             if not is_skeleton_mesh(tree.data):
                 return 0.25
-            rebuild_tree(tree, props, preview=True)
+            rebuild_tree(tree, props, preview=True, sig=sig)
             _last_sig[skey] = sig
             if editing:
                 # What we bake into the mesh in Edit Mode is overwritten
@@ -1320,7 +1358,7 @@ def _watch():
             # Edit Mode keeps the quick preview (a full build would stall
             # a drag the artist only paused); leaving it builds in full.
             if not editing and is_skeleton_mesh(tree.data):
-                rebuild_tree(tree, props)
+                rebuild_tree(tree, props, sig=sig)
                 _redraw(ctx)
     except Exception as e:  # never let the timer die
         print("arantools tree watcher:", e)
@@ -2931,6 +2969,63 @@ def _wood_twist(box, props):
     box.prop(props, "wood_variety_seed")
 
 
+def _knob_vals_mesh(me):
+    out = []
+    for name in (_gen.KNOB_SIZE_ATTR, _gen.KNOB_STUB_ATTR):
+        a = me.attributes.get(name)
+        if a is not None and a.domain == 'EDGE':
+            v = np.zeros(len(me.edges), dtype=np.float32)
+            a.data.foreach_get("value", v)
+            out.append(hash(v.tobytes()))
+    return tuple(out)
+
+
+def _knob_vals_bm(bm):
+    out = []
+    for name in (_gen.KNOB_SIZE_ATTR, _gen.KNOB_STUB_ATTR):
+        lay = bm.edges.layers.float.get(name)
+        if lay is not None:
+            out.append(hash(tuple(e[lay] for e in bm.edges)))
+    return tuple(out)
+
+
+def _sel_knob_edges(create=None):
+    """Edit Mode skeleton: (bmesh, selected knob edges, layer of `create`
+    made if missing)."""
+    obj = bpy.context.edit_object
+    if obj is None or obj.type != 'MESH' or not obj.get("arantools_tree"):
+        return None, [], None
+    bm = bmesh.from_edit_mesh(obj.data)
+    lay = None
+    if create is not None:
+        # Make the layer BEFORE collecting edges: a new layer frees the
+        # BMEdge references taken earlier.
+        lay = bm.edges.layers.float.get(create) \
+            or bm.edges.layers.float.new(create)
+    kl = bm.edges.layers.bool.get(_gen.KNOB_ATTR)
+    edges = [e for e in bm.edges if e.select and _mark_flag(e, 'KNOB', kl)]
+    return bm, edges, lay
+
+
+def _knob_get(name):
+    _bm, edges, _l = _sel_knob_edges()
+    if not edges:
+        return 1.0
+    lay = _bm.edges.layers.float.get(name)
+    v = edges[0][lay] if lay is not None else 0.0
+    return v if v > 0 else 1.0
+
+
+def _knob_set(name, value):
+    bm, edges, lay = _sel_knob_edges(create=name)
+    if not edges or lay is None:
+        return
+    for e in edges:
+        e[lay] = value
+    bmesh.update_edit_mesh(bpy.context.edit_object.data,
+                           loop_triangles=False, destructive=False)
+
+
 def _knob_mask(me, kind='KNOB'):
     """Object Mode: bool per edge, the kind's attribute or display flag
     (knob: seam, twister: sharp)."""
@@ -2979,6 +3074,19 @@ def _skeleton_knobs(layout, tree):
                      icon='RESTRICT_SELECT_OFF').kind = kind
     box.label(text="Knob = cut stub (red), Twister = braided "
               "strands (cyan).", icon='INFO')
+    # Per-knob size: the selected knob edges (Edit Mode).
+    if tree.mode == 'EDIT':
+        _bm, edges, _l = _sel_knob_edges()
+        if edges:
+            wm = bpy.context.window_manager
+            col = box.column(align=True)
+            col.label(text=f"Selected knob(s): {len(edges)}",
+                      icon='MESH_CONE')
+            col.prop(wm, "arantools_knob_size")
+            col.prop(wm, "arantools_knob_stub")
+        else:
+            box.label(text="Select a knob edge to set its own size.",
+                      icon='RESTRICT_SELECT_OFF')
 
 
 def _wood_knobs(box, tree, props):
@@ -3361,6 +3469,19 @@ classes = [
 def register():
     for cls in classes:
         bpy.utils.register_class(cls)
+    bpy.types.WindowManager.arantools_knob_size = bpy.props.FloatProperty(
+        name="Knob Radius ×", description="This knob's radius, × the "
+        "branch radius at the knob (Wood → Knob Shape scales it further). "
+        "Applies to the selected knob edges",
+        min=0.05, soft_max=4.0, default=1.0,
+        get=lambda self: _knob_get(_gen.KNOB_SIZE_ATTR),
+        set=lambda self, v: _knob_set(_gen.KNOB_SIZE_ATTR, v))
+    bpy.types.WindowManager.arantools_knob_stub = bpy.props.FloatProperty(
+        name="Stub Length ×", description="This knob's stub length, × the "
+        "Wood → Knob Shape Stub Length. Applies to the selected knob edges",
+        min=0.05, soft_max=4.0, default=1.0,
+        get=lambda self: _knob_get(_gen.KNOB_STUB_ATTR),
+        set=lambda self, v: _knob_set(_gen.KNOB_STUB_ATTR, v))
     bpy.types.Object.arantools_tree_leaves = bpy.props.PointerProperty(
         name="Leaves Object",
         description="The separate mesh your leaves are generated on. It "
@@ -3419,6 +3540,9 @@ def register():
 
 
 def unregister():
+    for name in ("arantools_knob_size", "arantools_knob_stub"):
+        if hasattr(bpy.types.WindowManager, name):
+            delattr(bpy.types.WindowManager, name)
     _stop_watcher()
     del bpy.types.Object.arantools_tree_wood
     del bpy.types.Object.arantools_tree_leaf_volume

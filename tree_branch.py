@@ -22,6 +22,7 @@ real bark geometry along the skeleton.
 import math
 import bpy
 import bmesh
+import numpy as np
 from mathutils import Vector
 from bpy.types import Operator
 
@@ -106,6 +107,35 @@ def _build_branches(bm, root_vert):
 
     walk(root_vert, None, -1, 0, -1)
     return branches
+
+
+_BRANCH_MEMO = {}      # (root, positions, edges) → branches
+
+
+def build_branches(mesh, root_index):
+    """_build_branches() for a mesh datablock (Object Mode data), with the
+    last few results remembered: one rebuild asks for the same walk three
+    times (bake, leaves planner, wood generator) and a rebuild that only
+    changed settings asks for it again. The key is the mesh's content, so
+    any edit to the skeleton walks afresh. Returns new dicts every time
+    (callers add keys to them / cut their vertex lists)."""
+    n_v, n_e = len(mesh.vertices), len(mesh.edges)
+    co = np.empty(n_v * 3, dtype=np.float32)
+    mesh.vertices.foreach_get("co", co)
+    ev = np.empty(n_e * 2, dtype=np.int32)
+    mesh.edges.foreach_get("vertices", ev)
+    key = (int(root_index), co.tobytes(), ev.tobytes())
+    hit = _BRANCH_MEMO.get(key)
+    if hit is None:
+        bm = bmesh.new()
+        bm.from_mesh(mesh)
+        bm.verts.ensure_lookup_table()
+        hit = _build_branches(bm, bm.verts[root_index])
+        bm.free()
+        if len(_BRANCH_MEMO) >= 4:
+            _BRANCH_MEMO.pop(next(iter(_BRANCH_MEMO)))
+        _BRANCH_MEMO[key] = hit
+    return [dict(b, vert_indices=list(b["vert_indices"])) for b in hit]
 
 
 # ============================================================================
@@ -1165,7 +1195,7 @@ def bake_skeleton(obj, props, root_index):
     bm.verts.ensure_lookup_table()
     root = bm.verts[root_index]
 
-    branches = _build_branches(bm, root)
+    branches = build_branches(obj.data, root_index)
 
     # Build a (min,max)→edge-index lookup for stamping edge-domain attrs.
     bm.edges.ensure_lookup_table()
@@ -1323,16 +1353,18 @@ def bake_skeleton(obj, props, root_index):
         old = mesh.attributes.get("radius")
         if (old is not None and old.domain == 'POINT'
                 and old.data_type == 'FLOAT'):
-            for i in range(min(len(old.data), n_v)):
-                v = old.data[i].value
-                if v > 0.0:
-                    radius[i] = v
+            prev = [0.0] * len(old.data)
+            old.data.foreach_get("value", prev)
+            for i in range(min(len(prev), n_v)):
+                if prev[i] > 0.0:
+                    radius[i] = prev[i]
     if props.preserve_tilt:
         old = mesh.attributes.get("tilt")
         if (old is not None and old.domain == 'POINT'
                 and old.data_type == 'FLOAT'):
-            for i in range(min(len(old.data), n_v)):
-                tilt[i] = old.data[i].value
+            prev = [0.0] * len(old.data)
+            old.data.foreach_get("value", prev)
+            tilt[:min(len(prev), n_v)] = prev[:n_v]
 
     values_map = {
         "branch_id":       edge_branch_id,
@@ -1354,9 +1386,9 @@ def bake_skeleton(obj, props, root_index):
     }
     for name, dtype, domain in _ATTR_SPEC:
         attr = _ensure_attribute(mesh, name, dtype, domain)
-        vals = values_map[name]
-        for i, v in enumerate(vals):
-            attr.data[i].value = v
+        # (one call per attribute: a Python loop per element was a third
+        # of the bake)
+        attr.data.foreach_set("value", values_map[name])
 
 
     unreachable_edges = sum(1 for bid in edge_branch_id if bid < 0)
