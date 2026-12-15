@@ -806,6 +806,18 @@ class ARANTOOLS_TreeBranch_Props(bpy.types.PropertyGroup):
     leaf_normal_spheres: bpy.props.IntProperty(
         name="Spheres", description="How many random spheres", default=12,
         min=1, soft_max=100, max=2000)
+    leaf_sphere_blend: bpy.props.FloatProperty(
+        name="Blend", description="Leaf normals come from the helper "
+        "spheres melted into one smooth blob (like a smooth remesh), so "
+        "leaves between two spheres don't flip. 0 = hard spheres, higher "
+        "= softer, rounder blob (× the typical sphere size)",
+        default=0.5, min=0.0, soft_max=2.0, max=10.0)
+    leaf_show_spheres: bpy.props.BoolProperty(
+        name="Show Spheres", description="Show the helper spheres instead "
+        "of the leaves (same as Debug View → Helper Spheres)",
+        get=lambda self: self.leaf_debug == 'SPHERES',
+        set=lambda self, v: setattr(self, "leaf_debug",
+                                    'SPHERES' if v else 'FINAL'))
     leaf_normal_seed: bpy.props.IntProperty(
         name="Seed", description="Random spheres and noise", default=3,
         min=0)

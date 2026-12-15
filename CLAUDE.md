@@ -301,7 +301,13 @@ rebuilds. Steps in `plan()`:
    twig-end sphere), SURFACE (volume smooth normal at the nearest point,
    BVH, `_surface_normals`), TWIG (radial from the twig / nearest skeleton
    or twig axis, `_nearest_axis`), RANDOM (`Spheres` random centres inside
-   the volume, own seed), CENTER (volume bbox centre), MESH (a separate
+   the volume, own seed), CENTER (volume bbox centre). CLUMPS / RANDOM
+   use the SMOOTH UNION of the spheres (`_blob_normals`: gradient of
+   smooth-min(|x−c|−r), softness `Blend` (`leaf_sphere_blend`) × median
+   radius, 8 nearest spheres per card) — the nearest sphere alone jumped
+   between centres and flipped neighbours; Clumps style (Cards First)
+   keeps its own hemisphere. `Show Spheres` checkbox (`leaf_show_spheres`,
+   get/set on `leaf_debug == 'SPHERES'`) sits in the block. MESH (a separate
    Normals Mesh `obj.arantools_tree_normals_mesh`, `["arantools_normals_of"]`;
    **New** copies the volume, wire, not rendered; its evaluated geometry is
    in the watcher's card signature; an eye next to the picker and a

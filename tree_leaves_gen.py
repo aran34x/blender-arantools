@@ -174,6 +174,7 @@ class LeafSettings:
         "normal_noise_scale": ("leaf_normal_noise_scale", 1.0),
         "normal_spheres": ("leaf_normal_spheres", 12),
         "normal_seed": ("leaf_normal_seed", 3),
+        "sphere_blend": ("leaf_sphere_blend", 0.5),
     }
 
     def __init__(self, props, **over):
@@ -203,7 +204,7 @@ CARD_ONLY_PROPS = (
     "leaf_branch_levels", "leaf_spread", "leaf_virtual_count",
     "leaf_virtual_length", "leaf_virtual_angle", "leaf_spread_radius",
     "leaf_normal_noise", "leaf_normal_noise_scale",
-    "leaf_normal_spheres", "leaf_normal_seed")
+    "leaf_normal_spheres", "leaf_normal_seed", "leaf_sphere_blend")
 
 
 # ============================================================================
@@ -923,9 +924,8 @@ def _plan_cards(cfg, unit, vol, vtotal, clumps, gsegs=None, twigs=None,
         cen, _nn = _sample_inside(nrng, max(1, int(cfg.normal_spheres)),
                                   vol)
         if len(cen):
-            d = np.sum((pos[:, None, :] - cen[None]) ** 2, axis=2)
-            sn = _norm(verts - cen[np.argmin(d, axis=1)][:, None, None, :])
             spheres = _point_spheres(cen, unit)
+            sn = _blob_normals(verts, pos, spheres, cfg.sphere_blend)
     elif src == 'CENTER' and vol is not None:
         c = (vol["co"].min(0) + vol["co"].max(0)) * 0.5
         sn = _norm(verts - c)
@@ -933,7 +933,6 @@ def _plan_cards(cfg, unit, vol, vtotal, clumps, gsegs=None, twigs=None,
             [0.5 * float(np.min(vol["co"].max(0) - vol["co"].min(0)))]))
     if sn is None:
         if soft_center is not None:
-            sn = _norm(verts - soft_center[:, None, None, :])
             if not twig_mode and len(clumps["center"]):
                 spheres = (clumps["center"], clumps["scale"])
             elif twig_spheres is not None:
@@ -941,6 +940,11 @@ def _plan_cards(cfg, unit, vol, vtotal, clumps, gsegs=None, twigs=None,
             else:
                 spheres = _point_spheres(np.unique(soft_center, axis=0),
                                          unit)
+            if style == 'CLUMPS' and not twig_mode:
+                # Cards sit ON their own hemisphere: its own normal.
+                sn = _norm(verts - soft_center[:, None, None, :])
+            else:
+                sn = _blob_normals(verts, pos, spheres, cfg.sphere_blend)
         else:
             sn = np.broadcast_to(soft_n[:, None, None, :], verts.shape)
     if cfg.normal_noise > 0:
@@ -951,6 +955,40 @@ def _plan_cards(cfg, unit, vol, vtotal, clumps, gsegs=None, twigs=None,
     normals = _norm(fnc * (1 - t) + sn * t)
     return {"n": n, "verts": verts, "normals": normals, "flat": fn,
             "sample": sample, "dir": nrm, "size": s, "spheres": spheres}
+
+
+def _blob_normals(verts, pos, spheres, blend, k_near=8):
+    """Normals of the SMOOTH UNION of the helper spheres (as if they were
+    remeshed into one soft blob), not of the nearest sphere: the nearest
+    sphere jumps from one centre to the next between two spheres, which
+    flipped neighbouring leaves. f(x) = smooth-min_i(|x - c_i| - r_i) with
+    softness k = Blend × median radius; its gradient is the softmin-
+    weighted mix of the directions away from each centre. Only the
+    k_near spheres nearest each card count (the rest weigh ~0).
+    verts (n, q, 4, 3), pos (n, 3) → (n, q, 4, 3)."""
+    cen = np.asarray(spheres[0], dtype=float).reshape(-1, 3)
+    rad = np.asarray(spheres[1], dtype=float).ravel()
+    if len(cen) == 0:
+        return _norm(verts)
+    if len(cen) == 1:
+        return _norm(verts - cen[0])
+    k = max(1e-6, float(blend) * float(np.median(rad)))
+    m = min(k_near, len(cen))
+    from mathutils.kdtree import KDTree
+    kd = KDTree(len(cen))
+    for i, p in enumerate(cen):
+        kd.insert(p, i)
+    kd.balance()
+    idx = np.array([[j for _c, j, _d in kd.find_n(p, m)] for p in pos],
+                   dtype=np.int64)                          # (n, m)
+    sh = verts.shape
+    v = verts.reshape(sh[0], -1, 3)                         # (n, V, 3)
+    d = v[:, :, None, :] - cen[idx][:, None, :, :]          # (n, V, m, 3)
+    dist = np.linalg.norm(d, axis=-1)                       # (n, V, m)
+    sd = dist - rad[idx][:, None, :]
+    w = np.exp(-(sd - sd.min(axis=2, keepdims=True)) / k)
+    g = np.sum(w[..., None] * d / np.maximum(dist, 1e-9)[..., None], axis=2)
+    return _norm(g).reshape(sh)
 
 
 def _point_spheres(cen, unit):

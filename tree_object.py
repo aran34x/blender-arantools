@@ -2427,6 +2427,11 @@ def _leaf_normals(nb, tree, props):
         return
     nb.prop(props, "leaf_normal_source", text="From")
     src = props.leaf_normal_source
+    if src in ('CLUMPS', 'RANDOM', 'CENTER'):
+        r = nb.row(align=True)
+        r.prop(props, "leaf_show_spheres")
+        if src != 'CENTER':
+            r.prop(props, "leaf_sphere_blend")
     col = nb.column(align=True)
     if src == 'CLUMPS':
         if twigs:
