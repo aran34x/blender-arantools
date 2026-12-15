@@ -24,6 +24,9 @@ Branch Start, the wood settings, the taper curves, the root or the
 skeleton change.
 """
 
+import time
+
+import bmesh
 import bpy
 from bpy.types import Operator
 
@@ -334,17 +337,53 @@ def plan_leaves(tree, props, root, depsgraph=None, **over):
     return _lg.plan(tree, vol, segs, trunk_r, cfg, dg), cfg
 
 
-def rebuild_tree(tree, props):
+class _EditProxy:
+    """Stands in for a skeleton in Edit Mode: its mesh data can't be
+    written there, so the bake runs on a copy of the (synced) mesh while
+    everything else (matrix, links, custom props) comes from the tree."""
+    def __init__(self, tree, mesh):
+        object.__setattr__(self, "_tree", tree)
+        object.__setattr__(self, "data", mesh)
+
+    def __getattr__(self, name):
+        return getattr(self._tree, name)
+
+    def get(self, *a):
+        return self._tree.get(*a)
+
+
+def rebuild_tree(tree, props, preview=False):
     """Bake the skeleton, regenerate the Wood and (with a leaf volume) the
-    leaf cards + twigs (Object Mode). Returns (message or None, note)."""
-    root, note = _resolve_root(tree.data)
+    leaf cards + twigs. Returns (message or None, note).
+
+    preview=True skips the slow boolean union of Connect Meshes (the
+    tubes just overlap at the junctions): used by the live watcher while
+    the artist is still dragging, the full build follows once they stop.
+    In Edit Mode it reads the live edit mesh."""
+    tmp = None
+    src = tree
+    if tree.mode == 'EDIT':
+        tree.update_from_editmode()
+        tmp = tree.data.copy()
+        src = _EditProxy(tree, tmp)
+    try:
+        return _rebuild(tree, src, props, preview)
+    finally:
+        if tmp is not None:
+            bpy.data.meshes.remove(tmp)
+
+
+def _rebuild(tree, src, props, preview):
+    root, note = _resolve_root(src.data)
     if root is None:
         return None, note
-    msg = _tb.bake_skeleton(tree, props, root)
-    res, lcfg = plan_leaves(tree, props, root)
+    msg = _tb.bake_skeleton(src, props, root)
+    res, lcfg = plan_leaves(src, props, root)
     twigs = res["twigs"] if res else None
     wood = ensure_wood(tree)
-    g = _gen.generate(tree, root, _gen.GenSettings(props), twigs=twigs)
+    g = _gen.generate(src, root, _gen.GenSettings(props), twigs=twigs)
+    if preview:
+        g["connect"] = False
     _gen.write_mesh(wood.data, g)
     wood.update_tag()
     vol = volume_of(tree)
@@ -376,15 +415,24 @@ def rebuild_tree(tree, props):
 # ============================================================================
 
 _last_sig = {}   # skeleton session_uid → signature of the last build
+_pending = {}    # skeleton session_uid → time of the last preview build
+_SETTLE = 0.5    # s without changes before the full (connected) build
+_DIRTY = "dirty"  # _last_sig value forcing a rebuild (left Edit Mode)
 _last_active = None   # for syncing the tab with viewport selection
 
 
 def _signature(obj, props):
     mesh = obj.data
-    co = [0.0] * (len(mesh.vertices) * 3)
-    mesh.vertices.foreach_get("co", co)
-    ed = [0] * (len(mesh.edges) * 2)
-    mesh.edges.foreach_get("vertices", ed)
+    if obj.mode == 'EDIT':
+        # Live Edit Mode: the edit mesh, not the (stale) mesh data.
+        bm = bmesh.from_edit_mesh(mesh)
+        co = [c for v in bm.verts for c in v.co]
+        ed = [v.index for e in bm.edges for v in e.verts]
+    else:
+        co = [0.0] * (len(mesh.vertices) * 3)
+        mesh.vertices.foreach_get("co", co)
+        ed = [0] * (len(mesh.edges) * 2)
+        mesh.edges.foreach_get("vertices", ed)
     curves = []
     for label in (_tb.CURVE_TRUNK, _tb.CURVE_BRANCH, _tb.CURVE_ROOT):
         node = _tb.get_taper_curve_node(label)
@@ -434,27 +482,57 @@ def _watch():
                         if area.type == 'VIEW_3D':
                             area.tag_redraw()
         tree = tree_of(active)
-        if tree is None or tree.mode != 'OBJECT' or \
-                (active is not None and active.mode != 'OBJECT'):
+        if tree is None:
             return 0.25
-        if not is_skeleton_mesh(tree.data):
+        editing = tree.mode == 'EDIT'
+        if editing and active != tree:
+            return 0.25
+        if not editing and active is not None and active.mode != 'OBJECT':
             return 0.25
         props = ctx.scene.arantools_tree_branch
         sig = _signature(tree, props)
         key = tree.session_uid
-        old = _last_sig.get(key)
+        skey = ("edit", key) if editing else key
+        if not editing:
+            _last_sig.pop(("edit", key), None)
+        old = _last_sig.get(skey)
         if old is None:
-            _last_sig[key] = sig      # first look since load: no rebuild
-        elif old != sig:
-            rebuild_tree(tree, props)
-            _last_sig[key] = _signature(tree, props)
-            for win in ctx.window_manager.windows:
-                for area in win.screen.areas:
-                    if area.type == 'VIEW_3D':
-                        area.tag_redraw()
+            _last_sig[skey] = sig     # first look (load / Edit Mode entered)
+            return 0.25
+        if old != sig:
+            # Still changing (drag, slider): fast preview, full build later.
+            if editing:
+                tree.update_from_editmode()
+            if not is_skeleton_mesh(tree.data):
+                return 0.25
+            rebuild_tree(tree, props, preview=True)
+            _last_sig[skey] = sig
+            if editing:
+                # What we bake into the mesh in Edit Mode is overwritten
+                # when the artist leaves it: rebuild once more then.
+                _last_sig[key] = _DIRTY
+            _pending[key] = time.monotonic()
+            _redraw(ctx)
+            return 0.05
+        if key in _pending:
+            if time.monotonic() - _pending[key] < _SETTLE:
+                return 0.1
+            del _pending[key]
+            # Edit Mode keeps the quick preview (a full build would stall
+            # a drag the artist only paused); leaving it builds in full.
+            if not editing and is_skeleton_mesh(tree.data):
+                rebuild_tree(tree, props)
+                _redraw(ctx)
     except Exception as e:  # never let the timer die
         print("arantools tree watcher:", e)
     return 0.25
+
+
+def _redraw(ctx):
+    for win in ctx.window_manager.windows:
+        for area in win.screen.areas:
+            if area.type == 'VIEW_3D':
+                area.tag_redraw()
 
 
 _WATCH_KEY = "arantools_tree_watch"
@@ -520,11 +598,64 @@ def _volume_update(self, context):
 # Operators
 # ============================================================================
 
+# Starter trunk: Make Tree with no skeleton to work from (nothing
+# selected, an empty / single-vertex mesh, or a mesh with faces) builds a
+# straight 3-vertex trunk so the artist has a real tree to start from.
+# Height = this × Trunk Radius (default radius 1 m → a 10 m trunk).
+STARTER_TRUNK_HEIGHT_PER_RADIUS = 10.0
+
+
+def _starter_trunk(base, props):
+    """3 vertices straight up from `base`, and the 2 edges joining them."""
+    x, y, z = base
+    h = STARTER_TRUNK_HEIGHT_PER_RADIUS * props.base_radius
+    verts = [(x, y, z), (x, y, z + h * 0.5), (x, y, z + h)]
+    return verts, [(0, 1), (1, 2)]
+
+
+def _fill_starter_trunk(mesh, props):
+    """Turn an empty or single-vertex mesh into the starter trunk, keeping
+    that vertex as the trunk base (root)."""
+    base = tuple(mesh.vertices[0].co) if len(mesh.vertices) else (0, 0, 0)
+    verts, edges = _starter_trunk(base, props)
+    mesh.clear_geometry()
+    mesh.from_pydata(verts, edges, [])
+    mesh.update()
+    _tb.set_root_vert_index(mesh, 0)
+
+
+def _new_starter_skeleton(context, props):
+    """A new skeleton object at the 3D cursor holding the starter trunk;
+    becomes the only selected, active object."""
+    mesh = bpy.data.meshes.new("TreeSkeleton")
+    verts, edges = _starter_trunk((0, 0, 0), props)
+    mesh.from_pydata(verts, edges, [])
+    mesh.update()
+    _tb.set_root_vert_index(mesh, 0)
+    obj = bpy.data.objects.new("TreeSkeleton", mesh)
+    context.collection.objects.link(obj)
+    obj.location = context.scene.cursor.location
+    for o in context.selected_objects:
+        o.select_set(False)
+    obj.select_set(True)
+    context.view_layer.objects.active = obj
+    return obj
+
+
+def _can_fill_in_place(obj):
+    """An empty or single-vertex mesh (e.g. from New Tree Skeleton): safe
+    to replace with the starter trunk, nothing of the artist's is lost."""
+    m = obj.data
+    return (len(m.polygons) == 0 and len(m.edges) == 0
+            and len(m.vertices) <= 1)
+
+
 class ARANTOOLS_OT_TreeMake(Operator):
     """Turn the active vertex+edge skeleton into a tree: analyze its
 branches from the root vertex (picked automatically if none is set) and
 generate the Wood mesh with welded junctions and the full UV / color
-encoding. Run again to recalculate (it also updates by itself in
+encoding. With no skeleton selected it starts a new tree with a
+3-vertex trunk. Run again to recalculate (it also updates by itself in
 Object Mode)"""
     bl_idname  = "arantools.tree_make"
     bl_label   = "Make Tree"
@@ -532,16 +663,26 @@ Object Mode)"""
 
     @classmethod
     def poll(cls, context):
-        obj = context.active_object
-        return obj is not None and obj.type == 'MESH'
+        return context.mode in ('OBJECT', 'EDIT_MESH')
 
     def execute(self, context):
         active = context.active_object
-        tree = tree_of(active) or active
         props = context.scene.arantools_tree_branch
-        was_edit = active.mode == 'EDIT'
+        was_edit = active is not None and active.mode == 'EDIT'
         if was_edit:
             bpy.ops.object.mode_set(mode='OBJECT')
+        tree = tree_of(active)
+        if tree is None:
+            if (active is not None and active.type == 'MESH'
+                    and _can_fill_in_place(active)):
+                _fill_starter_trunk(active.data, props)
+                tree = active
+            elif (active is not None and active.type == 'MESH'
+                    and is_skeleton_mesh(active.data)):
+                tree = active
+            else:
+                tree = _new_starter_skeleton(context, props)
+                was_edit = False     # the new tree stays in Object Mode
         try:
             return self._run(tree, props)
         finally:
@@ -1116,8 +1257,14 @@ def draw_tree_panel(layout, context):
     props = context.scene.arantools_tree_branch
 
     if obj is None or obj.type != 'MESH':
+        row = layout.row()
+        row.scale_y = 1.8
+        row.operator("arantools.tree_make", text="Make Tree",
+                     icon='OUTLINER_OB_CURVES')
         col = layout.column(align=True)
-        col.label(text="Select a skeleton (vertices + edges).", icon='INFO')
+        col.label(text="Starts a new tree with a trunk.", icon='INFO')
+        col.prop(props, "base_radius", text="Trunk Radius")
+        col.separator()
         col.operator("arantools.tree_new_skeleton",
                      text="New Tree Skeleton", icon='ADD')
         return
@@ -1139,8 +1286,13 @@ def draw_tree_panel(layout, context):
                                text=f"Grow Leaves Here for '{t.name}'",
                                icon='LINKED').tree_name = t.name
                 col.separator()
-            col.label(text="To make a tree, select a skeleton", icon='INFO')
-            col.label(text="(vertices + edges only).")
+            row = col.row()
+            row.scale_y = 1.4
+            row.operator("arantools.tree_make", text="Make New Tree",
+                         icon='OUTLINER_OB_CURVES')
+            col.label(text="Starts a new tree with a trunk, or select a",
+                      icon='INFO')
+            col.label(text="skeleton (vertices + edges only).")
             col.separator()
             col.operator("arantools.tree_new_skeleton",
                          text="New Tree Skeleton", icon='ADD')
@@ -1166,7 +1318,7 @@ def draw_tree_panel(layout, context):
         row.operator("arantools.tree_make", text="Recalculate",
                      icon='FILE_REFRESH')
         if tree.mode == 'EDIT':
-            layout.label(text="Updates when you leave Edit Mode.",
+            layout.label(text="Quick preview until you leave Edit Mode.",
                          icon='INFO')
         if wood_of(tree) is None:
             layout.label(text="Wood is missing: click Recalculate.",
@@ -1251,7 +1403,8 @@ def _card_main(layout, tree, props, context):
     row.scale_y = 1.4
     row.operator("arantools.tree_make", text="Recalculate", icon='FILE_REFRESH')
     if tree.mode == 'EDIT':
-        layout.label(text="Updates when you leave Edit Mode.", icon='INFO')
+        layout.label(text="Quick preview until you leave Edit Mode.",
+                     icon='INFO')
     if wood_of(tree) is None:
         layout.label(text="Wood is missing: click Recalculate.", icon='ERROR')
     elif any(find_group_mod(tree, g) for g in _OLD_SKELETON_GROUPS):
