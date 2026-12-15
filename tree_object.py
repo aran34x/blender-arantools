@@ -520,11 +520,64 @@ def _volume_update(self, context):
 # Operators
 # ============================================================================
 
+# Starter trunk: Make Tree with no skeleton to work from (nothing
+# selected, an empty / single-vertex mesh, or a mesh with faces) builds a
+# straight 3-vertex trunk so the artist has a real tree to start from.
+# Height = this × Trunk Radius (default radius 1 m → a 10 m trunk).
+STARTER_TRUNK_HEIGHT_PER_RADIUS = 10.0
+
+
+def _starter_trunk(base, props):
+    """3 vertices straight up from `base`, and the 2 edges joining them."""
+    x, y, z = base
+    h = STARTER_TRUNK_HEIGHT_PER_RADIUS * props.base_radius
+    verts = [(x, y, z), (x, y, z + h * 0.5), (x, y, z + h)]
+    return verts, [(0, 1), (1, 2)]
+
+
+def _fill_starter_trunk(mesh, props):
+    """Turn an empty or single-vertex mesh into the starter trunk, keeping
+    that vertex as the trunk base (root)."""
+    base = tuple(mesh.vertices[0].co) if len(mesh.vertices) else (0, 0, 0)
+    verts, edges = _starter_trunk(base, props)
+    mesh.clear_geometry()
+    mesh.from_pydata(verts, edges, [])
+    mesh.update()
+    _tb.set_root_vert_index(mesh, 0)
+
+
+def _new_starter_skeleton(context, props):
+    """A new skeleton object at the 3D cursor holding the starter trunk;
+    becomes the only selected, active object."""
+    mesh = bpy.data.meshes.new("TreeSkeleton")
+    verts, edges = _starter_trunk((0, 0, 0), props)
+    mesh.from_pydata(verts, edges, [])
+    mesh.update()
+    _tb.set_root_vert_index(mesh, 0)
+    obj = bpy.data.objects.new("TreeSkeleton", mesh)
+    context.collection.objects.link(obj)
+    obj.location = context.scene.cursor.location
+    for o in context.selected_objects:
+        o.select_set(False)
+    obj.select_set(True)
+    context.view_layer.objects.active = obj
+    return obj
+
+
+def _can_fill_in_place(obj):
+    """An empty or single-vertex mesh (e.g. from New Tree Skeleton): safe
+    to replace with the starter trunk, nothing of the artist's is lost."""
+    m = obj.data
+    return (len(m.polygons) == 0 and len(m.edges) == 0
+            and len(m.vertices) <= 1)
+
+
 class ARANTOOLS_OT_TreeMake(Operator):
     """Turn the active vertex+edge skeleton into a tree: analyze its
 branches from the root vertex (picked automatically if none is set) and
 generate the Wood mesh with welded junctions and the full UV / color
-encoding. Run again to recalculate (it also updates by itself in
+encoding. With no skeleton selected it starts a new tree with a
+3-vertex trunk. Run again to recalculate (it also updates by itself in
 Object Mode)"""
     bl_idname  = "arantools.tree_make"
     bl_label   = "Make Tree"
@@ -532,16 +585,26 @@ Object Mode)"""
 
     @classmethod
     def poll(cls, context):
-        obj = context.active_object
-        return obj is not None and obj.type == 'MESH'
+        return context.mode in ('OBJECT', 'EDIT_MESH')
 
     def execute(self, context):
         active = context.active_object
-        tree = tree_of(active) or active
         props = context.scene.arantools_tree_branch
-        was_edit = active.mode == 'EDIT'
+        was_edit = active is not None and active.mode == 'EDIT'
         if was_edit:
             bpy.ops.object.mode_set(mode='OBJECT')
+        tree = tree_of(active)
+        if tree is None:
+            if (active is not None and active.type == 'MESH'
+                    and _can_fill_in_place(active)):
+                _fill_starter_trunk(active.data, props)
+                tree = active
+            elif (active is not None and active.type == 'MESH'
+                    and is_skeleton_mesh(active.data)):
+                tree = active
+            else:
+                tree = _new_starter_skeleton(context, props)
+                was_edit = False     # the new tree stays in Object Mode
         try:
             return self._run(tree, props)
         finally:
@@ -1116,8 +1179,14 @@ def draw_tree_panel(layout, context):
     props = context.scene.arantools_tree_branch
 
     if obj is None or obj.type != 'MESH':
+        row = layout.row()
+        row.scale_y = 1.8
+        row.operator("arantools.tree_make", text="Make Tree",
+                     icon='OUTLINER_OB_CURVES')
         col = layout.column(align=True)
-        col.label(text="Select a skeleton (vertices + edges).", icon='INFO')
+        col.label(text="Starts a new tree with a trunk.", icon='INFO')
+        col.prop(props, "base_radius", text="Trunk Radius")
+        col.separator()
         col.operator("arantools.tree_new_skeleton",
                      text="New Tree Skeleton", icon='ADD')
         return
@@ -1139,8 +1208,13 @@ def draw_tree_panel(layout, context):
                                text=f"Grow Leaves Here for '{t.name}'",
                                icon='LINKED').tree_name = t.name
                 col.separator()
-            col.label(text="To make a tree, select a skeleton", icon='INFO')
-            col.label(text="(vertices + edges only).")
+            row = col.row()
+            row.scale_y = 1.4
+            row.operator("arantools.tree_make", text="Make New Tree",
+                         icon='OUTLINER_OB_CURVES')
+            col.label(text="Starts a new tree with a trunk, or select a",
+                      icon='INFO')
+            col.label(text="skeleton (vertices + edges only).")
             col.separator()
             col.operator("arantools.tree_new_skeleton",
                          text="New Tree Skeleton", icon='ADD')
