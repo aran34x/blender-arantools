@@ -1016,6 +1016,9 @@ def _wrap(layout, text, width=48, icon='NONE'):
 
 
 def _draw_hf_steps(layout, context, need):
+    # Done (a token is saved and nothing says it's wrong): don't show it.
+    if need not in ('token', 'access') and kimodo_setup.saved_token():
+        return
     box = layout.box()
     box.label(text="Hugging Face (free, one time)", icon='USER')
     _wrap(box, "Kimodo reads your prompt with Meta's Llama 3, which is free but "
@@ -1031,8 +1034,6 @@ def _draw_hf_steps(layout, context, need):
     if need == 'access':
         _wrap(box, "Step 2 is waiting for Meta's approval email (minutes to a few "
                    "hours). Then press Install Kimodo again.", icon='TIME')
-    elif kimodo_setup.saved_token():
-        box.label(text="A token is already saved on this computer.", icon='CHECKMARK')
 
 
 def _draw_install(layout, context):
@@ -1051,11 +1052,13 @@ def _draw_install(layout, context):
                    "from 20 minutes to a few hours.", icon='INFO')
         _draw_hf_steps(layout, context, ist["need"])
         return
-    _wrap(box, "One button downloads and sets up everything (about 30 GB). "
-               "Pick the drive: it makes its own AranTools\\Kimodo folder there. "
-               "Blender and your files aren't touched.")
+    if not os.path.isfile(kimodo_setup.env_python()):
+        _wrap(box, "One button downloads and sets up everything (about 30 GB). "
+                   "Pick the drive: it makes its own AranTools\\Kimodo folder there. "
+                   "Blender and your files aren't touched.")
     p = prefs(context)
-    if p is not None and sys.platform == "win32":
+    # the drive is only asked before anything is installed
+    if p is not None and sys.platform == "win32" and not os.path.isfile(kimodo_setup.env_python()):
         box.prop(p, "install_drive")
     if ist["error"]:
         _wrap(box, ist["error"], icon='ERROR')
