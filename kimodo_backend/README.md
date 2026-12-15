@@ -78,8 +78,8 @@ one to put it on the rig, X forgets it.
 
 **Arm Spread / Leg Spread** (saved per rig): turn the arms / legs outward
 for wide characters whose limbs go into the body; the feet stay flat. The
-refresh button next to them puts the current take on again with the new
-values, no new generation needed.
+values update the motion live (a moment after you let go), no new
+generation needed.
 
 Kimodo stays loaded, also across Blender restarts (More > Keep Kimodo
 Loaded), until you press its pause button or it has been idle for a few

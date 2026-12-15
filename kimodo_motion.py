@@ -193,6 +193,44 @@ class ARANTOOLS_PG_KimodoTake(PropertyGroup):
     path: StringProperty(subtype='FILE_PATH')
 
 
+_live = {"rig": "", "t": 0.0}
+
+
+def _spread_reapply():
+    """Debounced: the spread sliders stopped moving, put the take on again."""
+    wait = 0.3 - (time.time() - _live["t"])
+    if wait > 0:
+        return wait
+    if _state["job"] is not None:
+        return 0.5
+    try:
+        rig = bpy.data.objects.get(_live["rig"])
+        wm = bpy.context.window_manager
+        win = wm.windows[0] if wm and len(wm.windows) else None
+        for scene in ([win.scene] if win else list(bpy.data.scenes)):
+            st = scene.arantools_kimodo
+            if rig is None or not (0 <= st.active_take < len(st.takes)):
+                continue
+            if win is not None:
+                with bpy.context.temp_override(window=win, scene=scene):
+                    ok, msg = apply_take(bpy.context, st.active_take, rig)
+            else:
+                ok, msg = apply_take(bpy.context, st.active_take, rig)
+            _state["status"] = msg if not ok else "Spread updated"
+            break
+    except Exception as exc:
+        _state["status"] = f"Spread update failed: {exc}"
+    _redraw()
+    return None
+
+
+def _spread_changed(self, context):
+    _live["rig"] = self.id_data.name if self.id_data else ""
+    _live["t"] = time.time()
+    if not bpy.app.timers.is_registered(_spread_reapply):
+        bpy.app.timers.register(_spread_reapply, first_interval=0.3)
+
+
 def _set_key_blend(self, context):
     ob = self.id_data
     if ob is not None and ob.animation_data is not None:
@@ -203,14 +241,15 @@ class ARANTOOLS_PG_KimodoFit(PropertyGroup):
     """Per character (stored on the rig): how the motion is fitted to it."""
     arm_spread: FloatProperty(
         name="Arm Spread", subtype='ANGLE', default=0.0,
-        min=math.radians(-30), max=math.radians(45), step=100,
+        min=math.radians(-30), max=math.radians(45), step=100, update=_spread_changed,
         description="Turn the arms outward (or inward when negative), for wide "
-                    "characters whose arms go into the body. Saved on this rig")
+                    "characters whose arms go into the body. Updates the motion live. "
+                    "Saved on this rig")
     leg_spread: FloatProperty(
         name="Leg Spread", subtype='ANGLE', default=0.0,
-        min=math.radians(-20), max=math.radians(30), step=100,
+        min=math.radians(-20), max=math.radians(30), step=100, update=_spread_changed,
         description="Turn the legs outward (or inward when negative). The feet "
-                    "stay flat. Saved on this rig")
+                    "stay flat. Updates the motion live. Saved on this rig")
 
 
     key_blend: EnumProperty(
@@ -786,7 +825,8 @@ def retarget_bvh(context, filepath, tgt, action_name, in_place=False, keep_sourc
                            "Preferences > Add-ons (Import-Export: BVH)")
     scene = context.scene
     view_layer = context.view_layer
-    if context.mode != 'OBJECT':
+    prev_mode = context.mode
+    if prev_mode != 'OBJECT':
         bpy.ops.object.mode_set(mode='OBJECT')
     prev_active = view_layer.objects.active
     prev_sel = [o for o in context.selected_objects]
@@ -941,6 +981,12 @@ def retarget_bvh(context, filepath, tgt, action_name, in_place=False, keep_sourc
         except (ReferenceError, RuntimeError):
             view_layer.objects.active = tgt
         scene.frame_set(frame_now)
+        back = {"POSE": 'POSE', "EDIT_ARMATURE": 'EDIT'}.get(prev_mode)
+        if back and view_layer.objects.active is not None:
+            try:
+                bpy.ops.object.mode_set(mode=back)
+            except RuntimeError:
+                pass
 
 
 def _action_name(prompt, i, n):
@@ -1502,12 +1548,6 @@ def draw_inline(layout, context):
         row = col.row(align=True)
         row.prop(fit, "arm_spread")
         row.prop(fit, "leg_spread")
-        has_take = 0 <= st.active_take < len(st.takes)
-        sub = row.row(align=True)
-        sub.enabled = has_take
-        op = sub.operator(ARANTOOLS_OT_KimodoUseTake.bl_idname, text="",
-                          icon='FILE_REFRESH')
-        op.index = st.active_take if has_take else 0
         col.prop(fit, "key_blend", expand=True)
 
     layout.prop(st, "prompt", text="")
