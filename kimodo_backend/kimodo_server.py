@@ -28,7 +28,9 @@ Only the standard library is used besides Kimodo and its dependencies.
 import argparse
 import json
 import os
+import re
 import sys
+import tempfile
 import threading
 import time
 import traceback
@@ -45,8 +47,69 @@ _state = {
 }
 _gen_lock = threading.Lock()
 
+# ----------------------------------------------------------------------------
+# Progress for Blender's bar. Real numbers where there are some (the
+# diffusion steps, read from Kimodo's own tqdm bar on stderr), learned time
+# estimates where there aren't (model load, Llama text encoding).
+# ----------------------------------------------------------------------------
+_prog = {"phase": "", "fraction": 0.0, "t0": 0.0, "steps": 0, "step": 0,
+         "first_step_t": 0.0}
+_TIMES_FILE = os.path.join(tempfile.gettempdir(), "kimodo_server_times.json")
+_times = {"load": 360.0, "encode": 20.0}
+try:
+    with open(_TIMES_FILE, encoding="utf-8") as _fh:
+        _times.update(json.load(_fh))
+except (OSError, ValueError):
+    pass
+
+
+def _save_times():
+    try:
+        with open(_TIMES_FILE, "w", encoding="utf-8") as fh:
+            json.dump(_times, fh)
+    except OSError:
+        pass
+
+
+class _TqdmTee:
+    """Forward stderr untouched, and pick 'n/total [' out of tqdm bars."""
+    _rx = re.compile(r"(\d+)/(\d+) \[")
+
+    def __init__(self, stream):
+        self._s = stream
+
+    def write(self, text):
+        if _prog["phase"] in ("encoding", "diffusing") and _prog["steps"]:
+            for m in self._rx.finditer(text):
+                cur, tot = int(m.group(1)), int(m.group(2))
+                if tot == _prog["steps"]:
+                    if _prog["phase"] == "encoding":
+                        _prog["phase"] = "diffusing"
+                        _prog["first_step_t"] = time.time()
+                    _prog["step"] = max(_prog["step"], cur) if cur else cur
+        return self._s.write(text)
+
+    def __getattr__(self, name):
+        return getattr(self._s, name)
+
+
+def _progress():
+    """(phase, 0..1) for /health."""
+    ph = _prog["phase"]
+    el = time.time() - _prog["t0"]
+    if ph == "loading":
+        return ph, min(0.97, el / max(1.0, _times["load"]))
+    if ph == "encoding":  # 0 .. 0.6 on the learned time
+        return ph, 0.6 * min(0.97, el / max(1.0, _times["encode"]))
+    if ph == "diffusing":
+        return ph, 0.6 + 0.35 * (_prog["step"] / max(1, _prog["steps"]))
+    if ph == "exporting":
+        return ph, 0.97
+    return ph, 0.0
+
 
 def _load(model_name):
+    _prog.update(phase="loading", t0=time.time())
     try:
         import torch
         from kimodo import load_model
@@ -69,6 +132,9 @@ def _load(model_name):
         _state["model_name"] = resolved
         _state["fps"] = float(model.fps)
         _state["state"] = "ready"
+        _times["load"] = time.time() - _prog["t0"]
+        _save_times()
+        _prog["phase"] = ""
         print(f"[kimodo-server] model ready: {resolved} ({model.fps} fps)", flush=True)
     except Exception as exc:  # report to Blender instead of dying silently
         _state["state"] = "error"
@@ -114,6 +180,8 @@ def _generate(req):
         raise RuntimeError("This server only exports SOMA models to BVH "
                            f"(loaded skeleton: {skeleton.name})")
 
+    steps = int(req.get("diffusion_steps", 100))
+    _prog.update(phase="encoding", t0=time.time(), steps=steps, step=0, first_step_t=0.0)
     out = model(
         texts,
         frames,
@@ -129,6 +197,11 @@ def _generate(req):
     if isinstance(skeleton, SOMASkeleton30):
         skeleton = skeleton.somaskel77.to(device)
 
+    if _prog["first_step_t"]:
+        # learn how long the text encoding takes on this PC
+        _times["encode"] = _prog["first_step_t"] - _prog["t0"]
+        _save_times()
+    _prog["phase"] = "exporting"
     bvhs = []
     for i in range(int(out["posed_joints"].shape[0])):
         joints_pos = torch.from_numpy(out["posed_joints"][i]).to(device)
@@ -165,6 +238,8 @@ class _Handler(BaseHTTPRequestHandler):
                 "device": _state["device"],
                 "busy": _gen_lock.locked(),
                 "foot_fix": _state["foot_fix"],
+                "phase": _progress()[0],
+                "progress": round(_progress()[1], 3),
             })
         else:
             self._send(404, {"ok": False, "error": "not found"})
@@ -186,7 +261,10 @@ class _Handler(BaseHTTPRequestHandler):
         try:
             with _gen_lock:  # one generation at a time on the GPU
                 print(f"[kimodo-server] generate: {req.get('prompt')!r}", flush=True)
-                res = _generate(req)
+                try:
+                    res = _generate(req)
+                finally:
+                    _prog["phase"] = ""
             res["ok"] = True
             res["seconds"] = round(time.time() - t0, 2)
             print(f"[kimodo-server] done in {res['seconds']} s", flush=True)
@@ -206,6 +284,7 @@ def main():
 
     if os.environ.get("TEXT_ENCODER_DEVICE"):
         print(f"[kimodo-server] TEXT_ENCODER_DEVICE={os.environ['TEXT_ENCODER_DEVICE']}", flush=True)
+    sys.stderr = _TqdmTee(sys.stderr)
     threading.Thread(target=_load, args=(args.model,), daemon=True).start()
     httpd = ThreadingHTTPServer((args.host, args.port), _Handler)
     print(f"[kimodo-server] listening on http://{args.host}:{args.port} "

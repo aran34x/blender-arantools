@@ -48,7 +48,8 @@ import urllib.request
 import atexit
 
 import bpy
-from bpy.props import (BoolProperty, EnumProperty, IntProperty,
+from bpy.props import (BoolProperty, CollectionProperty, EnumProperty, FloatProperty,
+                       IntProperty,
                        PointerProperty, StringProperty)
 from bpy.types import Operator, PropertyGroup
 from bpy_extras.io_utils import ImportHelper
@@ -173,15 +174,21 @@ class ARANTOOLS_PG_KimodoPrefs(PropertyGroup):
         description="Where the Llama 3 text encoder runs (TEXT_ENCODER_DEVICE)")
 
 
+class ARANTOOLS_PG_KimodoLine(PropertyGroup):
+    text: StringProperty(name="Then", description="What happens next")
+    seconds: FloatProperty(name="Seconds", default=3.0, min=0.5, max=60.0,
+                           description="How long this part lasts")
+
+
 class ARANTOOLS_PG_Kimodo(PropertyGroup):
+    more_lines: CollectionProperty(type=ARANTOOLS_PG_KimodoLine)
     prompt: StringProperty(
         name="Prompt", default="A person walks forward and waves with the right hand.",
         description="What the character should do. Several sentences (split on '.') "
                     "play one after another")
     duration: StringProperty(
         name="Seconds", default="5",
-        description="Length in seconds. One number for all sentences, or one per "
-                    "sentence separated by spaces (e.g. '3 4 2')")
+        description="How long the first line lasts, in seconds")
     num_samples: IntProperty(
         name="Variations", default=1, min=1, max=8,
         description="How many different takes to generate. The first goes into the "
@@ -733,6 +740,47 @@ def _action_name(prompt, i, n):
 # Operators
 # ============================================================================
 
+def _clean_line(text):
+    # Kimodo splits the prompt on '.', so a line is exactly one sentence
+    t = text.strip().rstrip(".").replace(".", ",").strip()
+    return t + "." if t else ""
+
+
+def prompt_and_duration(st):
+    """The lines as Kimodo's prompt ('A. B. C.') and durations ('5' or '5 3 2')."""
+    lines = [(_clean_line(st.prompt), None)]
+    lines += [(_clean_line(l.text), l.seconds) for l in st.more_lines]
+    lines = [(t, sec) for t, sec in lines if t]
+    if not lines:
+        return "", ""
+    first = st.duration.strip().split()[0] if st.duration.strip() else "5"
+    if len(lines) == 1:
+        return lines[0][0], first
+    secs = [first if sec is None else f"{sec:g}" for _t, sec in lines]
+    return " ".join(t for t, _s in lines), " ".join(secs)
+
+
+class ARANTOOLS_OT_KimodoLineAdd(Operator):
+    """Add a line: what the character does next"""
+    bl_idname = "arantools.kimodo_line_add"
+    bl_label = "Add Line"
+
+    def execute(self, context):
+        context.scene.arantools_kimodo.more_lines.add()
+        return {'FINISHED'}
+
+
+class ARANTOOLS_OT_KimodoLineRemove(Operator):
+    """Remove this line"""
+    bl_idname = "arantools.kimodo_line_remove"
+    bl_label = "Remove Line"
+    index: IntProperty()
+
+    def execute(self, context):
+        context.scene.arantools_kimodo.more_lines.remove(self.index)
+        return {'FINISHED'}
+
+
 class ARANTOOLS_OT_KimodoGenerate(Operator):
     """Send the prompt to the Kimodo server and put the motion on the Auto-Rig Pro rig as a new action. Runs in the background (Esc cancels)"""
     bl_idname = "arantools.kimodo_generate"
@@ -748,12 +796,13 @@ class ARANTOOLS_OT_KimodoGenerate(Operator):
     def invoke(self, context, event):
         st = context.scene.arantools_kimodo
         p = prefs(context)
-        if not st.prompt.strip():
+        prompt, duration = prompt_and_duration(st)
+        if not prompt:
             self.report({'ERROR'}, "Type a prompt first")
             return {'CANCELLED'}
         payload = {
-            "prompt": st.prompt.strip(),
-            "duration": st.duration.strip() or "5",
+            "prompt": prompt,
+            "duration": duration,
             "num_samples": st.num_samples,
             "seed": st.seed if st.seed >= 0 else None,
             "diffusion_steps": st.diffusion_steps,
@@ -777,7 +826,8 @@ class ARANTOOLS_OT_KimodoGenerate(Operator):
                 return {'CANCELLED'}
         job = {"done": False, "result": None, "error": "", "cancel": False,
                "t0": time.monotonic(), "target": _target(context).name,
-               "phase": "Generating" if ready else "Loading Kimodo, 5-10 min once per Blender session"}
+               "phase": "Generating" if ready else "Loading Kimodo, 5-10 min once per Blender session",
+               "progress": ("encoding", 0.0) if ready else ("loading", 0.0)}
         _state["job"] = job
         _state["status"] = job["phase"] + "..."
 
@@ -792,6 +842,8 @@ class ARANTOOLS_OT_KimodoGenerate(Operator):
                             hh = _http_json(base + "/health", timeout=3.0)
                         except Exception:
                             hh = None
+                        if hh:
+                            job["progress"] = (hh.get("phase") or "loading", hh.get("progress", 0.0))
                         if hh and hh.get("state") == "ready":
                             _state["health"] = hh
                             break
@@ -802,7 +854,21 @@ class ARANTOOLS_OT_KimodoGenerate(Operator):
                         time.sleep(2.0)
                 job["phase"] = "Generating"
                 job["t0"] = time.monotonic()
+                job["progress"] = ("encoding", 0.0)
+
+                def poll():  # the POST blocks; ask /health how far it is
+                    while not job["done"] and not job["cancel"]:
+                        try:
+                            hh = _http_json(base + "/health", timeout=2.0)
+                            if hh.get("phase"):
+                                job["progress"] = (hh["phase"], hh.get("progress", 0.0))
+                        except Exception:
+                            pass
+                        time.sleep(0.7)
+
+                threading.Thread(target=poll, daemon=True).start()
                 job["result"] = _http_json(base + "/generate", payload, timeout=1800.0)
+                job["progress"] = ("retarget", 0.98)
             except Exception as exc:
                 reason = getattr(exc, "reason", None)
                 job["error"] = (f"Kimodo server not reachable at {p.server_url} ({reason})"
@@ -871,7 +937,7 @@ def apply_result(context, job):
     first, info, slot = None, "", None
     try:
         for i, text in enumerate(bvhs):
-            name = _action_name(st.prompt, i, len(bvhs))
+            name = _action_name(prompt_and_duration(st)[0] or st.prompt, i, len(bvhs))
             path = os.path.join(folder, f"{name}_{int(time.time())}.bvh")
             with open(path, "w", encoding="utf-8", newline="\n") as fh:
                 fh.write(text)
@@ -1148,9 +1214,23 @@ def draw_inline(layout, context):
     elif not is_arp_rig(tgt):
         col.label(text=f"{tgt.name} is not an Auto-Rig Pro rig", icon='ERROR')
 
-    layout.prop(st, "prompt", text="")
+    # Blender has no multi-line text box: one box per line instead. Each line
+    # is one part of the motion, played in order, with its own length.
+    col = layout.column(align=True)
+    row = col.row(align=True)
+    row.prop(st, "prompt", text="")
+    sub = row.row(align=True)
+    sub.ui_units_x = 3.5
+    sub.prop(st, "duration", text="")
+    for i, line in enumerate(st.more_lines):
+        row = col.row(align=True)
+        row.prop(line, "text", text="")
+        sub = row.row(align=True)
+        sub.ui_units_x = 3.5
+        sub.prop(line, "seconds", text="")
+        row.operator(ARANTOOLS_OT_KimodoLineRemove.bl_idname, text="", icon='X').index = i
     row = layout.row(align=True)
-    row.prop(st, "duration")
+    row.operator(ARANTOOLS_OT_KimodoLineAdd.bl_idname, text="Add Line", icon='ADD')
     row.prop(st, "num_samples")
     row = layout.row(align=True)
     row.prop(st, "seed")
@@ -1165,6 +1245,17 @@ def draw_inline(layout, context):
     row.prop(st, "fit_timeline", toggle=True)
     row.prop(st, "keep_source", toggle=True, text="Keep Skeleton")
 
+    job = _state["job"]
+    if job is not None:
+        phase, frac = job.get("progress") or ("", 0.0)
+        label = {
+            "loading": "Loading Kimodo (once per Blender session)",
+            "encoding": "Reading the prompt",
+            "diffusing": "Making the motion",
+            "exporting": "Sending it to Blender",
+            "retarget": "Putting it on the character",
+        }.get(phase, "Working")
+        _progress(layout, float(frac), f"{label}  {frac * 100:.0f}%")
     row = layout.row(align=True)
     row.scale_y = 1.5
     busy = _state["job"] is not None
@@ -1194,7 +1285,10 @@ def draw_inline(layout, context):
 
 classes = [
     ARANTOOLS_PG_KimodoPrefs,
+    ARANTOOLS_PG_KimodoLine,
     ARANTOOLS_PG_Kimodo,
+    ARANTOOLS_OT_KimodoLineAdd,
+    ARANTOOLS_OT_KimodoLineRemove,
     ARANTOOLS_OT_KimodoGenerate,
     ARANTOOLS_OT_KimodoRetargetFile,
     ARANTOOLS_OT_KimodoStartServer,
