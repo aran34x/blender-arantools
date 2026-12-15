@@ -630,9 +630,35 @@ def plan(tree, volume, segs, trunk_r, cfg, depsgraph, guides=None,
     return out
 
 
-def _place_on_twigs(cfg, unit, crng, twigs):
+def _twig_spheres(cfg, unit, ends, tips, clumps):
+    """Helper sphere of every leaf holder (Twigs First): the size of the
+    clump nearest its end (Sphere Size × random Size Min..Max), its
+    surface through the end, the centre that far back along the clump's
+    volume normal (the twig direction when there are no clumps). A bigger
+    sphere = flatter, more uniform shading over the twig's leaves."""
+    cc = clumps["center"] if clumps is not None else np.zeros((0, 3))
+    if len(cc):
+        from mathutils.kdtree import KDTree
+        kd = KDTree(len(cc))
+        for i, p in enumerate(cc):
+            kd.insert(p, i)
+        kd.balance()
+        near = np.array([kd.find(p)[1] for p in ends], dtype=np.int64)
+        rad = clumps["scale"][near]
+        out = clumps["normal"][near]
+    else:
+        rad = np.full(len(ends), float(cfg.clump_scale) * unit)
+        out = tips
+    out = _norm(np.where(np.linalg.norm(out, axis=1, keepdims=True) > 1e-9,
+                         out, tips))
+    return ends - out * rad[:, None], rad
+
+
+def _place_on_twigs(cfg, unit, crng, twigs, clumps=None):
     """Twigs First: leaf positions / frames along the twig paths.
-    Returns (pos, R, sample, dir, soft_center) or None."""
+    Returns (pos, R, sample, dir, soft_center, tangent, spheres) or
+    None; soft_center = each leaf's holder sphere centre, spheres =
+    (centres, radii) per holder."""
     per = max(1, int(cfg.twig_leaves))
     if not twigs:
         return None
@@ -674,7 +700,9 @@ def _place_on_twigs(cfg, unit, crng, twigs):
         R = R @ _rot_y(crng.uniform(-cfg.card_rot * 0.5, cfg.card_rot * 0.5,
                                     len(t)))
     ends = paths[:, -1, :]
-    return pos, R, pos.copy(), Z, ends[ti], T
+    sc, sr = _twig_spheres(cfg, unit, ends, _norm(paths[:, -1] - paths[:, -2]),
+                           clumps)
+    return pos, R, pos.copy(), Z, sc[ti], T, (sc, sr)
 
 
 def _branch_dirs(pts, segs):
@@ -736,6 +764,7 @@ def _plan_cards(cfg, unit, vol, vtotal, clumps, gsegs=None, twigs=None,
     dens = cfg.card_density / 10.0 / unit ** 2
     twig_mode = cfg.method == 'TWIGS'
     twig_t = None
+    twig_spheres = None
     if twig_mode:
         holders = [tw for tw in (twigs or ()) if tw.get("leaf", True)]
         if cfg.on_branches and cfg.branch_paths:
@@ -746,10 +775,10 @@ def _plan_cards(cfg, unit, vol, vtotal, clumps, gsegs=None, twigs=None,
                                          & 0x7fffffff)
             virt = _virtual_twigs(cfg, vrng, holders, fan=mode == 'FAN')
             holders = virt if mode == 'FAN' else holders + virt
-        placed = _place_on_twigs(cfg, unit, crng, holders)
+        placed = _place_on_twigs(cfg, unit, crng, holders, clumps)
         if placed is None:
             return empty
-        pos, R, sample, nrm, soft_center, twig_t = placed
+        pos, R, sample, nrm, soft_center, twig_t, twig_spheres = placed
         if cfg.spread_mode == 'SCATTER' and cfg.spread_radius > 0:
             srng = np.random.default_rng((int(cfg.card_seed) * 331 + 3)
                                          & 0x7fffffff)
@@ -907,6 +936,8 @@ def _plan_cards(cfg, unit, vol, vtotal, clumps, gsegs=None, twigs=None,
             sn = _norm(verts - soft_center[:, None, None, :])
             if not twig_mode and len(clumps["center"]):
                 spheres = (clumps["center"], clumps["scale"])
+            elif twig_spheres is not None:
+                spheres = twig_spheres
             else:
                 spheres = _point_spheres(np.unique(soft_center, axis=0),
                                          unit)

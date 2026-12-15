@@ -414,8 +414,12 @@ Reach fade); strength min(1, Σ|w|); steers like the guides.
 **Debug** views go to `<Tree>_LeafDebug` (wire overlay, in front, not
 rendered, `["arantools_leafdebug_of"]`); the leaves always stay final.
 `Helper Spheres` (SPHERES) draws the normal source's spheres SOLID
-(`cards["spheres"]`: clump spheres; twig-end / random centres sized half
-the distance to the nearest other centre, `_point_spheres`; crown centre)
+(`cards["spheres"]`: clump spheres; Twigs First: `_twig_spheres`, one per
+leaf holder, radius = the nearest clump's scale (Sphere Size × Size
+Min..Max), surface through the holder's end, centre that far back along
+the clump normal, so size changes the shading too; random centres sized
+half the distance to the nearest other centre, `_point_spheres`; crown
+centre)
 and HIDES the leaves (`leaf_debug_visibility`, flag `_arantools_debug_hid`
 on the leaves; any other view shows them again; the Leaves eye clears the
 flag so the artist's choice wins).
