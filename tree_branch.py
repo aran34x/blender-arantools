@@ -380,6 +380,7 @@ class ARANTOOLS_TreeBranch_Props(bpy.types.PropertyGroup):
         name="Tree Tab",
         items=(('SKELETON', "Skeleton", "", 'BONE_DATA', 0),
                ('WOOD', "Wood", "", 'MESH_CYLINDER', 1),
+               ('TWIGS', "Twigs", "", 'OUTLINER_OB_CURVES', 4),
                ('LEAVES', "Leaves", "", 'OUTLINER_OB_POINTCLOUD', 2),
                ('LODS', "LODs", "", 'MOD_DECIM', 3)),
         default='SKELETON',
@@ -403,6 +404,15 @@ class ARANTOOLS_TreeBranch_Props(bpy.types.PropertyGroup):
     ui_leaf_twigs: bpy.props.BoolProperty(
         name="Twigs", description="Show or hide these settings",
         default=True)
+    ui_twig_shape: bpy.props.BoolProperty(
+        name="Shape", description="Show or hide these settings",
+        default=True)
+    ui_twig_direction: bpy.props.BoolProperty(
+        name="Direction", description="Show or hide these settings",
+        default=True)
+    ui_twig_material: bpy.props.BoolProperty(
+        name="Material", description="Show or hide these settings",
+        default=False)
     ui_leaf_debug: bpy.props.BoolProperty(
         name="Debug View", description="Show or hide these settings",
         default=False)
@@ -431,10 +441,7 @@ class ARANTOOLS_TreeBranch_Props(bpy.types.PropertyGroup):
                ('CARDS_FLAT', "4 Cards (flat normals)", "Cards without the "
                 "smoothed hemisphere normals"),
                ('NORMALS', "5 Normals", "Cards + a tick along every "
-                "smoothed normal"),
-               ('TWIGS', "Twigs Only", "Only the twigs (the leaves are hidden "
-                "while this is on): a line along each twig, a diamond at "
-                "its end")),
+                "smoothed normal")),
         default='FINAL')
     leaf_method: bpy.props.EnumProperty(
         name="Method", description="How the leaves are placed",
@@ -593,12 +600,59 @@ class ARANTOOLS_TreeBranch_Props(bpy.types.PropertyGroup):
         "their clump's hemisphere normal", default=0.973, min=0.0,
         max=1.0, subtype='FACTOR')
     leaf_connect: bpy.props.BoolProperty(
-        name="Twigs to Clumps", description="Grow a twig from the nearest "
-        "branch to the centre of every clump", default=True)
+        name="Twigs", description="Show twigs in the wood (Cards First: "
+        "grow a twig from the nearest branch to every clump)", default=True)
     leaf_twig_radius: bpy.props.FloatProperty(name="Twig Radius", default=0.05,
                                       min=0.001, soft_max=0.5, unit='LENGTH')
     leaf_twig_wiggle: bpy.props.FloatProperty(name="Wiggle", default=0.5, min=0.0,
                                       soft_max=3.0, unit='LENGTH')
+    leaf_twig_radius_random: bpy.props.FloatProperty(
+        name="Radius Random", description="Make some twigs thinner, by up "
+        "to this share of Twig Radius", default=0.0, min=0.0, max=1.0,
+        subtype='FACTOR')
+    leaf_twig_tip: bpy.props.FloatProperty(
+        name="Tip Thickness", description="Twig thickness at its tip, as a "
+        "share of its base (0 = a point)", default=0.0, min=0.0, max=1.0,
+        subtype='FACTOR')
+    leaf_twig_segments: bpy.props.IntProperty(
+        name="Segments", description="Rings along each twig (more = "
+        "smoother bends, heavier mesh)", default=8, min=2, soft_max=24,
+        max=64)
+    leaf_twig_length: bpy.props.FloatProperty(
+        name="Length", description="How far each twig goes toward its "
+        "target (1 = all the way)", default=1.0, min=0.05, max=1.5,
+        subtype='FACTOR')
+    leaf_twig_length_random: bpy.props.FloatProperty(
+        name="Length Random", description="Shorten some twigs by up to "
+        "this share", default=0.0, min=0.0, max=1.0, subtype='FACTOR')
+    leaf_twig_arc: bpy.props.FloatProperty(
+        name="Arc", description="Bow the middle of each twig up (+) or "
+        "down (−), as a share of its length", default=0.0, soft_min=-1.0,
+        soft_max=1.0)
+    leaf_twig_droop: bpy.props.FloatProperty(
+        name="Droop", description="Let the tip hang down (gravity), as a "
+        "share of the twig length", default=0.0, soft_min=-0.5,
+        soft_max=1.0)
+    leaf_twig_out: bpy.props.FloatProperty(
+        name="Out from Branch", description="Leave the parent branch "
+        "sideways first, then turn toward the target", default=0.0,
+        min=0.0, soft_max=1.0)
+    leaf_twig_waves: bpy.props.IntProperty(
+        name="Wiggle Waves", description="How many bends the Wiggle makes "
+        "along each twig", default=1, min=1, soft_max=6, max=20)
+    leaf_twig_dir_branch: bpy.props.FloatProperty(
+        name="Branch", description="Twigs grow along their parent branch "
+        "(negative = against it)", default=0.0, soft_min=-1.0, soft_max=1.0)
+    leaf_twig_dir_up: bpy.props.FloatProperty(
+        name="Up", description="Twigs bend upward (negative = down)",
+        default=0.0, soft_min=-1.0, soft_max=1.0)
+    leaf_twig_dir_point: bpy.props.FloatProperty(
+        name="Toward Point", description="Twigs bend toward the Direction "
+        "target object (negative = away)", default=0.0, soft_min=-1.0,
+        soft_max=1.0)
+    leaf_twig_dir_curves: bpy.props.FloatProperty(
+        name="Curves", description="Twigs follow the direction guide "
+        "curves", default=0.0, min=0.0, soft_max=1.0)
     leaf_attach_min: bpy.props.FloatProperty(
         name="Attach Min", description="Twigs only start on branch parts "
         "at least this thick (fraction of the trunk radius)",

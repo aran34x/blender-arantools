@@ -60,7 +60,7 @@ It is shown as a wireframe; this module fills it in steps:
     own twig's tangent), Up (+Z), Toward Point (to the target object;
     negative = away) and Curves (the guides, × their Reach fade). Total
     strength = min(1, Σ|w|).
- 4. TWIGS (Twigs to Clumps) — one twig per group, from the nearest
+ 4. TWIGS (the Twigs switch) — one twig per group, from the nearest
     skeleton point whose radius is inside the Attach range (fraction of
     the trunk radius) to the group CENTRE. Tapered with the old radius
     curve, wiggled with a bell-shaped random offset. Handed to
@@ -148,6 +148,19 @@ class LeafSettings:
         "twig_leaves": ("leaf_twig_leaves", 12),
         "twig_start": ("leaf_twig_start", 0.35),
         "twig_angle": ("leaf_twig_leaf_angle", 0.7),
+        "twig_r_rand": ("leaf_twig_radius_random", 0.0),
+        "twig_tip": ("leaf_twig_tip", 0.0),
+        "twig_segments": ("leaf_twig_segments", 8),
+        "twig_length": ("leaf_twig_length", 1.0),
+        "twig_len_rand": ("leaf_twig_length_random", 0.0),
+        "twig_arc": ("leaf_twig_arc", 0.0),
+        "twig_droop": ("leaf_twig_droop", 0.0),
+        "twig_out": ("leaf_twig_out", 0.0),
+        "twig_waves": ("leaf_twig_waves", 1),
+        "twig_dir_branch": ("leaf_twig_dir_branch", 0.0),
+        "twig_dir_up": ("leaf_twig_dir_up", 0.0),
+        "twig_dir_point": ("leaf_twig_dir_point", 0.0),
+        "twig_dir_curves": ("leaf_twig_dir_curves", 0.0),
     }
 
     def __init__(self, props, **over):
@@ -556,6 +569,12 @@ def plan(tree, volume, segs, trunk_r, cfg, depsgraph, guides=None):
     # ── 2 + 3: cards ──────────────────────────────────────────────────
     # ── 4: twigs to the group centres (before the cards: Twigs First
     # puts the leaves on them) ────────────────────────────────────────
+    gsegs = None
+    if guides is not None:
+        try:
+            gsegs = guide_segments(tree, guides, depsgraph)
+        except Exception as e:      # a broken guide must never stop a build
+            print("arantools leaves: guides skipped:", e)
     twigs = []
     if (cfg.connect or cfg.method == 'TWIGS') and segs and n_cl:
         trng = np.random.default_rng((int(cfg.twig_seed) * 31 + 7)
@@ -565,16 +584,11 @@ def plan(tree, volume, segs, trunk_r, cfg, depsgraph, guides=None):
         if amt < 1.0:
             ends = ends[trng.random(len(ends)) < amt]
         if len(ends):
-            twigs = _plan_twigs(cfg, unit, segs, trunk_r, ends, trng)
+            twigs = _plan_twigs(cfg, unit, segs, trunk_r, ends, trng,
+                                gsegs)
     out["twigs"] = twigs if cfg.connect else []
     out["twig_paths"] = twigs
 
-    gsegs = None
-    if guides is not None:
-        try:
-            gsegs = guide_segments(tree, guides, depsgraph)
-        except Exception as e:      # a broken guide must never stop a build
-            print("arantools leaves: guides skipped:", e)
     out["n_guides"] = 0 if gsegs is None else len(gsegs[0])
     out["cards"] = _plan_cards(cfg, unit, vol, vtotal, clumps, gsegs, twigs,
                                segs)
@@ -816,7 +830,25 @@ def _plan_cards(cfg, unit, vol, vtotal, clumps, gsegs=None, twigs=None,
             "sample": sample, "dir": nrm, "size": s}
 
 
-def _plan_twigs(cfg, unit, segs, trunk_r, centers, trng):
+class _TwigDir:
+    """The twig Direction weights, shaped like the leaf ones for
+    _direction_mix (Branch = the parent branch's tangent)."""
+
+    def __init__(self, cfg):
+        self.dir_branch = cfg.twig_dir_branch
+        self.dir_up = cfg.twig_dir_up
+        self.dir_point = cfg.twig_dir_point
+        self.guide_strength = cfg.twig_dir_curves
+        self.guide_reach = cfg.guide_reach
+        self.target = cfg.target
+
+    def active(self, gsegs):
+        return bool(self.dir_branch or self.dir_up
+                    or (self.dir_point and self.target is not None)
+                    or (gsegs is not None and self.guide_strength > 0))
+
+
+def _plan_twigs(cfg, unit, segs, trunk_r, centers, trng, gsegs=None):
     lo, hi = cfg.attach_min * trunk_r, cfg.attach_max * trunk_r
     allowed = [s for s in segs
                if max(s[4], s[5]) >= lo and min(s[4], s[5]) <= hi] or segs
@@ -841,25 +873,64 @@ def _plan_twigs(cfg, unit, segs, trunk_r, centers, trng):
                      trng.uniform(-1, 1, len(centers)),
                      trng.uniform(-0.3, 1, len(centers))), axis=1)
     from mathutils import Vector
+    n = len(centers)
+    # Drawn after `side` so the old settings keep the old twigs.
+    r_mul = 1.0 - cfg.twig_r_rand * trng.random(n)
+    len_mul = cfg.twig_length * (1.0 - cfg.twig_len_rand * trng.random(n))
     twigs = []
     twig_r = cfg.twig_radius * unit
     wiggle = cfg.twig_wiggle * unit
+    nseg = max(2, int(cfg.twig_segments))
+    waves = max(1, int(cfg.twig_waves))
+    tip = max(0.0, min(1.0, cfg.twig_tip))
+    up = np.array((0.0, 0.0, 1.0))
+    # Backbones (n, nseg+1, 3): straight to the (shortened) target, or
+    # grown step by step and steered by the twig Direction mix.
+    q_all = A[best_i] + AB[best_i] * best_f[:, None]
+    d_all = (centers - q_all) * np.maximum(0.02, len_mul)[:, None]
+    tt = np.linspace(0.0, 1.0, nseg + 1)
+    back = q_all[:, None, :] + d_all[:, None, :] * tt[None, :, None]
+    dcfg = _TwigDir(cfg)
+    if dcfg.active(gsegs):
+        L_all = np.linalg.norm(d_all, axis=1)
+        step = (L_all / nseg)[:, None]
+        par_t = _norm(AB[best_i])
+        par_t[np.sum(par_t * d_all, axis=1) < 0] *= -1   # outward
+        pos = q_all.copy()
+        for i in range(1, nseg + 1):
+            to_end = _norm(q_all + d_all - pos)
+            mix = _direction_mix(dcfg, unit, pos, gsegs, None, par_t)
+            if mix is not None:
+                g, w = mix
+                to_end = _norm(to_end * (1 - w[:, None]) + g * w[:, None])
+            pos = pos + to_end * step
+            back[:, i] = pos
     for ci, target in enumerate(centers):
         si, f = best_i[ci], best_f[ci]
         bid, depth = allowed[si][0], allowed[si][1]
         a, b = allowed[si][2], allowed[si][3]
         q = A[si] + AB[si] * f
         pr = RA[si] + (RB[si] - RA[si]) * f
-        L = float(np.linalg.norm(target - q))
+        d = (target - q) * max(0.02, float(len_mul[ci]))
+        L = float(np.linalg.norm(d))
         if L < 1e-3 * unit:
             continue
-        r0 = min(twig_r, pr * 0.6) if pr > 0 else twig_r
+        # Sideways away from the parent branch (for Out).
+        ax = AB[si] / math.sqrt(L2[si])
+        rad = d - ax * float(d @ ax)
+        rn = float(np.linalg.norm(rad))
+        rad = rad / rn if rn > 1e-9 else np.zeros(3)
+        r0 = twig_r * float(r_mul[ci])
+        r0 = min(r0, pr * 0.6) if pr > 0 else r0
         path = []
-        for i in range(_TWIG_SEGMENTS + 1):
-            t = i / _TWIG_SEGMENTS
-            bell = math.sin(math.pi * t) * 0.7
-            p = q + (target - q) * t + side[ci] * (bell * wiggle)
-            path.append((Vector(p), r0 * _taper(t), t))
+        for i in range(nseg + 1):
+            t = i / nseg
+            p = (back[ci, i]
+                 + side[ci] * (math.sin(math.pi * waves * t) * 0.7 * wiggle)
+                 + up * (L * (cfg.twig_arc * 0.5 * math.sin(math.pi * t)
+                              - cfg.twig_droop * t * t))
+                 + rad * (L * cfg.twig_out * 6.75 * t * (1 - t) ** 2))
+            path.append((Vector(p), r0 * (_taper(t) * (1 - tip) + tip), t))
         twigs.append({"parent_id": bid, "depth": depth + 1, "path": path,
                       "radius": r0, "seg_a": a, "seg_b": b,
                       "parent_r": float(pr)})
@@ -924,12 +995,7 @@ def _debug_geometry(cfg, res):
             count[0] += len(tv)
 
     mode = cfg.debug
-    if mode == 'TWIGS':
-        for tw in res.get("twig_paths") or ():
-            pts = np.array([tuple(p) for p, _r, _t in tw["path"]])
-            lines(pts[:-1], pts[1:])
-            markers(pts[-1:], 0.04 * res["unit"])
-    elif mode == 'CLUMP_POINTS':
+    if mode == 'CLUMP_POINTS':
         markers(cl["center"], np.maximum(0.08 * res["unit"],
                                          cl["scale"] * 0.08))
     elif mode == 'CLUMPS':

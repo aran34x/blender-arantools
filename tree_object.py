@@ -488,17 +488,13 @@ def _write_leaf_outputs(tree, lv, res, lcfg):
     own overlay object (wire, in front, never rendered)."""
     _lg.write_leaves(lv.data, res, lcfg)
     lv.update_tag()
-    # "Twigs Only" hides the leaves while it's on (and shows them after).
-    twigs_only = lcfg is not None and lcfg.debug == 'TWIGS'
-    try:
-        if twigs_only and not lv.hide_get():
-            lv["_arantools_debug_hid"] = True
-            lv.hide_set(True)
-        elif not twigs_only and lv.get("_arantools_debug_hid"):
-            del lv["_arantools_debug_hid"]
+    # Old files: the removed "Twigs Only" debug view hid the leaves.
+    if lv.get("_arantools_debug_hid"):
+        del lv["_arantools_debug_hid"]
+        try:
             lv.hide_set(False)
-    except RuntimeError:
-        pass
+        except RuntimeError:
+            pass
     if res.get("debug") is None:
         _remove_debug_obj(tree)
         return
@@ -617,6 +613,8 @@ def _signature(obj, props):
              _guides_sig(obj, guides_of(obj)),
              tuple(tgt.matrix_world.translation) if tgt is not None
              else None)
+    if props.leaf_twig_dir_curves or props.leaf_twig_dir_point:
+        leaf = leaf + cards[1:]     # guides / target steer the twigs too
     vol = volume_of(obj)
     vsig = None
     if vol is not None:
@@ -692,6 +690,8 @@ def _watch():
             _last_active = uid
             kind = part_kind(active)
             props = ctx.scene.arantools_tree_branch
+            if kind == 'WOOD' and props.tree_tab == 'TWIGS':
+                kind = None             # the twigs live in the wood
             if kind is not None and props.tree_tab != kind:
                 props.tree_tab = kind
                 for win in ctx.window_manager.windows:
@@ -1036,6 +1036,27 @@ a wireframe and is filled with leaf cards in its shape"""
         return {'FINISHED'}
 
 
+class ARANTOOLS_OT_TreeToggleLeaves(Operator):
+    bl_idname = "arantools.tree_toggle_leaves"
+    bl_label = "Show / Hide Leaves"
+    bl_description = ("Show or hide the leaves in the viewport (they are "
+                      "still generated, rendered and used for LODs)")
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        tree = tree_of(context.active_object)
+        lv = leaves_obj_of(tree) if tree is not None else None
+        if lv is None:
+            self.report({'WARNING'}, "This tree has no leaves")
+            return {'CANCELLED'}
+        try:
+            lv.hide_set(not lv.hide_get())
+        except RuntimeError:
+            self.report({'WARNING'}, "The leaves aren't in this view layer")
+            return {'CANCELLED'}
+        return {'FINISHED'}
+
+
 class ARANTOOLS_OT_TreeSelectPart(Operator):
     """Make a part of the tree active (and the only selection)"""
     bl_idname  = "arantools.tree_select_part"
@@ -1044,7 +1065,8 @@ class ARANTOOLS_OT_TreeSelectPart(Operator):
 
     part: bpy.props.EnumProperty(items=(
         ('SKELETON', "Skeleton", ""), ('WOOD', "Wood", ""),
-        ('LEAVES', "Leaves", ""), ('LODS', "LODs", "")))
+        ('TWIGS', "Twigs", ""), ('LEAVES', "Leaves", ""),
+        ('LODS', "LODs", "")))
 
     @classmethod
     def description(cls, context, properties):
@@ -1052,6 +1074,8 @@ class ARANTOOLS_OT_TreeSelectPart(Operator):
             'SKELETON': "Skeleton: root, trunk radius, taper curves "
                         "(selects the skeleton)",
             'WOOD': "Wood: thickness, sides, junctions (selects the wood)",
+            'TWIGS': "Twigs: how many, their shape and direction "
+                     "(selects the wood, which holds them)",
             'LEAVES': "Leaves: leaf volume and cards (selects the leaves)",
             'LODS': "LODs: build and lay out the LOD meshes",
         }[properties.part]
@@ -1065,6 +1089,7 @@ class ARANTOOLS_OT_TreeSelectPart(Operator):
         tree = tree_of(context.active_object)
         context.scene.arantools_tree_branch.tree_tab = self.part
         target = {'SKELETON': tree, 'WOOD': wood_of(tree),
+                  'TWIGS': wood_of(tree),
                   'LEAVES': leaves_obj_of(tree),
                   'LODS': None}[self.part]
         if target is None or context.mode != 'OBJECT':
@@ -1422,6 +1447,7 @@ def _draw_advanced(layout, tree, props):
 
 TABS = (('SKELETON', "Skeleton", 'BONE_DATA'),
         ('WOOD', "Wood", 'MESH_CYLINDER'),
+        ('TWIGS', "Twigs", 'OUTLINER_OB_CURVES'),
         ('LEAVES', "Leaves", 'OUTLINER_OB_POINTCLOUD'),
         ('LODS', "LODs", 'MOD_DECIM'))
 
@@ -1534,13 +1560,32 @@ def _leaf_volume_body(box, tree, props):
 
 def _leaf_debug_body(box, props):
     box.prop(props, "leaf_debug", text="Show")
-    if props.leaf_debug == 'TWIGS':
-        box.label(text="Only the twigs: the leaves are hidden.", icon='INFO')
-    elif props.leaf_debug != 'FINAL':
+    if props.leaf_debug != 'FINAL':
         box.label(text="Wire overlay on top of the leaves (not rendered).",
                   icon='INFO')
     else:
         box.label(text="Pick a step to see it as a wire overlay.")
+
+
+def _leaf_presence_row(layout, tree, props):
+    """Show / hide buttons: Leaves (the leaves object) and Twigs (twigs
+    in the wood)."""
+    row = layout.row(align=True)
+    lv = leaves_obj_of(tree)
+    shown = lv is not None and not _hidden(lv)
+    sub = row.row(align=True)
+    sub.enabled = lv is not None
+    sub.operator("arantools.tree_toggle_leaves", text="Leaves",
+                 icon='HIDE_OFF' if shown else 'HIDE_ON', depress=shown)
+    row.prop(props, "leaf_connect", text="Twigs", toggle=True,
+             icon='HIDE_OFF' if props.leaf_connect else 'HIDE_ON')
+
+
+def _hidden(obj):
+    try:
+        return obj.hide_get()
+    except RuntimeError:
+        return True
 
 
 def _leaf_head(box, tree, props):
@@ -1669,39 +1714,110 @@ def _leaf_guides(gb, tree, props):
     gb.prop(props, "leaf_card_from_base")
 
 
-def _leaf_twigs(tb, props, switch=True):
-    """Twigs. `switch`: draw the on/off toggle here (cards; the stack
-    block has it in its header)."""
+def _twig_count(tb, props):
+    """How many twigs, where they start (Twigs block)."""
     first = props.leaf_method == 'TWIGS'
-    if not first:
-        if switch:
-            tb.prop(props, "leaf_connect")
-            tb = tb.column()
-            tb.active = props.leaf_connect
-        elif not props.leaf_connect:
-            tb.label(text="Off: no twigs. Tick the box above.", icon='INFO')
+    if not first and not props.leaf_connect:
+        tb.label(text="Off: no twigs. Turn on Twigs above.", icon='INFO')
     _seed_row(tb, props, "leaf_twig_seed", 'TWIGS')
+    col = tb.column(align=True)
     if first:
-        col = tb.column(align=True)
         col.prop(props, "leaf_clump_density", text="Twig Density")
-        col.prop(props, "leaf_twig_amount")
+    col.prop(props, "leaf_twig_amount")
+    if first:
         r = col.row(align=True)
         r.prop(props, "leaf_clump_depth_min", text="End Depth Min")
         r.prop(props, "leaf_clump_depth_max", text="Max")
         tb.label(text="Twigs grow from the branches to spots in the "
                  "volume;", icon='INFO')
         tb.label(text="Depth < 0 ends them inside it.")
-        tb.prop(props, "leaf_connect", text="Show Twigs in the Wood")
     else:
-        tb.prop(props, "leaf_twig_amount")
-        tb.label(text="One twig per clump (× Amount).", icon='INFO')
-    col = tb.column(align=True)
-    col.prop(props, "leaf_twig_radius")
-    col.prop(props, "leaf_twig_wiggle")
-    col.label(text="Start on branches between (× trunk radius)")
-    r = col.row(align=True)
+        tb.label(text="One twig per leaf clump (× Amount).", icon='INFO')
+    tb.label(text="Start on branches between (× trunk radius)")
+    r = tb.row(align=True)
     r.prop(props, "leaf_attach_min")
     r.prop(props, "leaf_attach_max")
+
+
+def _twig_shape(tb, props):
+    tb.label(text="Thickness")
+    col = tb.column(align=True)
+    col.prop(props, "leaf_twig_radius")
+    col.prop(props, "leaf_twig_radius_random")
+    col.prop(props, "leaf_twig_tip")
+    tb.label(text="Length")
+    col = tb.column(align=True)
+    col.prop(props, "leaf_twig_length")
+    col.prop(props, "leaf_twig_length_random")
+    tb.label(text="Bend")
+    col = tb.column(align=True)
+    col.prop(props, "leaf_twig_out")
+    col.prop(props, "leaf_twig_arc")
+    col.prop(props, "leaf_twig_droop")
+    col = tb.column(align=True)
+    col.prop(props, "leaf_twig_wiggle")
+    col.prop(props, "leaf_twig_waves")
+    tb.prop(props, "leaf_twig_segments")
+
+
+def _twig_direction(gb, tree, props):
+    """Direction for the twigs: same mix as the leaves, own weights."""
+    gb.label(text="Mix where the twigs grow:")
+    col = gb.column(align=True)
+    col.prop(props, "leaf_twig_dir_branch")
+    col.prop(props, "leaf_twig_dir_up")
+    r = col.row(align=True)
+    r.prop(props, "leaf_twig_dir_point")
+    r.prop(tree, "arantools_tree_leaf_target", text="")
+    r = col.row(align=True)
+    r.prop(props, "leaf_twig_dir_curves")
+    r.prop(tree, "arantools_tree_leaf_guides", text="")
+    r.operator("arantools.tree_draw_guides", text="", icon='GREASEPENCIL')
+    gb.label(text="Target and curves are shared with the leaves.",
+             icon='INFO')
+
+
+def _leaf_twigs(tb, props, switch=True):
+    """All twig settings in one body (the Aran Tools editor card)."""
+    first = props.leaf_method == 'TWIGS'
+    if not first and switch:
+        tb.prop(props, "leaf_connect")
+        tb = tb.column()
+        tb.active = props.leaf_connect
+    _twig_count(tb, props)
+    _twig_shape(tb, props)
+
+
+def _draw_twigs_stack(layout, tree, props):
+    """The Twigs tab: on/off, count, shape, direction, material."""
+    stack = layout.column()
+    _leaf_presence_row(stack, tree, props)
+    stack.row(align=True).prop(props, "leaf_method", expand=True)
+    if volume_of(tree) is None:
+        stack.label(text="Twigs grow into the leaf volume: pick one in the "
+                    "Leaves tab.", icon='INFO')
+        return
+    first = props.leaf_method == 'TWIGS'
+    on = first or props.leaf_connect
+    _h, b = _stack_block(stack, props, "ui_leaf_twigs", "Twigs",
+                         'OUTLINER_OB_CURVES')
+    if b is not None:
+        _twig_count(b, props)
+    _h, b = _stack_block(stack, props, "ui_twig_shape", "Shape",
+                         'CURVE_DATA')
+    if b is not None:
+        b.active = on
+        _twig_shape(b, props)
+    _h, b = _stack_block(stack, props, "ui_twig_direction", "Direction",
+                         'ORIENTATION_GIMBAL')
+    if b is not None:
+        b.active = on
+        _twig_direction(b, tree, props)
+    _h, b = _stack_block(stack, props, "ui_twig_material", "Material",
+                         'MATERIAL')
+    if b is not None:
+        b.prop(tree, "arantools_mat_twigs", text="Twig Material")
+        b.prop(props, "wood_twig_material_below")
 
 
 def _flutter_mod(tree):
@@ -1735,6 +1851,7 @@ def _draw_leaves_box(layout, tree, props):
                     icon='INFO')
     if not has_vol:
         return
+    _leaf_presence_row(stack, tree, props)
 
     first = props.leaf_method == 'TWIGS'
 
@@ -1763,18 +1880,11 @@ def _draw_leaves_box(layout, tree, props):
         if b is not None:
             _leaf_guides(b, tree, props)
 
-    def twigs():
-        # Twigs First always grows twigs; Cards First can switch them off.
-        _h, b = _stack_block(
-            stack, props, "ui_leaf_twigs", "Twigs", 'OUTLINER_OB_CURVES',
-            enable=None if first else (props, "leaf_connect"))
-        if b is not None:
-            _leaf_twigs(b, props, switch=False)
-
     if first:
-        steps = (twigs, cards, clumps, direction)
+        steps = (cards, clumps, direction)
     else:
-        steps = (clumps, cards, shading, direction, twigs)
+        steps = (clumps, cards, shading, direction)
+        stack.label(text="Twigs: see the Twigs tab.", icon='OUTLINER_OB_CURVES')
     for step in steps:
         step()
 
@@ -1879,6 +1989,9 @@ def draw_tree_panel(layout, context):
 
     elif tab == 'WOOD':
         _draw_wood_stack(layout, tree, props)
+
+    elif tab == 'TWIGS':
+        _draw_twigs_stack(layout, tree, props)
 
     elif tab == 'LEAVES':
         _draw_leaves_box(layout, tree, props)
@@ -2093,13 +2206,17 @@ def window_cards(context):
         guides = ("leaf_guides", "Leaves: Direction", 'ORIENTATION_GIMBAL',
                   lambda layout, tree, props, context:
                   _leaf_guides(layout, tree, props))
-        twigs = ("leaf_twigs", "Leaves: Twigs", 'OUTLINER_OB_CURVES',
+        twigs = ("leaf_twigs", "Twigs", 'OUTLINER_OB_CURVES',
                  lambda layout, tree, props, context:
                  _leaf_twigs(layout, props))
+        tdir = ("twig_direction", "Twigs: Direction", 'ORIENTATION_GIMBAL',
+                lambda layout, tree, props, context:
+                _twig_direction(layout, tree, props))
+        cards += [twigs, tdir]
         if first:
-            cards += [twigs, kards, clumps, guides]
+            cards += [kards, clumps, guides]
         else:
-            cards += [clumps, kards, shading, guides, twigs]
+            cards += [clumps, kards, shading, guides]
     cards += [("lods", "LODs", 'MOD_DECIM', _card_lods),
               ("advanced", "Advanced", 'PREFERENCES', _card_advanced)]
     # The main card is pinned: always top left.
@@ -2120,6 +2237,7 @@ classes = [
     ARANTOOLS_OT_TreeLeafReseed,
     ARANTOOLS_OT_TreeToggleVolume,
     ARANTOOLS_OT_TreeDrawGuides,
+    ARANTOOLS_OT_TreeToggleLeaves,
     ARANTOOLS_OT_TreeRemove,
     ARANTOOLS_OT_TreeRebuildAllGroups,
     ARANTOOLS_OT_TreeSetRootHere,

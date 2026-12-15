@@ -46,7 +46,8 @@ Three objects make a tree:
 The N-panel shows one **Tree** section (`tree_object.draw_tree_panel`).
 Once a tree exists it is **tabbed**: Skeleton (root, Trunk Radius, Branch
 Start, taper curves, Advanced) | Wood (thickness, sides, smoothness,
-weld / flare, bark UV scale) | Leaves (volume + card settings) | LODs
+weld / flare, bark UV scale) | Twigs (count, shape, direction, material;
+selects the Wood, which holds them) | Leaves (volume + card settings) | LODs
 (levels, Generate, Validate). Only the current tab's settings are drawn.
 The tab is `props.tree_tab`; `arantools.tree_select_part` sets it and
 selects that part, and the watcher switches it when the artist selects a
@@ -173,7 +174,16 @@ rebuilds. Steps in `plan()`:
    (`update_from_editmode`) and treats guides as card-only (no wood build).
 4. Twigs (one per group × `Amount`, own `Seed`) from the nearest skeleton
    point whose radius is in [Attach Min, Attach Max]·trunk radius to the
-   group CENTRE. Planned BEFORE the cards.
+   group CENTRE. Planned BEFORE the cards (and after the guides, which
+   can steer them). Shape: Radius Random, Tip Thickness, Segments,
+   Length (share of the way to the target) / Length Random, Out from
+   Branch, Arc (bell), Droop (t²), Wiggle × Waves. Twig Direction
+   (`leaf_twig_dir_*`) grows the backbone step by step, steered by
+   `_direction_mix` (`_TwigDir`; Branch = parent tangent, outward);
+   target / guides are shared with the leaves and then enter the WOOD
+   signature. Leaves / Twigs show buttons sit on the Twigs and Leaves tabs:
+   Leaves = the object's eye (`tree_toggle_leaves`, LODs still use it),
+   Twigs = `leaf_connect`.
 **Method** `leaf_method`: VOLUME ("Cards First", above) or TWIGS ("Twigs
 First": groups = twig ends (UI: Twig Density / End Depth), twigs grown
 first, `Leaves per Twig` cards along each from `Start` to the tip, golden-
@@ -189,8 +199,7 @@ resets face indices, so `apply_materials` restores them.
 skeleton segment tangent; Twigs First: own twig), Up, Toward Point
 (`obj.arantools_tree_leaf_target`, negative = away) and Curves (guides ×
 Reach fade); strength min(1, Σ|w|); steers like the guides.
-**Debug** views (incl. TWIGS = twig lines only, leaves hidden while on via
-`lv["_arantools_debug_hid"]`) go to `<Tree>_LeafDebug` (wire overlay, in front, not
+**Debug** views go to `<Tree>_LeafDebug` (wire overlay, in front, not
 rendered, `["arantools_leafdebug_of"]`); the leaves always stay final.
 **Volume signature** hashes the EVALUATED volume (modifiers count).
 Cards carry FACE `card_id` (a crossed card / a
