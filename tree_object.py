@@ -525,6 +525,7 @@ def _rebuild(tree, src, props, preview, sig=None):
     # (a copy of the dict: the stashed plan keeps its own Connect setting)
     g = dict(g, connect=False) if preview else g
     _gen.write_mesh(wood.data, g)
+    wood.data["arantools_knob_branches"] = sorted(g.get("knob_all", ()))
     if not preview:
         # After a sculpt bake the Wood keeps the sculpt's shape.
         _sculpt.conform_wood(tree, props, wood)

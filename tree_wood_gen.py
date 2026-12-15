@@ -545,6 +545,69 @@ def _braid_radius(theta, strands, spread, pulse, s):
     return max(best, 0.15)
 
 
+def _ring_gap(P, R, j, grow):
+    """Inner-side room between the rings at path points j and j+1, as a
+    share of the segment: a ring stands on the bisector of its two
+    segments, so it leans by half the turn angle and eats r·tan(θ/2) of
+    the segment on the inner side."""
+    d = P[j + 1] - P[j]
+    L = d.length
+    if L < 1e-9:
+        return -1.0
+    eat = 0.0
+    for k in (j, j + 1):
+        if 0 < k < len(P) - 1:
+            a, b = P[k] - P[k - 1], P[k + 1] - P[k]
+            if a.length_squared > 1e-18 and b.length_squared > 1e-18:
+                th = min(a.angle(b), 3.0)
+                eat += R[k] * grow * math.tan(th * 0.5)
+    return (L - eat) / L
+
+
+def _relax_bends(path, lo, grow=1.0, thin=True, iters=60):
+    """Make every pair of neighbouring rings clear each other on the
+    inside of bends: points of crowded segments (close points, so the
+    tube can't turn that fast at that radius) are dropped where that
+    keeps the shape, then the path is relaxed (each such point moved
+    towards its neighbours' midpoint) until the bend radius fits the
+    tube. Points before `lo` and the last one never move."""
+    P = [p[0].copy() for p in path]
+    R = [p[1] for p in path]
+    T_ = [p[2] for p in path]
+    n = len(P)
+    if thin:
+        # Rings closer than a quarter radius on a bend add nothing but
+        # folds: drop them (not the fixed ones).
+        keep = list(range(min(lo, n)))
+        for i in range(lo, n - 1):
+            last = keep[-1]
+            if (P[i] - P[last]).length < 0.25 * max(R[i], R[last]) * grow:
+                a, b = P[i] - P[last], P[i + 1] - P[i]
+                if a.length_squared > 1e-18 and b.length_squared > 1e-18 \
+                        and a.angle(b) > 0.05:
+                    continue
+            keep.append(i)
+        keep.append(n - 1)
+        P = [P[i] for i in keep]
+        R = [R[i] for i in keep]
+        T_ = [T_[i] for i in keep]
+        n = len(P)
+    for _ in range(iters):
+        bad = set()
+        for j in range(n - 1):
+            if _ring_gap(P, R, j, grow) < 0.2:
+                for k in (j - 1, j, j + 1, j + 2):
+                    if lo <= k < n - 1:
+                        bad.add(k)
+        if not bad:
+            break
+        newP = list(P)
+        for k in bad:
+            newP[k] = P[k].lerp((P[k - 1] + P[k + 1]) * 0.5, 0.5)
+        P = newP
+    return [(P[i], R[i], T_[i]) for i in range(n)]
+
+
 def _knob_tail(path, r_k, seg, cfg, rng, stub_mul=1.0):
     """Replace the end of a knob branch: the marked edge is shortened to
     Stub Length × radius, the branch keeps at least the knob radius (no
@@ -1057,6 +1120,16 @@ def generate(skel_obj, root_index, cfg, twigs=None):
             path = dense
             cum = _cum_len(path)
 
+        # Rings must not cross on the inside of a bend (the tube folds into
+        # itself where the bend is tighter than the radius).
+        if not is_twig and len(path) >= 3:
+            path = _relax_bends(path, 2 if has_parent else 1,
+                                (1.0 + e_ov) * (1.0 + max(0.0, lobe_d))
+                                * (1.0 + (cfg.noise if cfg.noise > 0
+                                          else 0.0)),
+                                thin=strands is None and not twisting)
+            cum = _cum_len(path)
+
         # ── Frames (parallel transport) ───────────────────────────────
         P = [p[0] for p in path]
         n = len(P)
@@ -1259,6 +1332,9 @@ def generate(skel_obj, root_index, cfg, twigs=None):
         "n_branches": len(items),
         "n_skeleton_branches": len(branches),   # higher ids are twigs
         "knob_ids": {b["id"] for b in branches if b.get("is_knob")},
+        # every branch that ends in a knob (stub or cut tail): the sculpt
+        # reprojection leaves them as generated
+        "knob_all": {b["id"] for b in branches if "knob" in b},
         "branch_ranges": ranges,
         "connect": cfg.connect,
         "weld_smooth": cfg.weld_smooth,

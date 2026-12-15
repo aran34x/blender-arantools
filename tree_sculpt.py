@@ -291,6 +291,18 @@ def _wood_mask(me):
     lv = _np(me.loops, "vertex_index", len(me.loops), 1, np.int32)
     on = np.zeros(len(me.vertices), dtype=bool)
     on[lv[np.repeat(mi == 0, lt)]] = True
+    # Knobs keep their generated shape (often added / resized after the
+    # sculpt: the sculpt there says "no knob" and dents them).
+    kb = list(me.get("arantools_knob_branches", []))
+    ba = me.attributes.get("branch_id")
+    if kb and ba is not None:
+        kb = np.array(kb, dtype=np.int32)
+        if ba.domain == 'POINT':
+            bid = _np(ba.data, "value", len(me.vertices), 1, np.int32)
+            on &= ~np.isin(bid, kb)
+        elif ba.domain == 'FACE':          # after the union
+            fb = _np(ba.data, "value", nf, 1, np.int32)
+            on[lv[np.repeat(np.isin(fb, kb), lt)]] = False
     return on
 
 
@@ -338,7 +350,7 @@ def _conform_offsets(wood, sculpt, me, co, nrm, mask, rad, d):
     return off, found
 
 
-def _transfer_offsets(wood, sculpt, me, co, mask, rad, d):
+def _transfer_offsets(wood, sculpt, me, co, nrm, mask, rad, d):
     """Multires sculpt: carry the SCULPTED DIFFERENCE over, not the
     surface. The sculpt's base mesh is the Wood as it was at Start
     Sculpt; for each Wood vertex take the nearest point q on that base,
@@ -361,8 +373,12 @@ def _transfer_offsets(wood, sculpt, me, co, mask, rad, d):
         r = float(rad[i]) if rad is not None else d
         lim = max(min(d, r), 1e-5)
         p = m @ Vector(co[i])
-        q, qn, _fi, dist = base.find_nearest(p, 1.5 * lim)
+        # Only where the Wood still is where it was sculpted, facing the
+        # same way (a knob cap / a moved branch has no sculpt to take).
+        q, qn, _fi, dist = base.find_nearest(p, 0.35 * r)
         if q is None:
+            continue
+        if qn.dot((m3 @ Vector(nrm[i])).normalized()) < 0.5:
             continue
         best = None
         for sgn in (1.0, -1.0):
@@ -372,7 +388,11 @@ def _transfer_offsets(wood, sculpt, me, co, mask, rad, d):
                 best = (h, hd)
         if best is None:
             continue
-        off[i] = np.array(back3 @ (best[0] - q))
+        o = np.array(back3 @ (best[0] - q))
+        ln = float(np.linalg.norm(o))
+        if ln > 0.6 * r:            # never more than ~half the tube
+            o *= 0.6 * r / ln
+        off[i] = o
         found[i] = True
     return off, found
 
@@ -421,6 +441,37 @@ def _clean_offsets(me, off, found, mask, rad, passes=4):
         off[sel] = 0.5 * off[sel] + 0.5 * avg[sel]
     off[~mask] = 0.0
     return off
+
+
+def _untangle(co, off, t, me, mask, passes=5):
+    """No collapsing into itself: faces of the moved trunk / branches that
+    cut through other (non-neighbouring) faces get their verts' moves
+    halved until nothing intersects that didn't before."""
+    nf = len(me.polygons)
+    mi = _np(me.polygons, "material_index", nf, 1, np.int32)
+    lt = _np(me.polygons, "loop_total", nf, 1, np.int32)
+    ls = _np(me.polygons, "loop_start", nf, 1, np.int32)
+    lv = _np(me.loops, "vertex_index", len(me.loops), 1, np.int32)
+    faces = [tuple(lv[a:a + b]) for a, b in zip(ls, lt)]
+    wood_f = mi == 0
+
+    def pairs(pos):
+        bvh = BVHTree.FromPolygons([Vector(c) for c in pos], faces)
+        out = set()
+        for a, b in bvh.overlap(bvh):
+            if a < b and wood_f[a] and wood_f[b] \
+                    and not set(faces[a]) & set(faces[b]):
+                out.add((a, b))
+        return out
+    before = pairs(co)
+    for _ in range(passes):
+        bad = pairs(co + off * t[:, None]) - before
+        if not bad:
+            break
+        vs = np.unique(np.concatenate([np.array(faces[a] + faces[b])
+                                       for a, b in bad]))
+        t[vs[mask[vs]]] *= 0.5
+    return t
 
 
 def _unfold(co, off, me, mask, passes=6):
@@ -496,11 +547,12 @@ def conform_wood(tree, props, wood=None, force=False):
         if ra is not None and ra.domain == 'POINT' else None
     d = _trunk_radius(tree, props) * props.sculpt_ray
     if any(md.type == 'MULTIRES' for md in s.modifiers):
-        off, found = _transfer_offsets(wood, s, me, co, mask, rad, d)
+        off, found = _transfer_offsets(wood, s, me, co, nrm, mask, rad, d)
     else:
         off, found = _conform_offsets(wood, s, me, co, nrm, mask, rad, d)
     off = _clean_offsets(me, off, found, mask, rad)
     t = _unfold(co, off, me, mask)
+    t = _untangle(co, off, t, me, mask)
     new = co + off * t[:, None]
     moved = int((np.abs(off * t[:, None]).sum(1) > 1e-7).sum())
 

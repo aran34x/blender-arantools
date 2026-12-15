@@ -169,7 +169,11 @@ Right/Left/Random); `Twist Noise` rotates the noise sample point,
 `Twist Bark UVs` shifts UVMap U per ring. A twisted shape is densified so a ring turns
 it ≤ 1/8 of its symmetry period (lobes 2π/n, oval π; ≤ ~800 rings) —
 long segments otherwise sheared the faces into folds; a child's hidden
-base ring is also divided by its own max shape factor. Shaped rings get normals from
+base ring is also divided by its own max shape factor.
+`_relax_bends` (before the frames, not twigs): rings must clear each
+other on the inside of a bend (`_ring_gap`: segment − r·tan(θ/2) at both
+ends ≥ 20 %); close bent points are dropped (not for twisted shapes),
+then crowded points relax towards their neighbours' midpoint. Shaped rings get normals from
 the ring neighbours (same block as noise).
 
 **Twister** (skeleton edges flagged `arantools_twister` or SHARP, drawn
@@ -226,7 +230,10 @@ moves trunk/branch verts (material 0) by the SCULPTED DIFFERENCE
 Sculpt, ray from q along its normal to the sculpted surface within
 min(Ray × trunk r, r); a changed Wood keeps its new shape + the sculpt;
 Voxel: nearest point on the sculpt within min(d, r), facing check). Long
-rays / snapping pulled fins out of the bark. `_clean_offsets` fills
+rays / snapping pulled fins out of the bark. Only where the Wood is still within 0.35 r of the base and faces the same
+way; moves ≤ 0.6 r; knob branches (`mesh["arantools_knob_branches"]`,
+FACE branch_id after the union) never move. `_untangle` halves moves of
+faces that would newly intersect other faces (BVH overlap). `_clean_offsets` fills
 verts without a hit from neighbours, replaces spikes, smooths the field, `_unfold` halves moves of verts whose
 faces would flip / lose 85 % area, custom normals turned by the change of
 the geometric normal, optional `Simplify` (Limited Dissolve, delimit UV /
