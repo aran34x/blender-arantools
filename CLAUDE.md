@@ -174,6 +174,13 @@ multiplier × the parent's REAL width across the child at that ring
 worst case (1 − shape amount) only for braids or a child running along
 the parent). Roots at the trunk's first vertex ignore the trunk's shape
 (no bark to stay inside; they close the capped base together).
+**Junction Blend** (`wood_junction_blend`, default 0.5, under Connect
+Meshes; `_blend_junctions`, runs in `_finish_connected` before the
+Taubin passes): the "blobby" fillet. Vertices within `BLEND_REACH` (2) ×
+Blend radii of a seam move towards their neighbours' average, but along
+the normal only OUTWARDS (a concave crease fills, round tubes can't
+shrink) plus 0.3 of the sideways part; ≤ `BLEND_MAX_MOVE` × Blend × r.
+Positions only — the topology is untouched. ~5 ms on the example trees.
 **Rooted trunk foot**: a trunk with roots at its first vertex ends in a
 DOME below it (`FOOT_DOME` 0.6 r deep, `FOOT_RINGS`), not a flat cap, and
 those roots get a ROOT FLARE: after the hidden ring (which keeps its

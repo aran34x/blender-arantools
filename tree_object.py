@@ -1192,6 +1192,7 @@ def _signature(obj, props):
         "wood_flare", "wood_flare_length", "wood_uv_scale", "wood_uv_match",
         "wood_weld_segments", "wood_spread_top", "wood_spread_bottom",
         "wood_normal_blend", "wood_connect", "wood_weld_smooth",
+        "wood_junction_blend",
         "wood_twig_material_below", "wood_noise", "wood_noise_scale",
         "wood_noise_detail", "wood_noise_stretch", "wood_noise_seed",
         "wood_uv_mode", "wood_uv_tile", "wood_uv_around",
@@ -3391,6 +3392,7 @@ def _wood_junctions(box, props):
     sub = box.column()
     sub.active = props.wood_connect
     sub.prop(props, "wood_weld_smooth")
+    sub.prop(props, "wood_junction_blend")
 
 
 # ============================================================================

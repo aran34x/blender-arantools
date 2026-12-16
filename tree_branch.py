@@ -416,6 +416,12 @@ class ARANTOOLS_TreeBranch_Props(bpy.types.PropertyGroup):
         name="Weld Smoothing", description="Smoothing passes on the seam "
         "where a branch meets its parent (needs Connect Meshes): rounds "
         "the crease into a fillet", default=3, min=0, max=20)
+    wood_junction_blend: bpy.props.FloatProperty(
+        name="Junction Blend", description="Fill the crease where "
+        "branches and roots meet, like a smooth blob, without changing "
+        "the topology (needs Connect Meshes). 0 = off, 1 = a fillet about "
+        "two branch radii wide; higher = wider and fuller",
+        default=0.5, min=0.0, soft_max=2.0)
     wood_weld_segments: bpy.props.IntProperty(
         name="Weld Segments", description="Rings in the weld region; more "
         "= smoother fillet, more polygons", default=4, min=1, max=12)

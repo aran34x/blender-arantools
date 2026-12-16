@@ -80,6 +80,7 @@ class GenSettings:
         self.normal_blend = getattr(p, "wood_normal_blend", 0.85)
         self.connect = getattr(p, "wood_connect", True)
         self.weld_smooth = getattr(p, "wood_weld_smooth", 3)
+        self.blend = getattr(p, "wood_junction_blend", 0.0)
         self.twig_mat_below = getattr(p, "wood_twig_material_below", 0.0)
         self.uv_mode = getattr(p, "wood_uv_mode", 'RELATIVE')
         self.uv_tile = getattr(p, "wood_uv_tile", 1.0)
@@ -1602,6 +1603,7 @@ def generate(skel_obj, root_index, cfg, twigs=None):
         "branch_ranges": ranges,
         "connect": cfg.connect,
         "weld_smooth": cfg.weld_smooth,
+        "blend": max(0.0, float(cfg.blend)) if cfg.connect else 0.0,
         "twig_mat_below": cfg.twig_mat_below,
         "weld_rings": max(2, int(cfg.weld_segments)),
     })
@@ -2188,7 +2190,8 @@ def write_mesh(mesh, g):
         joined = connect_mesh(mesh, wkey, g)
         if joined:
             _finish_connected(mesh, g.get("weld_smooth", 3),
-                              g.get("weld_rings", 3), _branch_radii(g))
+                              g.get("weld_rings", 3), _branch_radii(g),
+                              g.get("blend", 0.0))
             _restamp_encoding(mesh, g, max_z)
         for name in (TWIG_ATTR, OPERAND_ATTR, ISLAND_ATTR):
             ta = mesh.attributes.get(name)
@@ -2902,7 +2905,57 @@ SMOOTH_REACH = 0.6    # fillet reach per weld ring, in branch radii
 SMOOTH_MAX_MOVE = 0.3  # a vertex moves at most this × branch radius
 
 
-def _finish_connected(mesh, smooth_iters=3, rings=3, branch_radius=None):
+BLEND_REACH = 2.0     # Junction Blend 1 = fillet reaches this many radii
+BLEND_MAX_MOVE = 0.9  # ...and fills the crease by at most this × radius
+BLEND_PASSES = 14     # fill passes at Blend 1 (more with a larger Blend)
+
+
+def _blend_junctions(co, ev, elen, rs, nd, vn, blend):
+    """JUNCTION BLEND ("blobby" fillet, topology untouched): the crease
+    where branches meet is FILLED like a smooth union of the tubes. Each
+    pass moves a vertex near a seam towards its neighbours' average, but
+    along its normal only OUTWARDS — a concave crease rises, the round
+    tubes beside it can't shrink — plus a little sideways so the quads
+    stay even. The filled crease makes its neighbours concave in turn, so
+    the fillet spreads over the reach. Only vertex positions change.
+    Returns the per-vertex weight (0 outside the blend)."""
+    reach = BLEND_REACH * blend
+    wb = np.clip(1.0 - nd / reach, 0.0, 1.0)
+    wb = wb * wb * (3.0 - 2.0 * wb)
+    region = wb > 0.0
+    if not region.any():
+        return wb
+    n_v = len(co)
+    keep = region[ev[:, 0]] | region[ev[:, 1]]
+    e0, e1 = ev[keep, 0], ev[keep, 1]
+    ew = 1.0 / (elen[keep] + 0.05 * np.minimum(rs[e0], rs[e1]))
+    wsum = (np.bincount(e0, ew, minlength=n_v)
+            + np.bincount(e1, ew, minlength=n_v))
+    move = np.nonzero(region & (wsum > 0))[0]
+    if not len(move):
+        return wb
+    inv = 1.0 / wsum[move][:, None]
+    w = wb[move][:, None]
+    n = vn[move]
+    co0 = co[move].copy()
+    limit = (BLEND_MAX_MOVE * blend * rs[move] * wb[move])[:, None]
+    for _ in range(int(round(BLEND_PASSES * max(1.0, blend)))):
+        s = np.empty((len(move), 3))
+        for ax in range(3):
+            s[:, ax] = (np.bincount(e0, ew * co[e1, ax], minlength=n_v)
+                        + np.bincount(e1, ew * co[e0, ax],
+                                      minlength=n_v))[move]
+        d = s * inv - co[move]
+        dn = np.einsum('ij,ij->i', d, n)[:, None]
+        step = n * np.maximum(dn, 0.0) + (d - n * dn) * 0.3
+        d = co[move] + step * w - co0
+        dl = np.linalg.norm(d, axis=1)[:, None]
+        co[move] = co0 + d * np.minimum(1.0, limit / np.maximum(dl, 1e-12))
+    return wb
+
+
+def _finish_connected(mesh, smooth_iters=3, rings=3, branch_radius=None,
+                      blend=0.0):
     """After the union:
       * tiny loose boolean slivers are dropped;
       * branch_id moves to the FACE domain;
@@ -2938,10 +2991,12 @@ def _finish_connected(mesh, smooth_iters=3, rings=3, branch_radius=None):
     wn = wn.reshape(-1, 3).astype(np.float64)
 
     weight = np.zeros(n_v, dtype=np.float64)
+    wblend = None
     fa = mesh.attributes.get("branch_id")
     n_f = len(mesh.polygons)
-    if (fa is not None and fa.domain == 'FACE' and smooth_iters > 0
-            and rings > 0 and n_f):
+    blend = blend if blend > 1e-4 else 0.0
+    if (fa is not None and fa.domain == 'FACE' and n_f
+            and ((smooth_iters > 0 and rings > 0) or blend)):
         ev = _edge_verts(mesh)
         fb = np.empty(n_f, dtype=np.int32)
         fa.data.foreach_get("value", fb)
@@ -2972,14 +3027,16 @@ def _finish_connected(mesh, smooth_iters=3, rings=3, branch_radius=None):
         # Surface distance from the seam in units of the seam's branch
         # radius (a few Bellman-Ford sweeps; the seam's radius travels
         # with the distance).
-        reach = rings * SMOOTH_REACH
+        reach = (rings * SMOOTH_REACH if smooth_iters > 0 and rings > 0
+                 else 0.0)
+        reach_all = max(reach, BLEND_REACH * blend)
         nd = np.full(n_v, np.inf)
         nd[seam] = 0.0
-        for _ in range(int(rings) + 6):
+        for _ in range(int(rings) + 6 if not blend else 96):
             changed = False
             for u, v in ((ev[:, 0], ev[:, 1]), (ev[:, 1], ev[:, 0])):
                 cand = nd[u] + elen / rs[u]
-                idx = np.nonzero((cand < nd[v]) & (cand < reach))[0]
+                idx = np.nonzero((cand < nd[v]) & (cand < reach_all))[0]
                 if not len(idx):
                     continue
                 idx = idx[np.argsort(-cand[idx], kind='stable')]
@@ -2988,8 +3045,20 @@ def _finish_connected(mesh, smooth_iters=3, rings=3, branch_radius=None):
                 changed = True
             if not changed:
                 break
-        weight = np.clip(1.0 - nd / reach, 0.0, 1.0)
+        moved = False
+        if blend:
+            vn0 = np.empty(n_v * 3, dtype=np.float32)
+            mesh.vertex_normals.foreach_get("vector", vn0)
+            wblend = _blend_junctions(
+                co, ev, elen, rs, nd,
+                vn0.reshape(-1, 3).astype(np.float64), blend)
+            moved = bool((wblend > 0).any())
+        weight = (np.clip(1.0 - nd / reach, 0.0, 1.0) if reach > 0
+                  else np.zeros(n_v))
         region = weight > 0.0
+        if moved and not region.any():
+            _set_positions(mesh, co)
+            mesh.update()
         if region.any():
             keep = region[ev[:, 0]] | region[ev[:, 1]]
             e0, e1 = ev[keep, 0], ev[keep, 1]
@@ -3024,6 +3093,8 @@ def _finish_connected(mesh, smooth_iters=3, rings=3, branch_radius=None):
     normals = wn / np.maximum(ln, 1e-12)[:, None]
     # Fillet: the surface's own normal at the seam, fading to weld_n.
     k = np.clip(weight * 2.0, 0.0, 1.0)
+    if wblend is not None:
+        k = np.maximum(k, np.clip(wblend * 4.0, 0.0, 1.0))
     k[ln < 1e-6] = 1.0
     normals = normals * (1.0 - k)[:, None] + vn * k[:, None]
     nl = np.linalg.norm(normals, axis=1)
