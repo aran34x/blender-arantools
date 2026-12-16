@@ -149,27 +149,18 @@ def _draw_discs(shader, view, c, r, col):
     _draw_tris(shader, pos, col, (base + fan[None]).reshape(-1, 3))
 
 
-def _dim_viewport(amount):
-    import gpu
-    from gpu_extras.batch import batch_for_shader
-    sh = _shader(("UNIFORM_COLOR",))
-    if sh is None:
-        return
-    with gpu.matrix.push_pop():
-        with gpu.matrix.push_pop_projection():
-            gpu.matrix.load_identity()
-            gpu.matrix.load_projection_matrix(_identity())
-            batch = batch_for_shader(
-                sh, 'TRIS', {"pos": ((-1, -1, 0), (1, -1, 0), (1, 1, 0),
-                                     (-1, -1, 0), (1, 1, 0), (-1, 1, 0))})
-            sh.bind()
-            sh.uniform_float("color", (0.0, 0.0, 0.0, amount))
-            batch.draw(sh)
-
-
-def _identity():
-    from mathutils import Matrix
-    return Matrix.Identity(4)
+def _dim_viewport(shader, view, amount):
+    """Darken what is already drawn: one quad over the whole view, built
+    in WORLD space from the view's own matrices (the GPU matrix stacks
+    are left alone: the gizmos drawn after us use them)."""
+    inv = np.linalg.inv(view.persp)
+    ndc = np.array(((-1, -1, 0, 1), (1, -1, 0, 1), (1, 1, 0, 1),
+                    (-1, 1, 0, 1)), dtype=np.float64) * (1.02, 1.02, 1, 1)
+    w = ndc @ inv.T
+    pos = w[:, :3] / w[:, 3:4]
+    col = np.broadcast_to(np.array((0.0, 0.0, 0.0, amount),
+                                   dtype=np.float32), (4, 4))
+    _draw_tris(shader, pos, col, np.array(((0, 1, 2), (0, 2, 3))))
 
 
 def _draw_overlay():
@@ -264,12 +255,16 @@ def _draw_overlay_impl():
     def R(pts, base, min_px, mul=1.0, extra_px=0.0):
         return _radius(view.px_per_unit(pts), base, min_px, mul, extra_px)
 
+    # Leave the GPU state exactly as we found it: Blender draws the
+    # transform gizmo right after this handler.
+    was = (gpu.state.blend_get(), gpu.state.depth_test_get(),
+           gpu.state.depth_mask_get())
     gpu.state.blend_set('ALPHA')
     gpu.state.depth_test_set('NONE')
     gpu.state.depth_mask_set(False)
     try:
         if props.skel_view_dim > 0:
-            _dim_viewport(props.skel_view_dim)
+            _dim_viewport(sh, view, props.skel_view_dim)
         _draw_tubes(sh, view, ea, eb, R(ea, tube, 0.8, 1.0, 1.3),
                     R(eb, tube, 0.8, 1.0, 1.3), _OUTLINE)
         _draw_tubes(sh, view, ea, eb, R(ea, tube, 0.8), R(eb, tube, 0.8),
@@ -299,9 +294,9 @@ def _draw_overlay_impl():
         _draw_discs(sh, view, sc, R(sc, dot, 4.0, big),
                     np.asarray(sel_col, dtype=np.float32).reshape(-1, 4))
     finally:
-        gpu.state.blend_set('NONE')
-        gpu.state.depth_test_set('LESS_EQUAL')
-        gpu.state.depth_mask_set(True)
+        gpu.state.blend_set(was[0])
+        gpu.state.depth_test_set(was[1])
+        gpu.state.depth_mask_set(was[2])
 
 
 def _install_overlay():
