@@ -244,12 +244,12 @@ along the chosen axis"""
 
     @classmethod
     def poll(cls, context):
-        t = _to.tree_of(context.active_object)
+        t = _to.tree_of(_to.active_obj(context))
         return (t is not None and _to.wood_of(t) is not None
                 and context.mode == 'OBJECT')
 
     def execute(self, context):
-        tree = _to.tree_of(context.active_object)
+        tree = _to.tree_of(_to.active_obj(context))
         props = context.scene.arantools_tree_branch
         lod = context.scene.arantools_tree_lod
         wood = _to.wood_of(tree)
@@ -261,10 +261,6 @@ along the chosen axis"""
 
         res, _lc = _to.plan_leaves(tree, props, root)
         twigs = res["twigs"] if res else None
-        if props.leaf_debug != 'FINAL' and res is not None:
-            self.report({'ERROR'}, "Leaves are in a debug view: set "
-                        "Leaves → Show to 'Final Cards' first.")
-            return {'CANCELLED'}
         coll = _lod_collection(tree)
         leaves_mod = (_to.find_group_mod(leaves, _uv.GEONODE_LEAVES_NAME)
                       if leaves else None)

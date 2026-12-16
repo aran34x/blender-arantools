@@ -46,7 +46,8 @@ Three objects make a tree:
 The N-panel shows one **Tree** section (`tree_object.draw_tree_panel`).
 Once a tree exists it is **tabbed**: Skeleton (root, Trunk Radius, Branch
 Start, taper curves, Advanced) | Wood (thickness, sides, smoothness,
-weld / flare, bark UV scale) | Leaves (volume + card settings) | LODs
+weld / flare, bark UV scale) | Twigs (count, levels, shape, direction, material;
+selects the Wood, which holds them) | Leaves (volume + card settings) | LODs
 (levels, Generate, Validate). Only the current tab's settings are drawn.
 The tab is `props.tree_tab`; `arantools.tree_select_part` sets it and
 selects that part, and the watcher switches it when the artist selects a
@@ -89,20 +90,57 @@ for old files). Per branch, parent first:
   (it fought the union: trimmed + capped bases poked out of the curved
   bark → necks and stray blobs). Each child keeps starting at its
   junction point inside the parent (Flare still widens it), child bases
-  are capped, and the whole wood is boolean-unioned with itself (GN Mesh
-  Boolean, EXACT + Self Intersection — MANIFOLD can't self-union) via a
-  temp object → one connected mesh. Face-corner data (all UVs, color)
-  survives. `_finish_connected` then: drops tiny loose boolean slivers
-  (< max(12 verts, 1 % of the biggest piece)); moves `branch_id` to FACE
-  (the validator reads `branch_base_z_face`); runs **Weld Smoothing** as
-  TAUBIN passes (λ 0.5 / μ -0.53, so tubes don't shrink — plain
-  Laplacian smoothing pinched every branch base) on the seam verts +
-  `Weld Segments` rings, fading with ring distance; those verts take the
-  smoothed surface normal, the rest the carried `weld_n`.
+  are capped, and the tubes are boolean-unioned (GN Mesh Boolean via a
+  temp object) → one connected mesh. Face-corner data (all UVs, color)
+  survives.
+  - **Fast path: MANIFOLD** (`connect_mesh`, `SOLVERS`). MANIFOLD can't
+    union a mesh with itself but unions separate operands very fast.
+    `_operand_groups` sorts the skeleton branches into a few groups in
+    which no two tubes touch (greedy graph colouring; overlap test = band
+    bounding boxes from `g["branch_ranges"]`, conservative); each group
+    is one operand (FACE int `_arantools_operand`, node group
+    `AranTools_WoodConnectFast2_<n>`). 300 branches: ~0.15 s vs ~17 s.
+  - **Fallback: EXACT + Self Intersection** on the whole mesh, when the
+    fast result isn't connected / the solver is missing.
+  - The hidden base ring of a child is clamped to 0.85 × the parent's
+    inradius (the parent is a polygon) so its rim can't poke out of the
+    bark beside the junction.
+  - **Gentle base growth** (`BASE_GROW` = 0.12 m of radius per metre of
+    path): from that hidden ring a child may only widen slowly; the
+    rings after it are limited to hidden radius + `BASE_GROW` × path
+    length until the first ring that fits. A thick child (Branch Start
+    near 1, Flare → wider than the parent) used to jump back to its
+    full flared radius one ring later: a short steep cone whose rim
+    poked out of the bark at the junction — a stepped collar all around
+    a near-parallel branch, a "boot" heel on a shallow one. Flare never
+    makes a child wider than its parent now; branches at the default
+    Branch Start 0.7 are untouched (their flare ring already fits).
+  - `_finish_connected` (numpy, no bmesh walk): drops tiny loose boolean
+    slivers (< max(12 verts, 1 % of the biggest piece)); moves
+    `branch_id` to FACE (the validator reads `branch_base_z_face`); runs
+    **Weld Smoothing** as TAUBIN passes (λ 0.5 / μ -0.53, so tubes don't
+    shrink — plain Laplacian smoothing pinched every branch base). The
+    fillet is sized by the THINNER branch at the seam: reach =
+    `Weld Segments` × `SMOOTH_REACH` (0.6) of its radius, measured as
+    edge-path distance from the seam; neighbours weighted 1 / edge
+    length; no vertex moves more than `SMOOTH_MAX_MOVE` (0.3) × that
+    radius. (Counting edge RINGS instead dragged trunk verts across its
+    long edges → spikes, gashes and black slivers at junctions.) Normals
+    blend from the carried `weld_n` to the smoothed surface normal
+    inside the fillet.
+  - `_restamp_encoding`: the boolean interpolates corner data at the
+    verts it creates (pivot 6.65 vs 6.6501 inside one branch → validator
+    FAIL), so UVMap1, UVMap2, UVMap3 and color RGB are written again
+    from each face's `branch_id`; alpha (`branch_t`) stays interpolated.
 - Parallel-transport frames; tip collapses to a point at radius 0, else a
   cap; trunk base capped, child bases open.
 - Every branch is its own island (the encoding needs one UVMap2.U per
   branch).
+- **Continue from Parent** (`wood_uv_match`, default on; bark `UVMap`):
+  a child's V starts at its parent's V at the junction (`uv_track`,
+  nearest parent path point; replaces Random Offset on branches) and its
+  U seam is turned to the underside (−Z, `bpair` handles the wrap). With
+  World Size (ABSOLUTE) the texel density matches everywhere.
 
 Writes POINT `branch_t, branch_id, branch_depth, branch_base_x/y/z,
 radius` (Leaves UV samples these) and CORNER `UVMap` (bark: U around, V =
@@ -112,33 +150,346 @@ code (`UVMap1.V = branch_base_y + 1`). The encoding table below says Y is
 passed straight; the code and this constant are the source of truth until
 the artist confirms otherwise.
 
+**Bark UVs** (`UVMap`, Wood tab → UVs block): `Around` tiles around;
+along either Per Branch (one tile per base circumference × `Along` =
+`wood_uv_scale`, × Around so texels stay square) or World Size (one tile
+per `Tile Length` m); `Offset U/V`; `Random Offset` shifts each branch
+(seeded by branch id).
+
+**Noise** (`wood_noise*`, `_noise_fn`): one 3D fBm field for the whole
+tree, stretched along each branch (`Stretch`), scales each ring vertex's
+radius (×1.6 so Noise ≈ peak bump, clamped ≥ 0.2). Twigs and a child's
+hidden base ring are skipped. With noise on, vertex normals come from the
+bumpy rings (radial normals would shade the bumps flat).
+
+**Variety** (`wood_radius_random`, `wood_wobble*` "Gnarl", `wood_oval*`,
+`wood_variety_seed`; per-branch `random.Random(seed, id)`): Thickness
+Random scales a branch's path radii; Gnarl displaces every path point by
+one smooth `noise_vector` field evaluated at the ORIGINAL position, so a
+child's first point (= the parent's junction point) moves with the
+parent (twigs fade it out towards their clump end); Oval squashes the
+ring. A child's hidden base ring clamp includes the parent's
+multiplier × (1 − shape amount).
+
+**Twist & Shape** (Wood tab block): the ring is a POLAR shape f(θ) ×
+radius at fixed vertex angles (rings never rotate, so faces don't shear):
+Oval (polar ellipse, random phase), Lobes (n ridges, `Sharpness` =
+exponent), all turned along the branch by `Twist` (deg/m, Random,
+Right/Left/Random); `Twist Noise` rotates the noise sample point,
+`Twist Bark UVs` shifts UVMap U per ring. A twisted shape is densified so a ring turns
+it ≤ 1/8 of its symmetry period (lobes 2π/n, oval π; ≤ ~800 rings) —
+long segments otherwise sheared the faces into folds; a child's hidden
+base ring is also divided by its own max shape factor.
+`_relax_bends` (before the frames, not twigs): rings must clear each
+other on the inside of a bend (`_ring_gap`: segment − r·tan(θ/2) at both
+ends ≥ 20 %); close bent points are dropped (not for twisted shapes),
+then crowded points relax towards their neighbours' midpoint. Shaped rings get normals from
+the ring neighbours (same block as noise).
+
+**Twister** (skeleton edges flagged `arantools_twister` or SHARP, drawn
+cyan; knobs are seams, drawn red; both marked on the Skeleton tab via
+`arantools.tree_knob_mark(kind=…)`): a branch with such an edge gets
+`b["twister"]`; its section is the union of `Strands` circles
+(`_braid_radius`: Strand Size, Spread from the axis, Weave = in/out
+pulse along the branch, per-strand size random) turning with Braid Twist
+(+ Twist). At least Strands × Sides-per-Strand sides, and the path is
+densified (≈16 rings per strand turn, ≤ ½ radius apart). One mesh, the
+union welds it like any branch.
+
+**Knobs**: EDGE bool `arantools_knob` on the skeleton (Mark Knob / Clear
+/ Select in the Wood tab's Knobs block; Edit Mode, selected edges; the
+watcher signature includes it). `read_skeleton` → `_apply_knobs`: a
+branch with a knob edge keeps its verts up to that edge's far vertex
+(`b["knob"]` = near vertex, radius source); the rest and every branch
+growing from it get `b["cut"]` (generate prunes them; ids unchanged so
+twig ids stay valid; `skeleton_segments` and the atlas skip them).
+`_knob_tail`: marked edge shortened to `Stub Length` × r, radii ≥ knob
+r (no taper to a point), collar to `Swell` over `Knob Length` × r, then
+a rim ring (normals = branch direction, flat-shaded cut) and a fan to a
+centre at `Cut Depth` × r. Still a normal child → welded by the union.
+Per knob (Skeleton tab, Edit Mode, knob edges selected): WindowManager
+get/set props `arantools_knob_size` ("Knob Radius") / `_stub` ("Knob
+Length") read / write EDGE floats `arantools_knob_radius_m` /
+`arantools_knob_length_m` in METRES (0 = automatic) on the selected knob
+edges → `b["knob_abs"]`. Radius = the widest part (collar = it, no
+random), Length = stub before the cut. The getter shows the automatic
+value (`_knob_auto`: skeleton radius × Thickness × Swell / Stub × r) until
+set; **Automatic Size** (`arantools.tree_knob_auto`) clears them. The
+watcher signature hashes them. (A multiplier version was confusing.)
+
+**Sculpt atlas `UVMap4`** (`SCULPT_UV`, created after UVMap3 → TexCoord
+4): one island per SKELETON branch, sized from the skeleton only
+(`_atlas_islands`: widest radius × (1+flare)(1+noise), skeleton length),
+so every LOD (sides / smoothness / prune) maps onto the same texture. U =
+metres around (taper keeps its shape), V = path length normalised to the
+skeleton length. Tall branches are cut into chunks (`_atlas_layout`
+tries a few chunk heights, keeps the best texel density; a face belongs
+to its lower ring's chunk and may run `ov` past it). Shelf-packed into
+[ATLAS_START, 1]²; twigs, hidden child base caps (and leaves after an
+LOD join, which get 0,0) go to `ATLAS_DUMP` in the corner, which the
+bake resets to flat. `Island Padding` = px of a 2048 map.
+
+**Sculpt** (`tree_sculpt.py`, own Wood block "Sculpt → Normal Map"):
+Start Sculpt copies the Wood's material-0 faces (no twigs) to
+`<Tree>_Sculpt`. `Sculpt Mesh` MULTIRES (default): that copy, custom
+normals dropped, + Multires Catmull-Clark × `Subdivisions` (keeps every
+branch; untouched = bakes flat). VOXEL: voxel remesh at `Sculpt Detail` ×
+trunk r (loses branches thinner than a voxel; his first try baked
+garbage that way). Refuses > 6 M faces. `tree.arantools_tree_sculpt` ↔
+`sculpt["arantools_sculpt_of"]`; `tree_of` resolves it (WOOD tab).
+**Bake / Rebake = reproject**: bumps `tree["arantools_sculpt_conform_v"]`,
+rebuilds the Wood raw, then `conform_wood` (with `Follow Sculpt Shape`)
+moves trunk/branch verts (material 0) by the SCULPTED DIFFERENCE
+(Multires: nearest point q on the sculpt's base mesh = the Wood at Start
+Sculpt, ray from q along its normal to the sculpted surface within
+min(Ray × trunk r, r); a changed Wood keeps its new shape + the sculpt;
+Voxel: nearest point on the sculpt within min(d, r), facing check). Long
+rays / snapping pulled fins out of the bark. Only where the Wood is still within 0.35 r of the base and faces the same
+way; moves ≤ 0.6 r; knob branches (`mesh["arantools_knob_branches"]`,
+FACE branch_id after the union) never move. `_untangle` halves moves of
+faces that would newly intersect other faces (BVH overlap). `_clean_offsets` fills
+verts without a hit from neighbours, replaces spikes, smooths the field, `_unfold` halves moves of verts whose
+faces would flip / lose 85 % area, custom normals turned by the change of
+the geometric normal, optional `Simplify` (Limited Dissolve, delimit UV /
+material / sharp, ngons triangulated), UVMap2.V restamped. After the first
+bake every full build conforms again (`_rebuild`, not previews);
+`_CONFORM_CACHE` keeps the result per raw-wood hash. Then Cycles
+selected-to-active NORMAL (tangent) onto a temp Wood copy (UVMap4 active)
+with a CAGE = wood pushed out by min(Ray × trunk r, 0.6 × radius). The
+high gets a PLAIN material while baking (its bark normal map / a missing
+texture = magenta would bake in). Image `<Tree>_SculptNormal`, Non-Color,
+`//textures/…png`; DirectX green flip on the file, flipped back in the
+tagged preview nodes on the Trunk material (`<Tree>_Bark` if none), so the
+viewport shows it right. Stale check: `write_mesh` stores the
+skeleton-part `_union_key` as `mesh["arantools_wood_sig"]`; the bake
+copies it to `tree["arantools_sculpt_baked_sig"]`.
+
+**Knob stubs are not branches**: a knob marked on a branch's FIRST edge
+sets `b["is_knob"]`: no twig attach (`skeleton_segments`), not a Leaves on
+Branches holder nor a child that hides its parent's outermost status,
+never twig material (`g["knob_ids"]`).
+
 LODs pass overrides through `GenSettings(props, sides=…, subdiv=…,
 prune=…)`; `prune` drops branches thinner at their base than that
 fraction of the trunk radius, plus their descendants.
 
-## Leaves (tree_leaves_gen.py) — port of the artist's BS_LeafGenerator
+## Leaves (tree_leaves_gen.py) — started as a port of BS_LeafGenerator
 
 Reference: geonode `BS_LeafGenerator` in
-`A:/Unreal Projects/Bird_Simulator/3D/Trees/Tree_Template_1/BS_TreeTemplate.blend`
-(defaults = its modifier values on `Tree_Leaves`). Picking a Leaf Volume
-hides it and rebuilds. Steps in `plan()`:
-1. Clump template: UV sphere 32×16 r=1, verts below Z = `Hemisphere`
-   deleted.
-2. Clumps on the EVALUATED volume (`Density` /m²): aligned to the
-   surface normal, scale × random(size min,max), moved along the normal
-   random(depth min,max), random euler ±rot. Own seed.
-3. Cards on the clump surfaces (`Density` per 10 m², the old /10): 1–3
-   crossed 1×1 quads (2nd turned Spread·90° about X, 3rd about Y), scale
-   / depth / rotation randomness. Own seed.
-4. Custom normals: mix(quad normal, clump sphere normal, Smooth Normals).
-5. Twigs (one per clump) from the nearest skeleton point whose radius is
-   in [Attach Min, Attach Max]·trunk radius to the clump CENTRE; old
-   radius taper curve, bell-shaped wiggle; 4 sides; passed to the wood
-   generator as extra branches.
-`leaf_debug` writes one step instead of the cards (clump points,
-clumps, card points, flat cards, normal ticks). LOD generation refuses
-while a debug view is on. Cards carry FACE `card_id` (LOD Remove groups
-crossed quads by it) and POINT `Leaf`.
+`A:/Unreal Projects/Bird_Simulator/3D/Trees/Tree_Template_1/BS_TreeTemplate.blend`.
+Vectorised with numpy. Picking a Leaf Volume shows it as a wireframe and
+rebuilds. Steps in `plan()`:
+0. **Fit to Tree Size** (`leaf_fit_tree`, default on): every length is
+   "for a 10 m tree" (`REF_SIZE`) and scaled by the largest side of the
+   skeleton + volume bounding box; densities ÷ that factor², so the leaf
+   COUNT doesn't grow with the tree (speed stays predictable).
+1. Groups ("clumps", `Density` /m²) on the EVALUATED volume: aligned to
+   the normal, scale × random(size min,max), moved along the normal,
+   random euler ±rot. Own seed. Every style uses them as twig targets.
+2. Cards by `leaf_style`: CLUMPS (old blob: hemisphere per group, cut at
+   `Hemisphere`, cards on it), SINGLE (default: 1 quad on the RAW volume
+   surface), CROSSED (2–3 crossed quads on the volume), SPRAYS (fan of
+   `Cards per Spray` quads from one point, `Lift`). `Aspect`, `Face Up`.
+   `Density` per 10 m² of the surface they sit on. Own seed.
+   `Fill Inside` (non-Clumps): that share of cards goes to random points
+   INSIDE the closed volume (BVH nearest-face test, no depth push).
+   `Clump Noise` / `Noise Size` (Clumps): radial 3D-noise bumps on the
+   hemispheres the cards are sampled on (debug Clumps view shows them).
+3. **Normals** (panel block after Direction): mix(quad normal, soft
+   normal, Smooth Normals). Soft normal per vertex from
+   `leaf_normal_source`: CLUMPS (nearest group sphere; Twigs First: the
+   twig-end sphere), SURFACE (volume smooth normal at the nearest point,
+   BVH, `_surface_normals`), TWIG (radial from the twig / nearest skeleton
+   or twig axis, `_nearest_axis`), RANDOM (`Spheres` random centres inside
+   the volume, own seed), CENTER (volume bbox centre). CLUMPS / RANDOM
+   use the SMOOTH UNION of the spheres (`_blob_normals`: gradient of
+   smooth-min(|x−c|−r), softness `Blend` (`leaf_sphere_blend`) × median
+   radius, 8 nearest spheres per card) — the nearest sphere alone jumped
+   between centres and flipped neighbours; Clumps style (Cards First)
+   keeps its own hemisphere. `Show Spheres` checkbox (`leaf_show_spheres`,
+   get/set on `leaf_debug == 'SPHERES'`) sits in the block. MESH (a separate
+   Normals Mesh `obj.arantools_tree_normals_mesh`, `["arantools_normals_of"]`;
+   **New** copies the volume, wire, not rendered; its evaluated geometry is
+   in the watcher's card signature; an eye next to the picker and a
+   Normals eye in the top row (only when one exists) show / hide it).
+   **Generate** (`tree_normals_gen.py`, `mode='GENERATE'`) makes it a
+   derived mesh instead: it SHARES the volume's mesh data (= the volume
+   before its modifiers, follows edits live), is parented to the volume
+   and runs GN `AranTools_NormalsFromVolume`: Subdivide → Scale Elements
+   per island (Island Scale × random ±Island Random) → Mesh to Volume
+   (Voxel Amount = Resolution across the bbox) → Volume to Mesh →
+   displace along the normal by 4D noise. Its inputs are drawn in the
+   Normals block; Generate again reuses the object. `Noise` (`_noise_vec`, sums of sines)
+   wobbles any source. Clumps style (Cards First) always uses its
+   hemispheres.
+3b. **Direction Guides** (`obj.arantools_tree_leaf_guides`: Curve, hair
+   Curves or edge mesh; `guide["arantools_guides_of"]` = tree): each card's
+   local Y (a spray's Z) turns to the guides' TANGENT (segment direction,
+   curve order), IDW² over the 8 nearest segments, × `Strength`, fading
+   past `Reach`. `Grow From Base` pivots cards at their base. **Draw
+   Guides** makes `<Tree>_LeafGuides` (3D Curve) and enters Edit Mode with
+   the Draw tool; the watcher syncs an edited guide curve
+   (`update_from_editmode`) and treats guides as card-only (no wood build).
+4. Twigs (one per group × `Amount`, own `Seed`) from the nearest skeleton
+   point whose radius is in [Attach Min, Attach Max]·trunk radius to the
+   group CENTRE. Planned BEFORE the cards (and after the guides, which
+   can steer them). Shape: Radius Random, Tip Thickness, Segments,
+   Length (share of the way to the target) / Length Random, Out from
+   Branch, Arc (bell), Droop (t²), Wiggle × Waves. Twig Direction
+   (`leaf_twig_dir_*`) grows the backbone step by step, steered by
+   `_direction_mix` (`_TwigDir`; Branch = parent tangent, outward);
+   target / guides are shared with the leaves and then enter the WOOD
+   signature. Leaves / Twigs show buttons sit on the Twigs and Leaves tabs:
+   **Levels** (`leaf_twig_levels` 1-3, `_twig_level`): targets grouped
+   (~`Split` per parent, nearest random leader), a parent twig grows to
+   each group centre, children branch off the parent (from `Branch Off
+   From` to its tip) to the real targets; only the last level has
+   `tw["leaf"]` (Twigs First puts leaves on those).
+   **Visibility row** at the top of the Tree panel (`_visibility_row`,
+   `arantools.tree_toggle_part` → `toggle_part`): Skeleton / Trunk / Twigs
+   / Leaves / Volume, independent and viewport only.
+   - **No stored flags.** A button's state is read from the objects
+     (`part_shown` → `_visible` = `visible_get()`; trunk / twigs →
+     `wood_state`), so undo, file reload, H / Alt+H and the outliner can't
+     desync it. The old `tree["arantools_show_*"]` props are ignored.
+   - Trunk vs Twigs: the Wood has a FACE bool `is_twig`. Both shown = the
+     Wood itself, no view. Exactly one = the Wood hidden and
+     `<Tree>_WoodView` shows it (same mesh data, child of the Wood, GN
+     `AranTools_WoodPartView` deletes the other part, `hide_render`,
+     SELECTABLE, `["arantools_woodview_of"]` = tree,
+     `["arantools_woodview_part"]` = TRUNK / TWIGS). Neither = Wood
+     hidden, no view. The Wood is never modified (leaves sampling,
+     validator, LODs, exports stay whole) — that's why it is a proxy and
+     not a viewport-only modifier on the Wood.
+   - `set_wood_state` applies a state; `sync_wood_visibility` (every
+     watcher tick, after each rebuild, on Select Tree) re-derives it and
+     repairs: removes the view once the Wood is visible, fixes its data /
+     parent / modifier, drops duplicates. It writes nothing when all is
+     well. `wood_shown_obj` = what is on screen (Wood or view).
+   - **Never a hidden active object**: `keep_selection` moves active +
+     selection to a visible, selectable part of the tree after a toggle
+     (and sets `_last_active`, so the tab doesn't jump). With everything
+     hidden the skeleton stays active. In the 3D viewport
+     `context.active_object` is None for a hidden active object, so every
+     tree operator / the panel use `active_obj(context)` (tree_branch.py),
+     which falls back to `view_layer.objects.active`.
+   - Tabs (`tree_select_part`) never unhide: a hidden part's tab only
+     switches the tab; Wood / Twigs select `wood_shown_obj`.
+   - Edit Mode: only the object being edited can't be hidden. A part
+     whose collection is hidden / excluded gives a warning, no error.
+   - No active object, a non-tree, or NOTHING SELECTED in Object Mode
+     (`_nothing_selected`; Blender keeps an active object after a
+     deselect): the panel is only the scene's trees (`_draw_tree_list`:
+     name field + select, `arantools.tree_pick`) and **New Tree**
+     (`tree_make(new=True)`, ignores the active object). Exception: a
+     HIDDEN active tree part (everything hidden) keeps the tree's panel
+     and eye row; `keep_selection` re-selects it once it is shown again.
+   - **One collection per tree** (`ensure_tree_collection`, end of every
+     `_rebuild` and on pick): `tree["arantools_tree_collection"]`, made
+     under the skeleton's collection; every part in `tree_parts` (incl.
+     the volume, guides, normals mesh, sculpt, WoodView) is moved there
+     (hide state kept), `<Tree>_LODs` nested inside. `sync_tree_names`
+     (every watcher tick) renames the collection, the generated parts
+     (`_PART_SUFFIX`) and LODs when the skeleton is renamed
+     (`tree["arantools_tree_name"]` = last seen name).
+   `leaf_connect` is the Twigs block's on/off (twigs in the geometry at
+   all).
+**Method** `leaf_method` (default TWIGS): VOLUME ("Cards First", above) or TWIGS ("Twigs
+First": groups = twig ends (UI: Twig Density / End Depth), twigs grown
+first, `Leaves per Twig` cards along each from `Start` to the tip, golden-
+angle spiral, `Angle` off the twig, blade in the twig/side plane facing up,
+pivot at base; then guides). `Spread` (`leaf_spread`): TWIGS, VIRTUAL
+(+ `Virtual per Twig` invisible twigs off each twig, `_virtual_twigs`,
+never in the wood), FAN (only virtual twigs fanning from each tip),
+SCATTER (positions pushed up to `Radius`). `Leaves on Branches` adds the
+outermost skeleton branches (`_outer_branch_paths`, `Levels` 1-3: no
+children, + parents …) as extra holders split into twig-length pieces
+(`_branch_holders`); roots (start or mostly lie below the trunk base,
+and their descendants) and knob-cut branches never count. Holders carry
+their own `start`. The
+panel order and labels change with the method. Twigs are computed even
+with Twigs to Clumps off in TWIGS (then they're only kept out of the wood).
+**Materials**: `obj.arantools_mat_trunk / _twigs / _leaves` on the tree;
+wood slot 0 trunk, slot 1 twigs (`assign_material_indices`: leaf twigs +
+branches thinner than `wood_twig_material_below` × trunk). Clearing slots
+resets face indices, so `apply_materials` restores them.
+**Direction** section (`_direction_mix`): weighted sum of Branch (nearest
+skeleton segment tangent; Twigs First: own twig), Up, Toward Point
+(`obj.arantools_tree_leaf_target`, negative = away) and Curves (guides ×
+Reach fade); strength min(1, Σ|w|); steers like the guides.
+**Debug** views go to `<Tree>_LeafDebug` (wire overlay, in front, not
+rendered, `["arantools_leafdebug_of"]`); the leaves always stay final.
+`Helper Spheres` (SPHERES) draws the normal source's spheres SOLID
+(`cards["spheres"]`: clump spheres; Twigs First: `_twig_spheres`, one per
+leaf holder, radius = the nearest clump's scale (Sphere Size × Size
+Min..Max), surface through the holder's end, centre that far back along
+the clump normal, so size changes the shading too; random centres sized
+half the distance to the nearest other centre, `_point_spheres`; crown
+centre)
+and HIDES the leaves (`leaf_debug_visibility`, flag `_arantools_debug_hid`
+on the leaves; any other view shows them again; the Leaves eye clears the
+flag so the artist's choice wins).
+**Volume signature** hashes the EVALUATED volume (modifiers count).
+Cards carry FACE `card_id` (a crossed card / a
+spray is one id; LOD Remove groups by it) and POINT `Leaf`.
+
+**Speed**: settings in `CARD_ONLY_PROPS` don't touch the wood; the
+watcher's signature is (wood part, card part) and a card-only change only
+rewrites the leaves (`rebuild_leaves_only`). The wood's
+union result is cached in `tree_wood_gen._UNION_CACHE`
+keyed by a checksum of the skeleton part of the generator output; a leaf/twig
+change joins the new twigs to the cached union (GN Object Info + Join;
+the cache group drops the cached copy's own twig faces)
+instead of re-running the boolean, then `_restamp_encoding` rewrites
+UVMap2.V = max Z. 300 branches (cloud box, Dec 2026): update while
+dragging ~0.09 s, full build ~0.3 s (MANIFOLD union ~0.15, generate
+~0.05, finish ~0.05), cached ~0.14 s; 900 branches 0.23 / 0.8 / 0.33 s.
+
+**How it stays fast — keep these when changing the generators**:
+- `generate()` does only PATH-level work per branch in Python (path,
+  flare, knob, frames, UV / atlas constants) and records ring rows in an
+  `_Acc`. `_assemble()` then builds ring vertices, normals, faces, bark
+  UVs and atlas UVs for ALL branches at once (numpy, grouped by side
+  count). Never add a per-vertex or per-face Python loop to the common
+  path: put per-ring values in `_Acc` and expand them in `_assemble`.
+  The exceptions are deliberate and rare: bark Noise (mathutils noise has
+  no array form), knob ends (`_knob_end`), the non-Connect weld
+  (`_weld_legacy`).
+- g (generator output) is ARRAYS: `verts` (n,3), `normals` (n,3),
+  `loop_verts` + `loop_total` (faces), `uv` / `uv4` (corners,2),
+  `face_branch`, `point[...]`. There are no Python lists of tuples.
+- Mesh arrays are read / written through ATTRIBUTES (`position`,
+  `.corner_vert`, `.corner_edge`, `.edge_verts`, `material_index`:
+  helpers `_get_positions`, `_corner_verts`, …). The classic accessors
+  (`vertices.co`, `loops.vertex_index`, `polygons.material_index`) are
+  ~100× slower. foreach_set wants the attribute's own dtype (float32 /
+  int32). `normals_split_custom_set*` wants `.tolist()`, not a 2-D
+  ndarray (7× slower).
+- The union modifier is evaluated ONCE: `_eval_with_group` copies the
+  evaluated mesh (`new_from_object(ev)`); `preserve_all_data_layers` +
+  `depsgraph` re-runs the boolean. Loose parts come from a Mesh Island
+  node (`ISLAND_ATTR`, `_islands`), not from numpy.
+- Remembered between rebuilds, all keyed by CONTENT so nothing goes
+  stale: the skeleton walk (`tree_branch.build_branches`, called by the
+  bake, the leaves planner and the generator), the atlas layout
+  (`_ATLAS_MEMO`), the union (`_UNION_CACHE`).
+- Watcher: `rebuild_tree(..., sig=…)` keeps the plan (bake message, leaf
+  plan, g) of a preview under the watcher signature; the full build that
+  follows with the same signature only does the union (`_plan_stash`).
+  `rebuild_leaves_only(..., sig)` reuses the twigs of the last build with
+  the same wood signature (`_twig_stash`). Calls without `sig` (Make
+  Tree, LODs) always compute everything.
+- `mesh["arantools_wood_sig"]` is a stable checksum now (was `hash()`,
+  salted per Blender session).
+- Twig paths (`_grow_twigs`) are built for all twigs of a call at once;
+  the random draws keep their order, so old seeds keep their twigs.
+
+**Watcher volume check**: `_volume_geometry_sig` hashes the evaluated
+volume only when `_scene_stamp` moved — a persistent
+`depsgraph_update_post` / `frame_change_post` handler
+(`_bump_scene_stamp`, added in `_start_watcher`) bumps it on any scene
+change. An idle tick is a dict lookup (~0.1 ms) instead of `to_mesh()` +
+hash of the whole volume; without the handler it hashes every tick.
 
 ## LODs (tree_lod.py)
 
@@ -164,6 +515,8 @@ properties (`mod["Socket_N"]` raises). They live at
 | [tree_object.py](tree_object.py) | Tree panel, Make Tree / Recalculate, live watcher, wood + leaves objects, Validate Tree, Remove. |
 | [tree_wood_gen.py](tree_wood_gen.py) | Python wood mesh generator (welded junctions, flare, full encoding). |
 | [tree_leaves_gen.py](tree_leaves_gen.py) | Port of BS_LeafGenerator: hemisphere clumps on the leaf volume, crossed cards, smoothed normals, twigs to clump centres, debug views. |
+| [tree_normals_gen.py](tree_normals_gen.py) | Generated Normals Mesh: GN group (subdivide, scale islands, remesh, noise) on a mesh sharing the volume's data. |
+| [tree_sculpt.py](tree_sculpt.py) | Start Sculpt (voxel copy of the wood) and Bake Sculpt → normal map on UVMap4, preview wiring, stale check. |
 | [tree_lod.py](tree_lod.py) | LOD levels + Generate LODs (staggered on X/Y/Z, wood+leaves joined). |
 | [tree_branch.py](tree_branch.py) | Skeleton authoring + attribute stamping (`bake_skeleton`, Object Mode); the tree PropertyGroup (radius, Branch Start, wood settings), taper curves, root vertex. |
 | [tree_uv_geonode.py](tree_uv_geonode.py) | Leaves UV geonode (used) and the old wood UV geonode (old files only). |
