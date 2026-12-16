@@ -180,6 +180,45 @@ def _smooth(x):
 
 
 BASE_GROW = 0.12     # radius a child may gain per metre from its hidden base
+SHAPE_FADE = 3.0     # a child's Oval / Lobes / braid fades in over this many
+#                      base radii: it leaves its parent ROUND (see generate)
+
+
+def _section_factor(th, e, nl, ld, sharp):
+    """Radius factor of an Oval / Lobes cross-section at the angles `th`
+    (numpy array, measured from the shape's own phase) — the same formula
+    _assemble() uses for the rings."""
+    f = np.ones_like(th)
+    if e > 0:
+        a_, b_ = 1.0 + e, 1.0 - e
+        f = a_ * b_ / np.sqrt((b_ * np.cos(th)) ** 2
+                              + (a_ * np.sin(th)) ** 2)
+    if nl > 0:
+        c = 0.5 + 0.5 * np.cos(nl * th)
+        f = f * np.maximum(0.05, 1.0 + ld * (2.0 * c ** sharp - 1.0))
+    return f
+
+
+def _parent_room(sh, k, u_axis, d):
+    """How wide the shaped parent is ACROSS a child leaving it along `d`,
+    as a factor of its radius, at the parent's ring `k`. The child's
+    hidden base ring lies across the parent there, so this (not the
+    parent's thinnest side anywhere) is the room it has. None = unknown
+    (child runs along the parent)."""
+    w = u_axis.cross(d)
+    if w.length_squared < 1e-6:
+        return None
+    N_, T_, tw_ang, ph, e, nl, ld, sharp, sf = sh
+    k = min(k, len(N_) - 1)
+    n_ = N_[k]
+    th0 = math.atan2(w.dot(T_[k].cross(n_)), w.dot(n_)) - ph - tw_ang[k]
+    # Both sides, and a little around them (the ring is a disc, not a
+    # line; lobes are narrow).
+    th = th0 + np.array([-0.5, -0.25, 0.0, 0.25, 0.5,
+                         math.pi - 0.5, math.pi - 0.25, math.pi,
+                         math.pi + 0.25, math.pi + 0.5])
+    f = float(_section_factor(th, e, nl, ld, sharp).min())
+    return 1.0 + (f - 1.0) * sf[k]
 
 
 def _dist_to_segment(p, a, b):
@@ -634,8 +673,8 @@ def _knob_tail(path, r_k, seg, cfg, rng, abs_r=0.0, abs_len=0.0):
     taper to a point), then a collar swelling to Swell × radius over
     Knob Length × radius ends in the cut rim. Knob Random varies size
     and lengths per knob."""
-    jit = 1.0 + cfg.knob_random * (rng.random() * 2 - 1)
-    jit2 = 1.0 + cfg.knob_random * (rng.random() * 2 - 1)
+    jit = max(0.1, 1.0 + cfg.knob_random * (rng.random() * 2 - 1))
+    jit2 = max(0.1, 1.0 + cfg.knob_random * (rng.random() * 2 - 1))
     if abs_r > 0:
         # The artist's own radius (Skeleton tab) = the widest part of the
         # knob, so the collar swells to exactly that. No random.
@@ -933,6 +972,8 @@ def generate(skel_obj, root_index, cfg, twigs=None):
                                  else -1),
                       "has_parent": has_parent, "cyls": cyls, "pdir": pdir,
                       "par_r": par_r, "parent_id": b["parent_id"],
+                      "at_base": bool(has_parent and pb is not None
+                                      and pk == 0),
                       "twister": bool(b.get("twister")),
                       "knob_r": (rad[b["knob"]] * cfg.thickness
                                  if "knob" in b else None),
@@ -978,6 +1019,8 @@ def generate(skel_obj, root_index, cfg, twigs=None):
     wobble_f = _wobble_fn(cfg, trunk_r)
     ovals = {}         # id → oval amount (the child clamp needs the parent's)
     rmuls = {}         # id → radius multiplier (same)
+    base_parents = {it["parent_id"] for it in items if it.get("at_base")}
+    shapes = {}        # id → the branch's Oval / Lobes section along its path
 
     ranges = []        # per branch: (id, first vert, end vert, sides)
     uv_track = {}      # id → (path points, bark V) for Matched Bark UV
@@ -989,11 +1032,13 @@ def generate(skel_obj, root_index, cfg, twigs=None):
         r_mul, e_ov, ph_ov = 1.0, 0.0, 0.0
         if not is_twig:
             if cfg.radius_random > 0:
-                r_mul = 1.0 + cfg.radius_random * (rng.random() * 2 - 1)
+                r_mul = max(0.05, 1.0 + cfg.radius_random
+                            * (rng.random() * 2 - 1))
             if cfg.oval > 0:
                 e_ov = cfg.oval * (1.0 + cfg.oval_random
                                    * (rng.random() * 2 - 1))
-                e_ov = min(0.6, max(0.0, e_ov))
+                # Sliders are uncapped; 0.95 keeps the flat side > 0.
+                e_ov = min(0.95, max(0.0, e_ov))
                 ph_ov = rng.random() * math.pi
         # Twist: the cross-section shape (oval, lobes), the noise and
         # optionally the bark UVs turn along the branch.
@@ -1091,6 +1136,23 @@ def generate(skel_obj, root_index, cfg, twigs=None):
                          if c < wl else r, t)
                         for (p, r, t), c in zip(path, cum)]
 
+        # Shape fade: a child leaves its parent ROUND and takes its own
+        # Oval / Lobes / braid over SHAPE_FADE base radii. A shaped base
+        # had to be shrunk until even its widest side fitted inside the
+        # parent's thinnest — with Oval that was a third of the radius,
+        # regrown at BASE_GROW: pinched branch bases, and roots too thin
+        # to close the trunk's base (a step and a hole under the trunk).
+        own = (1.0 + e_ov) * (1.0 + max(0.0, lobe_d))
+        fade_len = 0.0
+        # (A trunk with roots at its first vertex fades the same way at
+        # its base: the roots meet a round foot, not an oval's thin side.)
+        if ((has_parent or it["id"] in base_parents)
+                and (own > 1.0 or strands is not None)):
+            fade_len = min(SHAPE_FADE * r_base, cum[-1] * 0.5)
+
+        def shape_fade(c):
+            return _smooth(c / fade_len) if c < fade_len else 1.0
+
         # Connect: the base ring sits on the parent's axis and must stay
         # INSIDE the parent (a polygon: its flat sides are closer than its
         # radius), or its rim pokes out of the bark on both sides and the
@@ -1098,10 +1160,33 @@ def generate(skel_obj, root_index, cfg, twigs=None):
         if has_parent and cfg.connect and it.get("par_r", 0.0) > 1e-6:
             r_in = 0.85 * math.cos(math.pi / cfg.sides) * it["par_r"]
             # The parent's own Radius Random / Oval change its bark.
-            r_in *= (rmuls.get(it.get("parent_id"), 1.0)
-                     * (1.0 - ovals.get(it.get("parent_id"), 0.0)))
-            # ...and its own shape must not push the hidden ring out.
-            r_in /= (1.0 + e_ov) * (1.0 + max(0.0, lobe_d))
+            pid = it.get("parent_id")
+            r_in *= rmuls.get(pid, 1.0)
+            if it.get("at_base"):
+                # Roots at the trunk's first vertex: there is no bark to
+                # stay inside (they start in the capped base and together
+                # close it), so the trunk's shape doesn't shrink them.
+                room = 1.0
+            else:
+                room = None
+                psh = shapes.get(pid)
+                if psh is not None and len(path) >= 2:
+                    # The parent's real width across this child, at the
+                    # ring it leaves from (not its thinnest side anywhere:
+                    # a branch leaving an oval trunk's narrow side has the
+                    # whole wide side as room).
+                    k_par = uv_track[pid]
+                    if k_par[2] is None:
+                        k_par[2] = np.array([p[:] for p in k_par[0]])
+                    p0 = np.array(path[0][0][:])
+                    k = int(np.argmin(np.sum((k_par[2] - p0) ** 2, axis=1)))
+                    u_ax = psh[1][min(k, len(psh[1]) - 1)]
+                    d_ = path[1][0] - path[0][0]
+                    if d_.length_squared > 1e-12:
+                        room = _parent_room(psh, k, u_ax, d_.normalized())
+                if room is None:
+                    room = 1.0 - ovals.get(pid, 0.0)
+            r_in *= room
             if path[0][1] > r_in:
                 path[0] = (path[0][0], r_in, path[0][2])
             # ...and a thick child (Branch Start near 1, Flare) may only
@@ -1110,8 +1195,10 @@ def generate(skel_obj, root_index, cfg, twigs=None):
             # ring made a short steep cone whose heel poked through the
             # parent's bark right at the junction — a stepped ledge /
             # collar, worst on shallow branches as thick as their parent.
+            # Its own shape counts as far as it has faded in by then.
             for j in range(1, len(path) - 1):
-                lim = r_in + BASE_GROW * cum[j]
+                lim = ((r_in + BASE_GROW * cum[j])
+                       / (1.0 + (own - 1.0) * shape_fade(cum[j])))
                 if path[j][1] <= lim:
                     break          # free from here on
                 path[j] = (path[j][0], lim, path[j][2])
@@ -1264,6 +1351,15 @@ def generate(skel_obj, root_index, cfg, twigs=None):
         A.r.extend([p[1] for p in path[:nR]])
         A.t.extend([p[2] for p in path[:nR]])
         A.tw.extend(tw_ang[:nR])
+        if fade_len > 0:
+            sf = [shape_fade(c) for c in tw_cum]
+        else:
+            sf = None
+        A.sf.extend(sf[:nR] if sf else [1.0] * nR)
+        if (e_ov > 0 or n_lobes > 0) and strands is None:
+            shapes[bid] = (N, T, tw_ang, ph_ov, e_ov, n_lobes, lobe_d,
+                           max(0.1, cfg.lobe_sharp),
+                           sf if sf else [1.0] * n)
         A.vc.extend(vcoord[:nR])
         A.av.extend(a_v[:nR])
         A.sh.extend([ou - u for u in u_tw[:nR]] if u_tw else [ou] * nR)
@@ -1413,8 +1509,8 @@ class _Acc:
     def __init__(self):
         # per ring
         self.pos, self.T, self.N = [], [], []
-        self.r, self.t, self.tw, self.vc, self.av, self.sh = \
-            [], [], [], [], [], []
+        self.r, self.t, self.tw, self.vc, self.av, self.sh, self.sf = \
+            [], [], [], [], [], [], []
         # per branch
         for k in ("n", "S", "row", "v", "nv", "l", "nf", "id", "depth",
                   "bx", "by", "bz", "eov", "ph", "nl", "ld", "inner",
@@ -1483,6 +1579,7 @@ def _assemble(A, cfg, a_scale, noise_f):
     vc = np.asarray(A.vc)
     av = np.asarray(A.av)
     sh = np.asarray(A.sh)
+    sfade = np.asarray(A.sf)       # 0 at a child's base → 1: shape fade-in
     ring_S = per_ring(A.b_S, np.int64)
     ring_i = np.arange(n_r) - per_ring(A.b_row, np.int64)
     ring_n = per_ring(A.b_n, np.int64)
@@ -1541,7 +1638,8 @@ def _assemble(A, cfg, a_scale, noise_f):
             m = nl > 0
             if m.any():
                 c = 0.5 + 0.5 * np.cos(nl[m, None] * th[m])
-                f[m] *= 1.0 + ld[sel][m, None] * (2.0 * c ** sharp - 1.0)
+                f[m] *= np.maximum(
+                    0.05, 1.0 + ld[sel][m, None] * (2.0 * c ** sharp - 1.0))
             if strand_rows:
                 for j, row in enumerate(sel.tolist()):
                     sr = strand_rows.get(row)
@@ -1559,7 +1657,10 @@ def _assemble(A, cfg, a_scale, noise_f):
                             np.maximum(size * size - sd * sd, 0.0))
                         best = np.maximum(best, np.where(ok, x, 0.0))
                     f[j] *= np.maximum(best, 0.15)
-            f[inner[sel]] = 1.0      # hidden base ring stays inside
+            # A child leaves its parent round and takes its shape over
+            # SHAPE_FADE radii (0 on the hidden base ring: stays inside).
+            f = 1.0 + (f - 1.0) * sfade[sel][:, None]
+            f[inner[sel]] = 1.0
             rr = rr * f
         bsel = np.nonzero(bump[sel])[0]
         if len(bsel) and noise_f is not None:
