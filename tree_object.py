@@ -392,7 +392,9 @@ def plan_leaves(tree, props, root, depsgraph=None, twigs_from=None, **over):
     if tgt is not None and in_scene(tgt):
         cfg.target = tuple(tree.matrix_world.inverted()
                            @ tgt.matrix_world.translation)
-    segs = (_gen.skeleton_segments(tree, root, props.wood_thickness)
+    # Twigs never start on a root.
+    segs = (_gen.skeleton_segments(tree, root, props.wood_thickness,
+                                   roots=False)
             if cfg.connect or cfg.method == 'TWIGS' else [])
     rad = tree.data.attributes.get("radius")
     trunk_r = (rad.data[root].value * props.wood_thickness
@@ -416,17 +418,8 @@ def _outer_branch_paths(tree, root, thickness, levels):
     br = sk["branches"]
     co, rad = sk["co"], sk["radius"]
     by_id = {b["id"]: b for b in br}
-    # Roots never get leaves: a branch that starts below the trunk base
-    # (or mostly lies below it), and everything growing from a root.
-    root_z = co[root].z
-    roots = set()
-    for b in br:                       # parent-first (DFS order)
-        if b["parent_id"] < 0:
-            continue
-        zs = [co[v].z for v in b["vert_indices"]]
-        if (b["parent_id"] in roots or zs[0] < root_z
-                or sum(z < root_z for z in zs) * 2 > len(zs)):
-            roots.add(b["id"])
+    # Roots never get leaves.
+    roots = _gen.root_branch_ids(sk, root)
     # Knob stubs are not branches: they neither hold leaves nor stop
     # their parent from being outermost.
     kids = {}
