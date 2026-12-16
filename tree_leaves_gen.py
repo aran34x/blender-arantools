@@ -1344,10 +1344,29 @@ def _fork_twigs(cfg, unit, allowed, centers, trng, gsegs, levels, islands):
     return twigs
 
 
-def _nearest_seg(allowed, centers, only=None):
+def _attach_bias(cfg, centers):
+    """The part of the twig Direction that is known before a twig has a
+    start (Up, Toward Point), per target: (direction, strength) or None.
+    With Up the twigs then start BELOW their targets, with Up negative
+    above them (hanging twigs)."""
+    acc = np.zeros((len(centers), 3))
+    acc[:, 2] += cfg.twig_dir_up
+    if cfg.twig_dir_point and cfg.target is not None:
+        acc += _norm(np.asarray(cfg.target, dtype=float)[None]
+                     - centers) * cfg.twig_dir_point
+    w = np.sqrt(np.sum(acc * acc, axis=1))
+    if not len(centers) or not (w > 1e-9).any():
+        return None
+    return acc / np.maximum(w, 1e-12)[:, None], np.minimum(1.0, w)
+
+
+def _nearest_seg(allowed, centers, only=None, bias=None):
     """Nearest point on the segments for every centre: (segment index,
     0-1 along it). only = (key per segment, key per centre): a centre
-    only sees the segments with its key."""
+    only sees the segments with its key. bias = (direction (N,3),
+    strength (N,)): prefer a start from which the way to the centre runs
+    along that direction (a start against it counts as up to 3x as
+    far)."""
     A = np.array([tuple(s[2]) for s in allowed], dtype=float)
     AB = np.array([tuple(s[3]) for s in allowed], dtype=float) - A
     L2 = np.maximum(np.sum(AB * AB, axis=1), 1e-18)
@@ -1359,6 +1378,12 @@ def _nearest_seg(allowed, centers, only=None):
                     / L2, 0.0, 1.0)
         Q = A[None] + AB[None] * f[..., None]
         d = np.sum((P[:, None, :] - Q) ** 2, axis=2)
+        if bias is not None:
+            g, w = bias[0][c0:c0 + 256], bias[1][c0:c0 + 256]
+            dn = np.sqrt(d)
+            cos = np.einsum('psk,pk->ps', P[:, None, :] - Q, g) \
+                / np.maximum(dn, 1e-12)
+            d = (dn * (1.0 + w[:, None] * (1.0 - cos))) ** 2
         if only is not None:
             d = np.where(only[0][None, :] == only[1][c0:c0 + 256, None],
                          d, np.inf)
@@ -1418,7 +1443,8 @@ def _grow_twigs(cfg, unit, allowed, centers, trng, gsegs=None, r_scale=1.0,
         best_i = np.asarray(pin, dtype=np.int64)
         best_f = np.ones(len(centers))
     else:
-        best_i, best_f = _nearest_seg(allowed, centers, only)
+        best_i, best_f = _nearest_seg(allowed, centers, only,
+                                      _attach_bias(cfg, centers))
     side = np.stack((trng.uniform(-1, 1, len(centers)),
                      trng.uniform(-1, 1, len(centers)),
                      trng.uniform(-0.3, 1, len(centers))), axis=1)
@@ -1426,7 +1452,11 @@ def _grow_twigs(cfg, unit, allowed, centers, trng, gsegs=None, r_scale=1.0,
     n = len(centers)
     # Drawn after `side` so the old settings keep the old twigs.
     r_mul = 1.0 - cfg.twig_r_rand * trng.random(n)
-    len_mul = cfg.twig_length * (1.0 - cfg.twig_len_rand * trng.random(n))
+    # A twig always reaches its target. (Length / Length Random used to
+    # stop it short; the sliders are gone, the draw stays so the other
+    # random values keep their order.)
+    trng.random(n)
+    len_mul = np.ones(n)
     spread = max(0.0, float(getattr(cfg, "twig_spread", 0.0)))
     if spread > 0.0 and n and pin is None:
         # Drawn only with Spread on, so Spread 0 keeps the old twigs.
@@ -1451,19 +1481,30 @@ def _grow_twigs(cfg, unit, allowed, centers, trng, gsegs=None, r_scale=1.0,
     back = q_all[:, None, :] + d_all[:, None, :] * tt[None, :, None]
     dcfg = _TwigDir(cfg)
     if dcfg.active(gsegs):
-        L_all = np.linalg.norm(d_all, axis=1)
-        step = (L_all / nseg)[:, None]
+        # The Direction never moves a twig's END (its target): it bends
+        # the way there. The twig leaves its branch along the mix and
+        # curves back onto the target (a cubic Bezier).
+        L_all = np.linalg.norm(d_all, axis=1)[:, None]
+        end = q_all + d_all
+        to_end = _norm(d_all)
         par_t = _norm(AB[best_i])
         par_t[np.sum(par_t * d_all, axis=1) < 0] *= -1   # outward
-        pos = q_all.copy()
-        for i in range(1, nseg + 1):
-            to_end = _norm(q_all + d_all - pos)
-            mix = _direction_mix(dcfg, unit, pos, gsegs, None, par_t)
-            if mix is not None:
-                g, w = mix
-                to_end = _norm(to_end * (1 - w[:, None]) + g * w[:, None])
-            pos = pos + to_end * step
-            back[:, i] = pos
+        t0 = t1 = to_end
+        mix = _direction_mix(dcfg, unit, q_all, gsegs, None, par_t)
+        if mix is not None:
+            g, w = mix
+            t0 = _norm(to_end * (1 - w[:, None]) + g * w[:, None])
+        mix = _direction_mix(dcfg, unit, q_all + d_all * 0.5, gsegs, None,
+                             par_t)
+        if mix is not None:
+            g, w = mix[0], mix[1] * 0.5
+            t1 = _norm(to_end * (1 - w[:, None]) + g * w[:, None])
+        p1 = q_all + t0 * L_all * 0.4
+        p2 = end - t1 * L_all * 0.3
+        u = tt[None, :, None]
+        back = ((1 - u) ** 3 * q_all[:, None] + 3 * (1 - u) ** 2 * u
+                * p1[:, None] + 3 * (1 - u) * u ** 2 * p2[:, None]
+                + u ** 3 * end[:, None])
     # Every twig's path at once (a numpy 3-vector sum per path point in a
     # Python loop was most of the twig planning). Same arithmetic, in the
     # same order, as the loop it replaces.
