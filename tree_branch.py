@@ -486,7 +486,7 @@ class ARANTOOLS_TreeBranch_Props(bpy.types.PropertyGroup):
     # ── Variety (per-branch randomness, trunk + branches) ──
     wood_radius_random: bpy.props.FloatProperty(
         name="Thickness Random", description="Every branch gets a random "
-        "thickness: ± this fraction", default=0.0, min=0.0, max=0.9,
+        "thickness: ± this fraction", default=0.0, min=0.0, soft_max=0.9,
         subtype='FACTOR')
     wood_wobble: bpy.props.FloatProperty(
         name="Gnarl", description="Bend the branches with a smooth 3D "
@@ -498,10 +498,10 @@ class ARANTOOLS_TreeBranch_Props(bpy.types.PropertyGroup):
     wood_oval: bpy.props.FloatProperty(
         name="Oval", description="Squash the cross-section into an oval "
         "(real trunks are rarely round); each branch turned at random",
-        default=0.0, min=0.0, max=0.6, subtype='FACTOR')
+        default=0.0, min=0.0, soft_max=0.6, subtype='FACTOR')
     wood_oval_random: bpy.props.FloatProperty(
         name="Oval Random", description="How much Oval changes from "
-        "branch to branch", default=0.5, min=0.0, max=1.0,
+        "branch to branch", default=0.5, min=0.0, soft_max=1.0,
         subtype='FACTOR')
     wood_variety_seed: bpy.props.IntProperty(
         name="Seed", description="Variation of Thickness Random, Gnarl, "
@@ -514,7 +514,7 @@ class ARANTOOLS_TreeBranch_Props(bpy.types.PropertyGroup):
         soft_min=0.0, soft_max=180.0)
     wood_twist_random: bpy.props.FloatProperty(
         name="Twist Random", description="Twist speed varies by ± this "
-        "fraction per branch", default=0.3, min=0.0, max=1.0,
+        "fraction per branch", default=0.3, min=0.0, soft_max=1.0,
         subtype='FACTOR')
     wood_twist_dir: bpy.props.EnumProperty(
         name="Direction", description="Which way the branches turn",
@@ -532,10 +532,10 @@ class ARANTOOLS_TreeBranch_Props(bpy.types.PropertyGroup):
     wood_lobes: bpy.props.IntProperty(
         name="Lobes", description="Ridges around the branch (a fluted, "
         "buttressed cross-section); twisted they spiral. 0 = off",
-        default=0, min=0, max=16)
+        default=0, min=0, soft_max=16)
     wood_lobe_depth: bpy.props.FloatProperty(
         name="Lobe Depth", description="How deep the ridges are, as a "
-        "fraction of the radius", default=0.15, min=0.0, max=0.6,
+        "fraction of the radius", default=0.15, min=0.0, soft_max=0.6,
         subtype='FACTOR')
     wood_lobe_sharp: bpy.props.FloatProperty(
         name="Sharpness", description="1 = soft waves, higher = narrow "
@@ -543,36 +543,36 @@ class ARANTOOLS_TreeBranch_Props(bpy.types.PropertyGroup):
         soft_max=6.0)
     wood_lobe_random: bpy.props.FloatProperty(
         name="Lobe Random", description="Lobe depth varies by ± this "
-        "fraction per branch", default=0.3, min=0.0, max=1.0,
+        "fraction per branch", default=0.3, min=0.0, soft_max=1.0,
         subtype='FACTOR')
     wood_twister_strands: bpy.props.IntProperty(
         name="Strands", description="Twister branches (cyan edges on the "
         "skeleton): how many strands are braided together", default=3,
-        min=2, max=8)
+        min=2, soft_max=8)
     wood_twister_size: bpy.props.FloatProperty(
         name="Strand Size", description="Strand radius, as a fraction of "
-        "the branch radius", default=0.6, min=0.1, max=1.0,
+        "the branch radius", default=0.6, min=0.1, soft_max=1.0,
         subtype='FACTOR')
     wood_twister_spread: bpy.props.FloatProperty(
         name="Spread", description="How far the strands sit from the "
         "branch axis (fraction of the radius); low = fused, high = "
         "separate strands with deep grooves", default=0.55, min=0.0,
-        max=1.0, subtype='FACTOR')
+        soft_max=1.0, subtype='FACTOR')
     wood_twister_twist: bpy.props.FloatProperty(
         name="Braid Twist", description="How fast the strands wind round "
         "each other, in degrees per metre (added to Twist)",
         default=90.0, soft_min=-360.0, soft_max=360.0)
     wood_twister_random: bpy.props.FloatProperty(
         name="Strand Random", description="Strand sizes and braid speed "
-        "vary by ± this fraction", default=0.25, min=0.0, max=0.9,
+        "vary by ± this fraction", default=0.25, min=0.0, soft_max=0.9,
         subtype='FACTOR')
     wood_twister_pulse: bpy.props.FloatProperty(
         name="Weave", description="Strands move in and out along the "
-        "branch, like a woven braid", default=0.15, min=0.0, max=0.8,
+        "branch, like a woven braid", default=0.15, min=0.0, soft_max=0.8,
         subtype='FACTOR')
     wood_twister_sides: bpy.props.IntProperty(
         name="Sides per Strand", description="Twister branches get at "
-        "least Strands × this many sides", default=6, min=2, max=16)
+        "least Strands × this many sides", default=6, min=2, soft_max=16)
     ui_wood_twist: bpy.props.BoolProperty(
         name="Twist", description="Show or hide these settings",
         default=True)
@@ -593,7 +593,7 @@ class ARANTOOLS_TreeBranch_Props(bpy.types.PropertyGroup):
         soft_min=-1.0, soft_max=1.0)
     wood_knob_random: bpy.props.FloatProperty(
         name="Knob Random", description="Random size / length per knob",
-        default=0.3, min=0.0, max=0.9, subtype='FACTOR')
+        default=0.3, min=0.0, soft_max=0.9, subtype='FACTOR')
     ui_wood_variety: bpy.props.BoolProperty(
         name="Variety", description="Show or hide these settings",
         default=True)
@@ -611,7 +611,7 @@ class ARANTOOLS_TreeBranch_Props(bpy.types.PropertyGroup):
         default=0.4, min=0.001, soft_max=5.0, subtype='DISTANCE')
     wood_noise_detail: bpy.props.IntProperty(
         name="Detail", description="Noise octaves (finer bumps on top)",
-        default=3, min=1, max=8)
+        default=3, min=1, soft_max=8)
     wood_noise_stretch: bpy.props.FloatProperty(
         name="Stretch", description="Stretch the bumps along each branch "
         "(1 = round, higher = long ridges like bark)",

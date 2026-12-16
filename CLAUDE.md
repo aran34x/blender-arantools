@@ -170,6 +170,10 @@ child's first point (= the parent's junction point) moves with the
 parent (twigs fade it out towards their clump end); Oval squashes the
 ring. A child's hidden base ring clamp includes the parent's
 multiplier × (1 − shape amount).
+Wood Variety / Twist / Twister / Knobs / Noise sliders have SOFT limits
+only (he wants to type any value); the generator keeps it valid instead:
+Oval ≤ 0.95, thickness multiplier ≥ 0.05, lobe factor ≥ 0.05, knob
+jitter ≥ 0.1.
 
 **Twist & Shape** (Wood tab block): the ring is a POLAR shape f(θ) ×
 radius at fixed vertex angles (rings never rotate, so faces don't shear):
