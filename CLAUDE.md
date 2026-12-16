@@ -437,6 +437,14 @@ with Twigs to Clumps off in TWIGS (then they're only kept out of the wood).
 wood slot 0 trunk, slot 1 twigs (`assign_material_indices`: leaf twigs +
 branches thinner than `wood_twig_material_below` × trunk). Clearing slots
 resets face indices, so `apply_materials` restores them.
+**Leaf Color** (`tree.arantools_tree_leaf_color`, Leaves tab under Leaf
+Material): stamped as the OBJECT custom property `arantools_leaf_color`
+(RGBA) on the leaves and on every generated LOD (`stamp_leaf_color`; no
+rebuild, not mesh data, the encoding colour attribute is untouched).
+**Use in Material** (`arantools.tree_leaf_tint`, `wire_leaf_tint`) adds
+an Attribute node (Object) and a Multiply Mix before Base Color, factor
+= the attribute's Alpha, so an object without the property keeps its
+normal look and trees sharing the material each keep their own colour.
 **Direction** section (`_direction_mix`): weighted sum of Branch (nearest
 skeleton segment tangent; Twigs First: own twig), Up, Toward Point
 (`obj.arantools_tree_leaf_target`, negative = away) and Curves (guides ×

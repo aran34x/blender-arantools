@@ -337,6 +337,7 @@ along the chosen axis"""
                             selected_editable_objects=[lod_obj, tmp]):
                         bpy.ops.object.join()
 
+                _to.stamp_leaf_color(tree, lod_obj)   # leaves are in it
                 made.append(lod_obj)
                 report.append(f"LOD{i}: {n_wood + n_leaf} faces"
                               f" (wood {n_wood}, leaves {n_leaf}){leaf_note}")

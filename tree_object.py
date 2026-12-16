@@ -1099,11 +1099,135 @@ def apply_materials(tree):
         if list(lv.data.materials) != [ml]:
             lv.data.materials.clear()
             lv.data.materials.append(ml)
+    if lv is not None:
+        stamp_leaf_color(tree, lv)
 
 
 def _materials_update(self, context):
     if is_tree(self):
         apply_materials(self)
+
+
+# ── Leaf Color (per tree, read by the leaf material) ─────────────────
+# An OBJECT custom property, not mesh data: changing it is instant (no
+# rebuild), every tree sharing one material keeps its own colour, and the
+# encoding colour attribute is left alone. Shader: Attribute node, type
+# Object, name LEAF_COLOR_PROP.
+LEAF_COLOR_PROP = "arantools_leaf_color"
+_TINT_ATTR = "AranTools Leaf Color"
+_TINT_MIX = "AranTools Leaf Tint"
+
+
+def stamp_leaf_color(tree, obj):
+    """Write the tree's Leaf Color on `obj` (leaves / a joined LOD)."""
+    c = getattr(tree, "arantools_tree_leaf_color", (1.0, 1.0, 1.0))
+    want = [float(c[0]), float(c[1]), float(c[2]), 1.0]
+    have = obj.get(LEAF_COLOR_PROP)
+    if have is None or [round(float(v), 6) for v in have] != \
+            [round(v, 6) for v in want]:
+        obj[LEAF_COLOR_PROP] = want
+        obj.update_tag()
+
+
+def apply_leaf_color(tree):
+    lv = leaves_obj_of(tree)
+    if lv is not None:
+        stamp_leaf_color(tree, lv)
+    lods = bpy.data.collections.get(f"{tree.name}_LODs")
+    for ob in (lods.objects if lods is not None else ()):
+        if LEAF_COLOR_PROP in ob:
+            stamp_leaf_color(tree, ob)
+
+
+def _leaf_color_update(self, context):
+    if is_tree(self):
+        apply_leaf_color(self)
+
+
+def leaf_tint_wired(mat):
+    return bool(mat is not None and mat.node_tree is not None
+                and mat.node_tree.nodes.get(_TINT_MIX) is not None)
+
+
+def wire_leaf_tint(mat):
+    """Multiply the material's Base Color by the object's Leaf Color.
+    The Attribute node's Alpha is the mix factor: an object without the
+    property gives alpha 0 and keeps its normal look. Returns a message,
+    or None when done."""
+    if mat.node_tree is None:
+        mat.use_nodes = True
+    nt = mat.node_tree
+    if nt.nodes.get(_TINT_MIX) is not None:
+        return None
+    target = None
+    for n in nt.nodes:
+        if n.type == 'BSDF_PRINCIPLED':
+            target = n.inputs.get("Base Color")
+            break
+    if target is None:
+        for n in nt.nodes:
+            for name in ("Base Color", "Color"):
+                sock = n.inputs.get(name) if n.type.startswith(
+                    ('BSDF', 'EMISSION', 'GROUP')) else None
+                if sock is not None and sock.type == 'RGBA':
+                    target = sock
+                    break
+            if target is not None:
+                break
+    if target is None:
+        return "no Base Color input found in this material"
+    host = target.node
+    attr = nt.nodes.new("ShaderNodeAttribute")
+    attr.name = attr.label = _TINT_ATTR
+    attr.attribute_type = 'OBJECT'
+    attr.attribute_name = LEAF_COLOR_PROP
+    mix = nt.nodes.new("ShaderNodeMix")
+    mix.name = mix.label = _TINT_MIX
+    mix.data_type = 'RGBA'
+    mix.blend_type = 'MULTIPLY'
+    mix.clamp_factor = True
+    ins = [i for i in mix.inputs if i.enabled]
+    fac = next(i for i in ins if i.type == 'VALUE')
+    a, b = [i for i in ins if i.type == 'RGBA'][:2]
+    out = next(o for o in mix.outputs if o.enabled and o.type == 'RGBA')
+    mix.location = (host.location.x - 220, host.location.y + 120)
+    attr.location = (mix.location.x - 220, mix.location.y - 160)
+    if target.is_linked:
+        nt.links.new(target.links[0].from_socket, a)
+    else:
+        a.default_value = tuple(target.default_value)
+    nt.links.new(attr.outputs["Color"], b)
+    nt.links.new(attr.outputs["Alpha"], fac)
+    nt.links.new(out, target)
+    return None
+
+
+class ARANTOOLS_OT_TreeLeafTint(Operator):
+    """Make this tree's leaf material use its Leaf Color: an Attribute node (Object, arantools_leaf_color) multiplied into the Base Color. The texture stays; other trees sharing the material keep their own colour"""
+    bl_idname = "arantools.tree_leaf_tint"
+    bl_label = "Use Leaf Color in Material"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        tree = tree_of(active_obj(context))
+        if tree is None:
+            self.report({'WARNING'}, "Select a tree first")
+            return {'CANCELLED'}
+        mat = getattr(tree, "arantools_mat_leaves", None)
+        lv = leaves_obj_of(tree)
+        if mat is None and lv is not None and lv.data.materials:
+            mat = lv.data.materials[0]
+        if mat is None:
+            mat = bpy.data.materials.new(tree.name + "_LeafMat")
+            mat.use_nodes = True
+            tree.arantools_mat_leaves = mat
+        msg = wire_leaf_tint(mat)
+        if msg:
+            self.report({'WARNING'}, f"{mat.name}: {msg}")
+            return {'CANCELLED'}
+        apply_leaf_color(tree)
+        self.report({'INFO'}, f"{mat.name} now uses the Leaf Color")
+        return {'FINISHED'}
 
 
 def rebuild_leaves_only(tree, props, sig=None):
@@ -2285,6 +2409,16 @@ def _leaf_volume_body(box, tree, props):
         size = lv["arantools_leaf_size"]
         row.label(text=f"{size:.1f} m tree: sizes ×{size / _lg.REF_SIZE:.2f}")
     box.prop(tree, "arantools_mat_leaves", text="Leaf Material")
+    row = box.row(align=True)
+    row.prop(tree, "arantools_tree_leaf_color", text="Leaf Color")
+    mat = tree.arantools_mat_leaves
+    if mat is None and lv is not None and lv.data.materials:
+        mat = lv.data.materials[0]
+    if leaf_tint_wired(mat):
+        row.label(text="", icon='CHECKMARK')
+    else:
+        row.operator("arantools.tree_leaf_tint", text="Use in Material",
+                     icon='NODE_MATERIAL')
 
 
 def _leaf_debug_body(box, props):
@@ -3501,6 +3635,7 @@ classes = [
     ARANTOOLS_OT_TreeToggleVolume,
     ARANTOOLS_OT_TreeDrawGuides,
     ARANTOOLS_OT_TreeMakeNormalsMesh,
+    ARANTOOLS_OT_TreeLeafTint,
     ARANTOOLS_OT_TreeTogglePart,
     ARANTOOLS_OT_TreePick,
     ARANTOOLS_OT_TreeRemove,
@@ -3563,6 +3698,13 @@ def register():
         setattr(bpy.types.Object, attr, bpy.props.PointerProperty(
             name=label, description=desc, type=bpy.types.Material,
             update=_materials_update))
+    bpy.types.Object.arantools_tree_leaf_color = bpy.props.FloatVectorProperty(
+        name="Leaf Color", description="This tree's leaf colour. Stored "
+        "on the leaves object as the custom property arantools_leaf_color "
+        "(read it in a shader with an Attribute node, type Object); 'Use "
+        "in Material' wires it into the leaf material for you",
+        subtype='COLOR', size=3, default=(1.0, 1.0, 1.0), min=0.0,
+        soft_max=1.0, update=_leaf_color_update)
     bpy.types.Object.arantools_tree_normals_mesh = bpy.props.PointerProperty(
         name="Normals Mesh", description="A mesh that only shapes the "
                     "leaf shading (Normals From: Normals Mesh)",
@@ -3592,6 +3734,7 @@ def unregister():
     del bpy.types.Object.arantools_tree_leaf_guides
     del bpy.types.Object.arantools_tree_leaf_target
     del bpy.types.Object.arantools_tree_normals_mesh
+    del bpy.types.Object.arantools_tree_leaf_color
     for attr in ("arantools_mat_trunk", "arantools_mat_twigs",
                  "arantools_mat_leaves"):
         delattr(bpy.types.Object, attr)
