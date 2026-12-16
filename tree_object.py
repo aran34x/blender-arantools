@@ -2821,6 +2821,17 @@ def _draw_leaves_box(layout, tree, props):
             _leaf_flutter(b, tree)
 
 
+def _tree_icon(tree):
+    """The tree collection's icon, in its outliner colour tag."""
+    coll = tree_collection(tree)
+    if coll is None:
+        return 'OBJECT_DATA'
+    tag = coll.color_tag                # 'NONE' or 'COLOR_01' … 'COLOR_08'
+    if tag.startswith('COLOR_'):
+        return 'COLLECTION_' + tag
+    return 'OUTLINER_COLLECTION'
+
+
 def _draw_tree_list(layout, context):
     """Trees in the scene: a name field (renames the tree, its parts and
     its collection), an eye that hides / shows the whole tree and a
@@ -2834,11 +2845,13 @@ def _draw_tree_list(layout, context):
     col = box.column(align=True)
     for t in sorted(trees, key=lambda o: o.name):
         row = col.row(align=True)
-        row.prop(t, "name", text="", icon='OUTLINER_COLLECTION'
-                 if tree_collection(t) is not None else 'OBJECT_DATA')
+        hidden = tree_hidden(context, t)
+        name = row.row(align=True)
+        name.active = not hidden        # greyed like in the outliner
+        name.prop(t, "name", text="", icon=_tree_icon(t))
         row.operator("arantools.tree_toggle_tree", text="",
-                     icon='HIDE_ON' if tree_hidden(context, t)
-                     else 'HIDE_OFF').tree_name = t.name
+                     icon='HIDE_ON' if hidden else 'HIDE_OFF',
+                     depress=not hidden).tree_name = t.name
         row.operator("arantools.tree_pick", text="",
                      icon='RESTRICT_SELECT_OFF').tree_name = t.name
 
