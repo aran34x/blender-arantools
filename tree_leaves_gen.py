@@ -173,6 +173,7 @@ class LeafSettings:
         "virt_along": ("leaf_virtual_along", 0.15),
         "virt_out": ("leaf_virtual_out", 0.5),
         "virt_random": ("leaf_virtual_random", 0.5),
+        "keep_inside": ("leaf_keep_inside", True),
         "spread_radius": ("leaf_spread_radius", 0.3),
         "normal_noise": ("leaf_normal_noise", 0.0),
         "normal_noise_scale": ("leaf_normal_noise_scale", 1.0),
@@ -208,6 +209,7 @@ CARD_ONLY_PROPS = (
     "leaf_branch_levels", "leaf_spread", "leaf_virtual_count",
     "leaf_virtual_length", "leaf_virtual_angle", "leaf_spread_radius",
     "leaf_virtual_along", "leaf_virtual_out", "leaf_virtual_random",
+    "leaf_keep_inside",
     "leaf_normal_noise", "leaf_normal_noise_scale",
     "leaf_normal_spheres", "leaf_normal_seed", "leaf_sphere_blend")
 
@@ -776,23 +778,42 @@ def _plan_cards(cfg, unit, vol, vtotal, clumps, gsegs=None, twigs=None,
         if cfg.on_branches and cfg.branch_paths:
             holders = holders + _branch_holders(cfg, unit, holders)
         mode = cfg.spread_mode
-        if mode in ('VIRTUAL', 'FAN') and holders:
-            vrng = np.random.default_rng((int(cfg.card_seed) * 613 + 29)
-                                         & 0x7fffffff)
-            virt = _virtual_twigs(cfg, vrng, holders, fan=mode == 'FAN')
-            holders = virt if mode == 'FAN' else holders + virt
+        vrng = np.random.default_rng((int(cfg.card_seed) * 613 + 29)
+                                     & 0x7fffffff)
+        real = holders
+        if mode == 'FAN' and holders:
+            holders = _virtual_twigs(cfg, vrng, holders)
         placed = _place_on_twigs(cfg, unit, crng, holders, clumps)
         if placed is None:
             return empty
         pos, R, sample, nrm, soft_center, twig_t, twig_spheres = placed
-        if cfg.spread_mode == 'SCATTER' and cfg.spread_radius > 0:
+        per = len(pos) // len(holders)
+        origin = None                  # where each leaf was before the push
+        if mode == 'VIRTUAL':
+            origin = pos
+            lens = np.array([_path_length(tw) for tw in holders])
+            pos, R, nrm, twig_t = _directed_scatter(
+                cfg, vrng, pos, R, nrm, twig_t, np.repeat(lens, per), per)
+            sample = pos.copy()
+        elif mode == 'FAN':
+            vper = max(1, int(cfg.virt_count))
+            tips = np.array([tuple(tw["path"][-1][0]) for tw in real
+                             if _path_length(tw) >= 1e-6])
+            origin = np.repeat(tips, vper * per, axis=0)
+        elif mode == 'SCATTER' and cfg.spread_radius > 0:
             srng = np.random.default_rng((int(cfg.card_seed) * 331 + 3)
                                          & 0x7fffffff)
             d = _norm(srng.normal(size=pos.shape))
             d *= (srng.random(len(pos)) ** (1 / 3) * cfg.spread_radius
                   * unit)[:, None]
+            origin = pos
             pos = pos + d
             sample = sample + d
+        if cfg.keep_inside and origin is not None and len(origin) == len(pos):
+            moved = _keep_inside(vol, pos, origin,
+                                 0.25 * cfg.card_scale * unit)
+            sample = sample + (moved - pos)
+            pos = moved
         n = len(pos)
         if n > MAX_CARDS:
             pos, R, sample, nrm, soft_center, twig_t = (
@@ -1089,71 +1110,119 @@ def _noise_vec(pts, scale, seed):
     return out / 3.0
 
 
-def _virtual_twigs(cfg, rng, holders, fan=False):
-    """Invisible twigs for the leaves only (never in the wood).
-    VIRTUAL: Count side shoots per holder, evenly spaced from Start to
-    the tip and each turned a golden angle further AROUND the holder. A
-    shoot's end sits `Along` × the holder's length further along the
-    holder and `Out` × that length straight out to the side, so the two
-    are independent (Along 0 = square to the twig). `Random` jitters
-    where it starts, which way round it points and both reaches; the
-    shoots get a little shorter towards the tip and lift slightly.
-    FAN: all from the tip, in a cone of up to Angle, Length × the
+def _path_length(tw):
+    P = np.array([tuple(p) for p, _r, _t in tw["path"]], dtype=float)
+    return float(np.linalg.norm(np.diff(P, axis=0), axis=1).sum())
+
+
+def _rot_between(a, b):
+    """(N,3,3) smallest rotations turning unit vectors a onto b."""
+    v = np.cross(a, b)
+    c = np.sum(a * b, axis=1)
+    flip = c < -0.9999
+    k = 1.0 / np.where(flip, 1.0, 1.0 + c)
+    K = np.zeros((len(a), 3, 3))
+    K[:, 0, 1], K[:, 0, 2] = -v[:, 2], v[:, 1]
+    K[:, 1, 0], K[:, 1, 2] = v[:, 2], -v[:, 0]
+    K[:, 2, 0], K[:, 2, 1] = -v[:, 1], v[:, 0]
+    Q = np.eye(3)[None] + K + (K @ K) * k[:, None, None]
+    if flip.any():                      # opposite: half turn about a side
+        x = _frames(a[flip])[:, :, 0]
+        Q[flip] = 2 * x[:, :, None] * x[:, None, :] - np.eye(3)[None]
+    return Q
+
+
+def _directed_scatter(cfg, rng, pos, R, nrm, T, length, per):
+    """Virtual Twigs: every leaf gets its own invisible twig and sits
+    somewhere along it, so the result is a scatter around the real twig
+    whose SHAPE the artist steers. The invisible twig leaves the real one
+    at the leaf's place; its end is `Along` × the real twig's length
+    further along it and `Out` × that length out to the side, the side
+    turning a golden angle per leaf. `Random` jitters the turn and both
+    reaches. The leaf is turned to grow along its invisible twig.
+    Returns (pos, R, normal, tangent)."""
+    n = len(pos)
+    rnd = max(0.0, min(1.0, float(cfg.virt_random)))
+    j = np.tile(np.arange(per), n // per)
+    phase = np.repeat(rng.uniform(0.0, 2 * math.pi, n // per), per)
+    phi = phase + j * 2.39996 + rng.uniform(-math.pi, math.pi, n) * rnd
+    F = _frames(T)
+    side = F[:, :, 0] * np.cos(phi)[:, None] + F[:, :, 1] * np.sin(phi)[:, None]
+    fwd = float(cfg.virt_along) * length * (1 + rng.uniform(-0.6, 0.6, n) * rnd)
+    sid = (max(0.0, float(cfg.virt_out)) * length
+           * (1 + rng.uniform(-0.6, 0.6, n) * rnd))
+    end = T * fwd[:, None] + side * sid[:, None]
+    ln = np.linalg.norm(end, axis=1)
+    d = np.where((ln > 1e-9)[:, None], end / np.maximum(ln, 1e-12)[:, None], T)
+    # sqrt: even fill of the fan the invisible twigs sweep, not a pile-up
+    # at the real twig.
+    pos = pos + end * np.sqrt(rng.random(n))[:, None]
+    Q = _rot_between(T, d)
+    return (pos, Q @ R, np.einsum('nij,nj->ni', Q, nrm), d)
+
+
+def _keep_inside(vol, pos, origin, inset):
+    """Final step of the spread: a leaf that the push carried OUT of the
+    leaf volume is pulled back to the volume's surface (`inset` inside
+    it). A leaf whose starting point was already outside (its twig lives
+    out there) may stay as far out as that point was, no further.
+    Nothing happens without a volume."""
+    from mathutils import Vector
+    from mathutils.bvhtree import BVHTree
+    if vol is None or not len(pos) or not len(vol.get("tri", ())):
+        return pos
+    bvh = vol.get("_bvh")
+    if bvh is None:
+        bvh = BVHTree.FromPolygons([tuple(v) for v in vol["co"]],
+                                   vol["tri"].tolist())
+        vol["_bvh"] = bvh
+    out = pos.copy()
+    for i in range(len(pos)):
+        v = Vector(pos[i])
+        loc, nor, _k, _d = bvh.find_nearest(v)
+        if loc is None:
+            continue
+        d = (v - loc).dot(nor)
+        if d <= 0:
+            continue
+        o = Vector(origin[i])
+        l2, n2, _k, _d = bvh.find_nearest(o)
+        d0 = (o - l2).dot(n2) if l2 is not None else 0.0
+        allowed = d0 if d0 > 0 else -inset
+        if d > allowed:
+            out[i] = loc + nor * allowed
+    return out
+
+
+def _virtual_twigs(cfg, rng, holders):
+    """Fan from Tips: Count invisible twigs per holder (never in the
+    wood), all from its tip, in a cone of up to Angle, Length × the
     holder's length."""
     from mathutils import Vector
     ns = len(holders[0]["path"])
     per = max(1, int(cfg.virt_count))
     ang = float(cfg.virt_angle)
     vlen = max(0.02, cfg.virt_length)
-    along = float(cfg.virt_along)
-    reach = max(0.0, float(cfg.virt_out))
-    rnd = max(0.0, min(1.0, float(cfg.virt_random)))
     kk = np.arange(ns) / (ns - 1)
-    up = np.array((0.0, 0.0, 1.0))
     out = []
     for tw in holders:
         P = np.array([tuple(p) for p, _r, _t in tw["path"]], dtype=float)
-        L = float(np.linalg.norm(np.diff(P, axis=0), axis=1).sum())
+        L = _path_length(tw)
         if L < 1e-6:
             continue
         r_tip = float(tw["path"][-1][1])
         r_mid = float(tw["path"][len(P) // 2][1])
         r0 = max(r_tip, r_mid * 0.5)
-        if fan:
-            u = np.ones(per)
-            phi = rng.uniform(0.0, 2 * math.pi, per)
-            a = rng.uniform(0.3, 1.0, per) * ang
-            ln = L * vlen * rng.uniform(0.7, 1.0, per)
-        else:
-            s0 = max(0.0, min(0.95, tw.get("start", cfg.twig_start)))
-            j = np.arange(per)
-            w = np.clip((j + 0.5 + rng.uniform(-0.5, 0.5, per) * rnd) / per,
-                        0.0, 1.0)
-            u = s0 + (1 - s0) * w
-            phi = (rng.uniform(0.0, 2 * math.pi) + j * 2.39996
-                   + rng.uniform(-math.pi, math.pi, per) * rnd)
-            size = L * (1 - 0.35 * w)
-            fwd = along * size * (1 + rng.uniform(-0.6, 0.6, per) * rnd)
-            sid = reach * size * (1 + rng.uniform(-0.6, 0.6, per) * rnd)
-        x = u * (ns - 1)
-        i0 = np.minimum(x.astype(np.int64), ns - 2)
-        ab = P[i0 + 1] - P[i0]
-        q = P[i0] + ab * (x - i0)[:, None]
-        t = _norm(ab)
-        F = _frames(t)
-        side = (F[:, :, 0] * np.cos(phi)[:, None]
-                + F[:, :, 1] * np.sin(phi)[:, None])
-        if fan:
-            d = t * np.cos(a)[:, None] + side * np.sin(a)[:, None]
-            pts = q[:, None, :] + d[:, None, :] * (
-                ln[:, None, None] * kk[None, :, None])
-        else:
-            end = t * fwd[:, None] + side * sid[:, None]
-            # A slight lift towards the light, growing along the shoot
-            # (k²), so the base still leaves the twig where Out says.
-            lift = up[None, :] * (0.12 * np.linalg.norm(end, axis=1))[:, None]
-            pts = (q[:, None, :] + end[:, None, :] * kk[None, :, None]
-                   + lift[:, None, :] * (kk ** 2)[None, :, None])
+        phi = rng.uniform(0.0, 2 * math.pi, per)
+        a = rng.uniform(0.3, 1.0, per) * ang
+        ln = L * vlen * rng.uniform(0.7, 1.0, per)
+        t = _norm((P[-1] - P[-2])[None])
+        F = _frames(t)[0]
+        side = (F[:, 0][None] * np.cos(phi)[:, None]
+                + F[:, 1][None] * np.sin(phi)[:, None])
+        d = t * np.cos(a)[:, None] + side * np.sin(a)[:, None]
+        pts = P[-1][None, None, :] + d[:, None, :] * (
+            ln[:, None, None] * kk[None, :, None])
         for i in range(per):
             out.append({"path": [(Vector(pts[i, k]), r0 * (1 - kk[k]),
                                   float(kk[k])) for k in range(ns)],

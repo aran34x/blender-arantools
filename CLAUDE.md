@@ -412,16 +412,22 @@ First": groups = twig ends (UI: Twig Density / End Depth), twigs grown
 first, `Leaves per Twig` cards along each from `Start` to the tip, golden-
 angle spiral, `Angle` off the twig, blade in the twig/side plane facing up,
 pivot at base; then guides). `Spread` (`leaf_spread`): TWIGS, VIRTUAL
-(+ `Virtual per Twig` invisible side shoots off each twig,
-`_virtual_twigs`, never in the wood: spaced from Start to the tip, each a
-golden angle further around the twig; a shoot's end = `Along`
-(`leaf_virtual_along`, lengthwise) × twig length along the twig + `Out`
-(`leaf_virtual_out`, radius-wise) × twig length to the side; `Random`
-jitters start, turn and both reaches. The artist asked for exactly these
-two independent spreads + randomness: with one Length + Angle the shoots
-read as extensions of the twig. Length / Angle are FAN only now),
-FAN (only virtual twigs fanning from each tip),
-SCATTER (positions pushed up to `Radius`). `Leaves on Branches` adds the
+(`_directed_scatter`: a scatter with a steerable shape — every leaf
+gets its own invisible twig leaving the real twig at the leaf's place,
+ending `Along` (`leaf_virtual_along`, lengthwise) × twig length along it +
+`Out` (`leaf_virtual_out`, radius-wise) × twig length to the side, the
+side turning a golden angle per leaf; the leaf sits at a random distance
+along it and is turned to grow along it; `Random` jitters turn and
+reaches. Rows of leaves on a few extra holders read as "strange" /
+extensions of the twig to the artist, twice), FAN (`_virtual_twigs`:
+`Virtual per Twig` invisible holders fanning from each tip, Length /
+Angle),
+SCATTER (positions pushed up to `Radius`). **Keep Inside Volume**
+(`leaf_keep_inside`, default on, `_keep_inside`) is the last step of every
+spread but TWIGS: a leaf the push carried out of the Leaf Volume (BVH
+nearest face, in front of it) is put back on the surface, ¼ card inside;
+a leaf whose un-pushed place was already outside may stay that far out,
+no further. `Leaves on Branches` adds the
 outermost skeleton branches (`_outer_branch_paths`, `Levels` 1-3: no
 children, + parents …) as extra holders split into twig-length pieces
 (`_branch_holders`); roots (start or mostly lie below the trunk base,
