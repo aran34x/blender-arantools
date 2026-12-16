@@ -43,10 +43,10 @@ from . import tree_uv_geonode as _uv
 
 class ARANTOOLS_PG_TreeLODLevel(PropertyGroup):
     wood_sides: bpy.props.IntProperty(
-        name="Sides", default=6, min=3, max=32,
+        name="Sides", default=6, min=3, soft_max=32,
         description="Sides around each branch at this LOD")
     wood_subdiv: bpy.props.IntProperty(
-        name="Smoothness", default=0, min=0, max=6,
+        name="Smoothness", default=0, min=0, soft_max=6,
         description="Extra rings between skeleton vertices at this LOD")
     prune: bpy.props.FloatProperty(
         name="Prune", default=0.0, min=0.0, max=1.0, subtype='FACTOR',
