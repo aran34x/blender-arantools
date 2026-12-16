@@ -132,6 +132,7 @@ class LeafSettings:
         "twig_wiggle": ("leaf_twig_wiggle", 0.5),
         "attach_min": ("leaf_attach_min", 0.15),
         "attach_max": ("leaf_attach_max", 0.8),
+        "twig_spread": ("leaf_twig_spread", 0.6),
         "debug": ("leaf_debug", 'FINAL'),
         "guide_strength": ("leaf_guide_strength", 1.0),
         "guide_reach": ("leaf_guide_reach", 0.0),
@@ -1270,6 +1271,38 @@ def _twig_level(cfg, unit, allowed, centers, trng, gsegs, level):
     return parents + kids
 
 
+def _slide_back(allowed, A, B, best_i, best_f, reach, frac):
+    """Move each attach point back down its branch, toward the base, by
+    a random share (`frac`) of what the branch has below it, at most
+    `reach` (m), staying on the allowed segments of that branch. The nearest
+    point alone sent most twigs to the same few spots: where the allowed
+    (thick enough) part of a branch ends, or a segment's end vertex."""
+    seg_len = np.sqrt(np.sum((B - A) ** 2, axis=1))
+    m = len(allowed)
+    # Runs = consecutive segments of one branch that touch end to start.
+    new_run = np.ones(m, dtype=bool)
+    if m > 1:
+        same = np.array([allowed[i][0] == allowed[i - 1][0]
+                         for i in range(1, m)])
+        touch = np.sum((A[1:] - B[:-1]) ** 2, axis=1) <= 1e-12
+        new_run[1:] = ~(same & touch)
+    G = np.concatenate(([0.0], np.cumsum(seg_len)[:-1]))
+    run_id = np.cumsum(new_run) - 1
+    run_start = G[new_run][run_id]
+    here = G[best_i] + best_f * seg_len[best_i]
+    # Never more than the branch has left below: clamping at its start
+    # would only pile the twigs up there instead.
+    pos = here - np.minimum(reach, (here - run_start[best_i]) * frac)
+    pos = np.maximum(pos, run_start[best_i])
+    j = np.searchsorted(G, pos, side='right') - 1
+    j = np.clip(j, 0, m - 1)
+    # Stay in the same run (zero-length segments can make j step back).
+    j = np.maximum(j, np.searchsorted(G, run_start[best_i], side='left'))
+    j = np.minimum(j, best_i)
+    f = np.clip((pos - G[j]) / np.maximum(seg_len[j], 1e-12), 0.0, 1.0)
+    return j.astype(np.int64), f
+
+
 def _grow_twigs(cfg, unit, allowed, centers, trng, gsegs=None, r_scale=1.0):
     A = np.array([tuple(s[2]) for s in allowed], dtype=float)
     B = np.array([tuple(s[3]) for s in allowed], dtype=float)
@@ -1296,6 +1329,14 @@ def _grow_twigs(cfg, unit, allowed, centers, trng, gsegs=None, r_scale=1.0):
     # Drawn after `side` so the old settings keep the old twigs.
     r_mul = 1.0 - cfg.twig_r_rand * trng.random(n)
     len_mul = cfg.twig_length * (1.0 - cfg.twig_len_rand * trng.random(n))
+    spread = max(0.0, float(getattr(cfg, "twig_spread", 0.0)))
+    if spread > 0.0 and n:
+        # Drawn only with Spread on, so Spread 0 keeps the old twigs.
+        u = trng.random(n)
+        q0 = A[best_i] + AB[best_i] * best_f[:, None]
+        reach = np.sqrt(np.sum((centers - q0) ** 2, axis=1)) * 1.5 * spread
+        best_i, best_f = _slide_back(allowed, A, B, best_i, best_f, reach,
+                                     np.minimum(1.0, spread) * u)
     twigs = []
     twig_r = cfg.twig_radius * unit * r_scale
     wiggle = cfg.twig_wiggle * unit * min(1.0, r_scale)

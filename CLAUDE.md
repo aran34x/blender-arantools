@@ -336,7 +336,16 @@ rebuilds. Steps in `plan()`:
    (`update_from_editmode`) and treats guides as card-only (no wood build).
 4. Twigs (one per group × `Amount`, own `Seed`) from the nearest skeleton
    point whose radius is in [Attach Min, Attach Max]·trunk radius to the
-   group CENTRE. Planned BEFORE the cards (and after the guides, which
+   group CENTRE. Roots are left out (`skeleton_segments(roots=False)`,
+   `tree_wood_gen.root_branch_ids`: starts / mostly lies / ends at or
+   below the trunk base, or leaves the trunk's first vertex rising less
+   than ~20°, plus everything growing from one; Leaves on Branches uses
+   the same set). `Spread Along Branch` (`leaf_twig_spread`, default 0.6,
+   `_slide_back`) then slides each start back down its branch by a
+   random share of the branch below it (≤ 1.5 × Spread × twig length):
+   the nearest point alone put most twigs on a few spots (segment end
+   vertices, the end of the thick-enough part). 0 = old behaviour.
+   Planned BEFORE the cards (and after the guides, which
    can steer them). Shape: Radius Random, Tip Thickness, Segments,
    Length (share of the way to the target) / Length Random, Out from
    Branch, Arc (bell), Droop (t²), Wiggle × Waves. Twig Direction
