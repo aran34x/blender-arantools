@@ -163,8 +163,8 @@ class LeafSettings:
         "twig_dir_point": ("leaf_twig_dir_point", 0.0),
         "twig_dir_curves": ("leaf_twig_dir_curves", 0.0),
         "twig_levels": ("leaf_twig_levels", 1),
-        "twig_split": ("leaf_twig_split", 3),
-        "twig_branch_from": ("leaf_twig_branch_from", 0.3),
+        "twig_split": ("leaf_twig_split", 2),
+        "twig_branch_from": ("leaf_twig_branch_from", 0.5),
         "on_branches": ("leaf_on_branches", False),
         "spread_mode": ("leaf_spread", 'TWIGS'),
         "virt_count": ("leaf_virtual_count", 3),
@@ -582,7 +582,7 @@ def plan(tree, volume, segs, trunk_r, cfg, depsgraph, guides=None,
                          cfg.clump_depth_max) * unit
         rot = _frames(n) @ _rand_euler(rng, n_cl, cfg.clump_rot)
         clumps = {"surface": p, "normal": n, "center": p + n * depth[:, None],
-                  "rot": rot, "scale": s}
+                  "rot": rot, "scale": s, "tri": k}
     else:
         clumps = {"surface": np.zeros((0, 3)), "normal": np.zeros((0, 3)),
                   "center": np.zeros((0, 3)), "rot": np.zeros((0, 3, 3)),
@@ -606,12 +606,20 @@ def plan(tree, volume, segs, trunk_r, cfg, depsgraph, guides=None,
         trng = np.random.default_rng((int(cfg.twig_seed) * 31 + 7)
                                      & 0x7fffffff)
         ends = clumps["center"]
+        end_tri = clumps["tri"]
         amt = max(0.0, min(1.0, cfg.twig_amount))
         if amt < 1.0:
-            ends = ends[trng.random(len(ends)) < amt]
+            pick = trng.random(len(ends)) < amt
+            ends, end_tri = ends[pick], end_tri[pick]
         if len(ends):
+            isl = None
+            if int(getattr(cfg, "twig_levels", 1)) > 1:
+                try:
+                    isl = _volume_islands(vol)[end_tri]
+                except Exception as e:   # islands are only a refinement
+                    print("arantools leaves: volume islands skipped:", e)
             twigs = _plan_twigs(cfg, unit, segs, trunk_r, ends, trng,
-                                gsegs)
+                                gsegs, isl)
     out["twigs"] = twigs if cfg.connect else []
     out["twig_paths"] = twigs
 
@@ -1185,63 +1193,204 @@ class _TwigDir:
                     or (gsegs is not None and self.guide_strength > 0))
 
 
-def _plan_twigs(cfg, unit, segs, trunk_r, centers, trng, gsegs=None):
-    """Twigs from the branches to `centers`. Levels > 1: the targets are
-    grouped (`Split` per parent), a parent twig grows to each group's
-    centre, and the children branch off their parent toward the real
-    targets (recursively). Only the last level carries leaves
-    (tw["leaf"])."""
+def _volume_islands(vol):
+    """Island id of every volume triangle (T,). An island = the pieces of
+    the volume that are connected or whose bounding boxes overlap (a
+    canopy made of intersecting blobs is ONE island; a blob on the other
+    side of the tree is another)."""
+    tri = vol["tri"]
+    lab = np.arange(len(vol["co"]))
+    for _ in range(64):                       # min-label + pointer jumping
+        new = lab.copy()
+        np.minimum.at(new, tri.ravel(), np.repeat(lab[tri].min(axis=1), 3))
+        new = new[new]
+        if np.array_equal(new, lab):
+            break
+        lab = new
+    comp = np.unique(lab[tri[:, 0]], return_inverse=True)[1]
+    nc = int(comp.max()) + 1
+    if nc < 2 or nc > 1500:
+        return comp
+    pts = np.stack((vol["a"], vol["b"], vol["c"]), axis=1)      # (T,3,3)
+    lo = np.full((nc, 3), np.inf)
+    hi = np.full((nc, 3), -np.inf)
+    np.minimum.at(lo, comp, pts.min(axis=1))
+    np.maximum.at(hi, comp, pts.max(axis=1))
+    pad = 0.01 * float(np.linalg.norm(hi.max(axis=0) - lo.min(axis=0)))
+    touch = np.all((lo[:, None] <= hi[None] + pad)
+                   & (lo[None] <= hi[:, None] + pad), axis=2)
+    isl = np.arange(nc)
+    for _ in range(nc):
+        new = np.where(touch, isl[None, :], nc).min(axis=1)
+        new = new[new]
+        if np.array_equal(new, isl):
+            break
+        isl = new
+    return isl[comp]
+
+
+def _plan_twigs(cfg, unit, segs, trunk_r, centers, trng, gsegs=None,
+                islands=None):
+    """Twigs from the branches to `centers`. Levels > 1: a twig forks on
+    its way (`_fork_twigs`); only the last level carries leaves
+    (tw["leaf"]). islands: the volume island of every centre."""
     lo, hi = cfg.attach_min * trunk_r, cfg.attach_max * trunk_r
     allowed = [s for s in segs
                if max(s[4], s[5]) >= lo and min(s[4], s[5]) <= hi] or segs
     levels = max(1, min(4, int(getattr(cfg, "twig_levels", 1))))
-    twigs = _twig_level(cfg, unit, allowed, centers, trng, gsegs, levels)
+    if levels <= 1 or len(centers) < 2:
+        twigs = _grow_twigs(cfg, unit, allowed, centers, trng, gsegs)
+        for tw in twigs:
+            tw["leaf"] = True
+        return twigs
+    return _fork_twigs(cfg, unit, allowed, np.asarray(centers, dtype=float),
+                       trng, gsegs, levels, islands)
+
+
+def _group_points(pts, m, trng):
+    """Split pts (N,3) into about m compact groups (a few k-means steps).
+    Returns the group index of every point."""
+    n = len(pts)
+    if m <= 1 or n <= 1:
+        return np.zeros(n, dtype=np.int64)
+    c = pts[trng.choice(n, min(m, n), replace=False)]
+    grp = np.zeros(n, dtype=np.int64)
+    for _ in range(5):
+        grp = np.argmin(np.sum((pts[:, None, :] - c[None]) ** 2, axis=2),
+                        axis=1)
+        cnt = np.bincount(grp, minlength=len(c))
+        sums = np.zeros_like(c)
+        np.add.at(sums, grp, pts)
+        ok = cnt > 0
+        c = np.where(ok[:, None], sums / np.maximum(cnt, 1)[:, None], c)
+    return grp
+
+
+def _fork_twigs(cfg, unit, allowed, centers, trng, gsegs, levels, islands):
+    """Forking twigs. Every target first gets the branch a plain (Levels
+    1) twig would leave from. Targets on the same branch AND the same
+    volume island are then grouped (`Split` per fork): ONE stem leaves
+    that branch toward the group and stops part of the way (`Fork At`),
+    where it splits into the twigs that go on to the targets. With 3
+    levels the stem splits into stems first. A stem never serves two
+    islands or two branches, so nothing reaches across the tree. A group
+    of one target is a plain twig."""
+    n = len(centers)
+    split = max(2, int(getattr(cfg, "twig_split", 3)))
+    fork = max(0.05, min(0.95, float(getattr(cfg, "twig_branch_from",
+                                             0.5))))
+    isl = (np.zeros(n, dtype=np.int64) if islands is None
+           else np.asarray(islands, dtype=np.int64))
+    seg_bid = np.array([s[0] for s in allowed], dtype=np.int64)
+    home = seg_bid[_nearest_seg(allowed, centers)[0]]
+    key = np.unique(np.stack((home, isl), axis=1), axis=0,
+                    return_inverse=True)[1].reshape(-1)
+    jobs = [(np.nonzero(key == b)[0], int(home[key == b][0]))
+            for b in range(int(key.max()) + 1)]
+    src = allowed
+    pinned = False          # False: jobs name a branch id; True: a stem tip
+    twigs = []
+    for lv in range(levels, 0, -1):
+        leaf_i, leaf_s = [], []
+        cents, stem_s, members = [], [], []
+        for idx, where in jobs:
+            m = int(math.ceil(len(idx) / float(split ** (lv - 1)))) \
+                if lv > 1 else 0
+            if len(idx) < 2 or m < 1 or (pinned and m < 2):
+                leaf_i.append(idx)
+                leaf_s.append(np.full(len(idx), where, dtype=np.int64))
+                continue
+            grp = _group_points(centers[idx], m, trng)
+            for g in np.unique(grp):
+                sub = idx[grp == g]
+                if len(sub) < 2:
+                    leaf_i.append(sub)
+                    leaf_s.append(np.full(1, where, dtype=np.int64))
+                else:
+                    cents.append(centers[sub].mean(axis=0))
+                    stem_s.append(where)
+                    members.append(sub)
+        if leaf_i:
+            li = np.concatenate(leaf_i)
+            ls = np.concatenate(leaf_s)
+            got = _grow_twigs(cfg, unit, src, centers[li], trng, gsegs,
+                              **({"pin": ls} if pinned else
+                                 {"only": (seg_bid, ls)}))
+            for tw in got:
+                tw["leaf"] = True
+                tw["ci"] = int(li[tw["ci"]])
+            twigs.extend(got)
+        if not cents:
+            break
+        ss = np.array(stem_s, dtype=np.int64)
+        frac = np.clip(fork * trng.uniform(0.85, 1.15, len(cents)),
+                       0.05, 0.95)
+        gain = np.maximum(1.25, np.array([len(mb) for mb in members],
+                                         dtype=float) ** 0.4)
+        stems = _grow_twigs(cfg, unit, src, np.array(cents), trng, gsegs,
+                            stem=(frac, gain),
+                            **({"pin": ss} if pinned else
+                               {"only": (seg_bid, ss)}))
+        jobs, tips = [], []
+        for tw in stems:
+            tw["leaf"] = False
+            mb = members[tw["ci"]]
+            tw["ci"] = -1
+            (p0, r0, _t0), (p1, r1, _t1) = tw["path"][-2], tw["path"][-1]
+            jobs.append((mb, len(tips)))
+            tips.append((tw["parent_id"], tw["depth"], p0, p1, r0, r1))
+        twigs.extend(stems)
+        src, pinned = tips, True
     return twigs
 
 
-def _twig_level(cfg, unit, allowed, centers, trng, gsegs, level):
-    if level <= 1 or len(centers) < 2:
-        out = _grow_twigs(cfg, unit, allowed, centers, trng, gsegs)
-        for tw in out:
-            tw["leaf"] = True
-        return out
-    split = max(2, int(getattr(cfg, "twig_split", 3)))
-    n = len(centers)
-    m = max(1, int(math.ceil(n / split)))
-    lead = centers[trng.choice(n, m, replace=False)]
-    d = np.sum((centers[:, None, :] - lead[None]) ** 2, axis=2)
-    grp = np.argmin(d, axis=1)
-    used = np.unique(grp)
-    cent = np.array([centers[grp == g].mean(axis=0) for g in used])
-    parents = _twig_level(cfg, unit, allowed, cent, trng, gsegs, level - 1)
-    # The parents of this level are the deepest twigs grown to `cent`.
-    by_ci = {tw["ci"]: tw for tw in parents if tw.get("leaf")}
-    lo_t = max(0.0, min(0.95, getattr(cfg, "twig_branch_from", 0.3)))
-    kids = []
-    for gi, g in enumerate(used):
-        par = by_ci.get(gi)
-        tgt = centers[grp == g]
-        if par is None:
-            continue
-        par["leaf"] = False
-        pts = [p for p, _r, _t in par["path"]]
-        rs = [r for _p, r, _t in par["path"]]
-        ts = [t for _p, _r, t in par["path"]]
-        sub = [(par["parent_id"], par["depth"], pts[i], pts[i + 1],
-                rs[i], rs[i + 1])
-               for i in range(len(pts) - 1)
-               if ts[i + 1] >= lo_t and ts[i] <= 0.95] or \
-            [(par["parent_id"], par["depth"], pts[-2], pts[-1], rs[-2],
-              rs[-1])]
-        got = _grow_twigs(cfg, unit, sub, tgt, trng, gsegs,
-                          r_scale=par["radius"] / max(
-                              1e-9, cfg.twig_radius * unit) * 0.7)
-        idx = np.nonzero(grp == g)[0]
-        for tw in got:
-            tw["leaf"] = True
-            tw["ci"] = int(idx[tw["ci"]])    # index into `centers`
-        kids.extend(got)
-    return parents + kids
+def _attach_bias(cfg, centers):
+    """The part of the twig Direction that is known before a twig has a
+    start (Up, Toward Point), per target: (direction, strength) or None.
+    With Up the twigs then start BELOW their targets, with Up negative
+    above them (hanging twigs)."""
+    acc = np.zeros((len(centers), 3))
+    acc[:, 2] += cfg.twig_dir_up
+    if cfg.twig_dir_point and cfg.target is not None:
+        acc += _norm(np.asarray(cfg.target, dtype=float)[None]
+                     - centers) * cfg.twig_dir_point
+    w = np.sqrt(np.sum(acc * acc, axis=1))
+    if not len(centers) or not (w > 1e-9).any():
+        return None
+    return acc / np.maximum(w, 1e-12)[:, None], np.minimum(1.0, w)
+
+
+def _nearest_seg(allowed, centers, only=None, bias=None):
+    """Nearest point on the segments for every centre: (segment index,
+    0-1 along it). only = (key per segment, key per centre): a centre
+    only sees the segments with its key. bias = (direction (N,3),
+    strength (N,)): prefer a start from which the way to the centre runs
+    along that direction (a start against it counts as up to 3x as
+    far)."""
+    A = np.array([tuple(s[2]) for s in allowed], dtype=float)
+    AB = np.array([tuple(s[3]) for s in allowed], dtype=float) - A
+    L2 = np.maximum(np.sum(AB * AB, axis=1), 1e-18)
+    best_i = np.empty(len(centers), dtype=np.int64)
+    best_f = np.empty(len(centers))
+    for c0 in range(0, len(centers), 256):
+        P = centers[c0:c0 + 256]
+        f = np.clip(np.einsum('psk,sk->ps', P[:, None, :] - A[None], AB)
+                    / L2, 0.0, 1.0)
+        Q = A[None] + AB[None] * f[..., None]
+        d = np.sum((P[:, None, :] - Q) ** 2, axis=2)
+        if bias is not None:
+            g, w = bias[0][c0:c0 + 256], bias[1][c0:c0 + 256]
+            dn = np.sqrt(d)
+            cos = np.einsum('psk,pk->ps', P[:, None, :] - Q, g) \
+                / np.maximum(dn, 1e-12)
+            d = (dn * (1.0 + w[:, None] * (1.0 - cos))) ** 2
+        if only is not None:
+            d = np.where(only[0][None, :] == only[1][c0:c0 + 256, None],
+                         d, np.inf)
+        i = np.argmin(d, axis=1)
+        best_i[c0:c0 + 256] = i
+        best_f[c0:c0 + 256] = f[np.arange(len(P)), i]
+    return best_i, best_f
 
 
 def _slide_back(allowed, A, B, best_i, best_f, reach, frac):
@@ -1276,24 +1425,26 @@ def _slide_back(allowed, A, B, best_i, best_f, reach, frac):
     return j.astype(np.int64), f
 
 
-def _grow_twigs(cfg, unit, allowed, centers, trng, gsegs=None, r_scale=1.0):
+def _grow_twigs(cfg, unit, allowed, centers, trng, gsegs=None, r_scale=1.0,
+                only=None, pin=None, stem=None):
+    """One twig per centre, from the nearest point of the `allowed`
+    segments. only: see _nearest_seg. pin: the segment index of every
+    centre — the twig starts exactly at that segment's END (the tip of a
+    forking stem). stem = (fraction, radius gain) per centre: a forking
+    stem — it stops that fraction of the way and keeps most of its
+    thickness for the twigs that continue from its tip."""
     A = np.array([tuple(s[2]) for s in allowed], dtype=float)
     B = np.array([tuple(s[3]) for s in allowed], dtype=float)
     RA = np.array([s[4] for s in allowed], dtype=float)
     RB = np.array([s[5] for s in allowed], dtype=float)
     AB = B - A
     L2 = np.maximum(np.sum(AB * AB, axis=1), 1e-18)
-    best_i = np.empty(len(centers), dtype=np.int64)
-    best_f = np.empty(len(centers))
-    for c0 in range(0, len(centers), 256):
-        P = centers[c0:c0 + 256]
-        f = np.clip(np.einsum('psk,sk->ps', P[:, None, :] - A[None], AB)
-                    / L2, 0.0, 1.0)
-        Q = A[None] + AB[None] * f[..., None]
-        d = np.sum((P[:, None, :] - Q) ** 2, axis=2)
-        i = np.argmin(d, axis=1)
-        best_i[c0:c0 + 256] = i
-        best_f[c0:c0 + 256] = f[np.arange(len(P)), i]
+    if pin is not None:
+        best_i = np.asarray(pin, dtype=np.int64)
+        best_f = np.ones(len(centers))
+    else:
+        best_i, best_f = _nearest_seg(allowed, centers, only,
+                                      _attach_bias(cfg, centers))
     side = np.stack((trng.uniform(-1, 1, len(centers)),
                      trng.uniform(-1, 1, len(centers)),
                      trng.uniform(-0.3, 1, len(centers))), axis=1)
@@ -1301,9 +1452,13 @@ def _grow_twigs(cfg, unit, allowed, centers, trng, gsegs=None, r_scale=1.0):
     n = len(centers)
     # Drawn after `side` so the old settings keep the old twigs.
     r_mul = 1.0 - cfg.twig_r_rand * trng.random(n)
-    len_mul = cfg.twig_length * (1.0 - cfg.twig_len_rand * trng.random(n))
+    # A twig always reaches its target. (Length / Length Random used to
+    # stop it short; the sliders are gone, the draw stays so the other
+    # random values keep their order.)
+    trng.random(n)
+    len_mul = np.ones(n)
     spread = max(0.0, float(getattr(cfg, "twig_spread", 0.0)))
-    if spread > 0.0 and n:
+    if spread > 0.0 and n and pin is None:
         # Drawn only with Spread on, so Spread 0 keeps the old twigs.
         u = trng.random(n)
         q0 = A[best_i] + AB[best_i] * best_f[:, None]
@@ -1320,24 +1475,36 @@ def _grow_twigs(cfg, unit, allowed, centers, trng, gsegs=None, r_scale=1.0):
     # Backbones (n, nseg+1, 3): straight to the (shortened) target, or
     # grown step by step and steered by the twig Direction mix.
     q_all = A[best_i] + AB[best_i] * best_f[:, None]
-    d_all = (centers - q_all) * np.maximum(0.02, len_mul)[:, None]
+    d_all = (centers - q_all) * (np.maximum(0.02, len_mul) if stem is None
+                                 else stem[0])[:, None]
     tt = np.linspace(0.0, 1.0, nseg + 1)
     back = q_all[:, None, :] + d_all[:, None, :] * tt[None, :, None]
     dcfg = _TwigDir(cfg)
     if dcfg.active(gsegs):
-        L_all = np.linalg.norm(d_all, axis=1)
-        step = (L_all / nseg)[:, None]
+        # The Direction never moves a twig's END (its target): it bends
+        # the way there. The twig leaves its branch along the mix and
+        # curves back onto the target (a cubic Bezier).
+        L_all = np.linalg.norm(d_all, axis=1)[:, None]
+        end = q_all + d_all
+        to_end = _norm(d_all)
         par_t = _norm(AB[best_i])
         par_t[np.sum(par_t * d_all, axis=1) < 0] *= -1   # outward
-        pos = q_all.copy()
-        for i in range(1, nseg + 1):
-            to_end = _norm(q_all + d_all - pos)
-            mix = _direction_mix(dcfg, unit, pos, gsegs, None, par_t)
-            if mix is not None:
-                g, w = mix
-                to_end = _norm(to_end * (1 - w[:, None]) + g * w[:, None])
-            pos = pos + to_end * step
-            back[:, i] = pos
+        t0 = t1 = to_end
+        mix = _direction_mix(dcfg, unit, q_all, gsegs, None, par_t)
+        if mix is not None:
+            g, w = mix
+            t0 = _norm(to_end * (1 - w[:, None]) + g * w[:, None])
+        mix = _direction_mix(dcfg, unit, q_all + d_all * 0.5, gsegs, None,
+                             par_t)
+        if mix is not None:
+            g, w = mix[0], mix[1] * 0.5
+            t1 = _norm(to_end * (1 - w[:, None]) + g * w[:, None])
+        p1 = q_all + t0 * L_all * 0.4
+        p2 = end - t1 * L_all * 0.3
+        u = tt[None, :, None]
+        back = ((1 - u) ** 3 * q_all[:, None] + 3 * (1 - u) ** 2 * u
+                * p1[:, None] + 3 * (1 - u) * u ** 2 * p2[:, None]
+                + u ** 3 * end[:, None])
     # Every twig's path at once (a numpy 3-vector sum per path point in a
     # Python loop was most of the twig planning). Same arithmetic, in the
     # same order, as the loop it replaces.
@@ -1350,7 +1517,11 @@ def _grow_twigs(cfg, unit, allowed, centers, trng, gsegs=None, r_scale=1.0):
     rad = np.where((rn > 1e-9)[:, None],
                    rad / np.maximum(rn, 1e-300)[:, None], 0.0)
     r0_all = twig_r * r_mul
-    r0_all = np.where(pr_all > 0, np.minimum(r0_all, pr_all * 0.6), r0_all)
+    if stem is not None:
+        r0_all = r0_all * stem[1]
+    # A twig that continues from a stem's tip is nearly as thick as it.
+    r0_all = np.where(pr_all > 0, np.minimum(
+        r0_all, pr_all * (0.6 if pin is None else 0.85)), r0_all)
     ts = [i / nseg for i in range(nseg + 1)]
     w_side = np.array([math.sin(math.pi * waves * t) * 0.7 * wiggle
                        for t in ts])
@@ -1359,12 +1530,19 @@ def _grow_twigs(cfg, unit, allowed, centers, trng, gsegs=None, r_scale=1.0):
     t_a = np.array(ts)
     w_out = (L_all[:, None] * cfg.twig_out * 6.75 * t_a[None, :]
              * np.array([(1 - t) ** 2 for t in ts])[None, :])
+    if stem is not None or pin is not None:
+        # Forking twigs are short pieces: the wiggle (an absolute size)
+        # would turn them into loops, so it is tied to their length.
+        side = side * np.minimum(1.0, 0.2 * L_all / max(
+            1e-9, 0.7 * wiggle))[:, None]
     pts = (back + side[:, None, :] * w_side[None, :, None]
            + up[None, None, :] * (L_all[:, None] * w_up[None, :])[:, :, None]
            + rad[:, None, :] * w_out[:, :, None])
     radii = r0_all[:, None] * np.array(
-        [_taper(t) * (1 - tip) + tip for t in ts])[None, :]
-    keep = np.nonzero(L_all >= 1e-3 * unit)[0].tolist()
+        [_taper(t) * (1 - tip) + tip if stem is None else 1.0 - 0.25 * t
+         for t in ts])[None, :]
+    keep = (np.nonzero(L_all >= 1e-3 * unit)[0].tolist() if stem is None
+            else list(range(n)))
     pts_l, radii_l = pts.tolist(), radii.tolist()
     si_l, pr_l, r0_l = best_i.tolist(), pr_all.tolist(), r0_all.tolist()
     for ci in keep:

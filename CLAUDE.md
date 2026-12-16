@@ -347,17 +347,29 @@ rebuilds. Steps in `plan()`:
    vertices, the end of the thick-enough part). 0 = old behaviour.
    Planned BEFORE the cards (and after the guides, which
    can steer them). Shape: Radius Random, Tip Thickness, Segments,
-   Length (share of the way to the target) / Length Random, Out from
+   (no Length: a twig always reaches its target; the old
+   `leaf_twig_length*` props are ignored), Out from
    Branch, Arc (bell), Droop (t²), Wiggle × Waves. Twig Direction
-   (`leaf_twig_dir_*`) grows the backbone step by step, steered by
-   `_direction_mix` (`_TwigDir`; Branch = parent tangent, outward);
+   (`leaf_twig_dir_*`) NEVER moves a twig's end (its target): it bends
+   the way there (cubic Bezier leaving the branch along `_direction_mix`
+   — `_TwigDir`; Branch = parent tangent, outward — and curving back
+   onto the target) and biases the START (`_attach_bias`, Up / Toward
+   Point only: a start against the direction counts up to 3x as far, so
+   Up negative makes twigs hang from above their targets);
    target / guides are shared with the leaves and then enter the WOOD
    signature. Leaves / Twigs show buttons sit on the Twigs and Leaves tabs:
-   **Levels** (`leaf_twig_levels` 1-3, `_twig_level`): targets grouped
-   (~`Split` per parent, nearest random leader), a parent twig grows to
-   each group centre, children branch off the parent (from `Branch Off
-   From` to its tip) to the real targets; only the last level has
-   `tw["leaf"]` (Twigs First puts leaves on those).
+   **Levels** (`leaf_twig_levels` 1-3, `_fork_twigs`): forking twigs.
+   Each target first gets the branch a Levels-1 twig would leave from;
+   targets on the same branch AND the same volume island
+   (`_volume_islands`: connected pieces, merged when their bounding
+   boxes overlap) are grouped (~`Split` per fork, default 2, k-means).
+   One stem leaves that branch toward the group centre and STOPS at
+   `Fork At` (`leaf_twig_branch_from`, default 0.5) of the way; the
+   twigs to the targets start exactly at its tip (`pin`). 3 levels: the
+   stem forks into stems first. Never group across islands or branches
+   (the old random groups sent a stem to a centre between two islands,
+   across the tree). Only the last level has `tw["leaf"]` (Twigs First
+   puts leaves on those). Levels 1 is untouched.
    **Visibility row** at the top of the Tree panel (`_visibility_row`,
    `arantools.tree_toggle_part` → `toggle_part`): Skeleton / Trunk / Twigs
    / Leaves / Volume, independent and viewport only.

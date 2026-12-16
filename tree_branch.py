@@ -993,17 +993,20 @@ class ARANTOOLS_TreeBranch_Props(bpy.types.PropertyGroup):
         name="Curves", description="Twigs follow the direction guide "
         "curves", default=0.0, min=0.0, soft_max=1.0)
     leaf_twig_levels: bpy.props.IntProperty(
-        name="Levels", description="Twigs that branch off twigs: 1 = one "
-        "twig per target; 2 = a parent twig per group of targets, children "
-        "branch off it to each target; 3 = once more", default=1, min=1,
-        max=3)
+        name="Levels", description="Forking twigs: 1 = one twig per "
+        "target; 2 = one stem leaves the branch toward a group of nearby "
+        "targets and forks into the twigs that reach them; 3 = the stem "
+        "forks twice. A stem never serves two separate parts of the leaf "
+        "volume", default=1, min=1, max=3)
     leaf_twig_split: bpy.props.IntProperty(
-        name="Split", description="About how many children branch off "
-        "each parent twig", default=3, min=2, soft_max=8, max=16)
+        name="Split", description="About how many twigs each fork "
+        "splits into (2 = bifurcation)", default=2, min=2, soft_max=8,
+        max=16)
     leaf_twig_branch_from: bpy.props.FloatProperty(
-        name="Branch Off From", description="Children start between this "
-        "point of their parent and its tip", default=0.3, min=0.0,
-        max=0.95, subtype='FACTOR')
+        name="Fork At", description="How far along the way to its "
+        "targets a stem forks (0 = right at the branch, 1 = just before "
+        "the leaf volume)", default=0.5, min=0.05, max=0.95,
+        subtype='FACTOR')
     leaf_twig_spread: bpy.props.FloatProperty(
         name="Spread Along Branch", description="Slide each twig's start "
         "back down its branch by up to this share of the twig's length, "
