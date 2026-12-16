@@ -1879,6 +1879,44 @@ class ARANTOOLS_OT_TreeLeafReseed(Operator):
         return {'FINISHED'}
 
 
+# Everything the Twigs tab shows (not the seed, the method or the
+# target / guide objects): what "Defaults" puts back.
+TWIG_PROPS = (
+    "leaf_clump_density", "leaf_clump_depth_min", "leaf_clump_depth_max",
+    "leaf_twig_amount", "leaf_attach_min", "leaf_attach_max",
+    "leaf_twig_spread", "leaf_twig_levels", "leaf_twig_split",
+    "leaf_twig_branch_from", "leaf_twig_radius", "leaf_twig_radius_random",
+    "leaf_twig_tip", "leaf_twig_out", "leaf_twig_arc", "leaf_twig_droop",
+    "leaf_twig_wiggle", "leaf_twig_waves", "leaf_twig_segments",
+    "leaf_twig_dir_branch", "leaf_twig_dir_up", "leaf_twig_dir_point",
+    "leaf_twig_dir_curves", "leaf_twig_length", "leaf_twig_length_random",
+    "wood_twig_material_below",
+)
+
+
+class ARANTOOLS_OT_TreeTwigDefaults(Operator):
+    """Put every setting of the Twigs tab back to its default for this
+tree (the seed, the materials and the direction objects stay)"""
+    bl_idname  = "arantools.tree_twig_defaults"
+    bl_label   = "Twig Defaults"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        p = context.scene.arantools_tree_branch
+        n = 0
+        for name in TWIG_PROPS:
+            if name in p.bl_rna.properties and p.is_property_set(name):
+                p.property_unset(name)
+                n += 1
+        tree = tree_of(_tb.active_obj(context))
+        if tree is not None:
+            rebuild_tree(tree, p)
+            remember(tree, p)
+        self.report({'INFO'}, "Twig settings back to defaults (%d changed)."
+                    % n)
+        return {'FINISHED'}
+
+
 class ARANTOOLS_OT_TreeToggleVolume(Operator):
     """Show or hide the leaf volume's wireframe. While shown you can edit
 its shape and the leaf cards follow live"""
@@ -2532,10 +2570,14 @@ def _leaf_guides(gb, tree, props):
 
 
 def _twig_count(tb, props):
-    """How many twigs, where they start (Twigs block)."""
+    """The twig rule, in its order: spots in the volume → closest allowed
+    point on the tree → fork (Twigs block)."""
     first = props.leaf_method == 'TWIGS'
     if not first and not props.leaf_connect:
         tb.label(text="Off: no twigs. Turn on Twigs above.", icon='INFO')
+    tb.operator("arantools.tree_twig_defaults", text="Defaults",
+                icon='LOOP_BACK')
+    tb.label(text="1. Spots in the leaf volume (one twig each)")
     _seed_row(tb, props, "leaf_twig_seed", 'TWIGS')
     col = tb.column(align=True)
     if first:
@@ -2545,17 +2587,16 @@ def _twig_count(tb, props):
         r = col.row(align=True)
         r.prop(props, "leaf_clump_depth_min", text="End Depth Min")
         r.prop(props, "leaf_clump_depth_max", text="Max")
-        tb.label(text="Twigs grow from the branches to spots in the "
-                 "volume;", icon='INFO')
-        tb.label(text="Depth < 0 ends them inside it.")
     else:
-        tb.label(text="One twig per leaf clump (× Amount).", icon='INFO')
-    tb.label(text="Start on branches between (× trunk radius)")
-    r = tb.row(align=True)
+        tb.label(text="One spot per leaf clump (× Amount).", icon='INFO')
+    tb.label(text="2. Start: closest point on a branch this thick")
+    col = tb.column(align=True)
+    r = col.row(align=True)
     r.prop(props, "leaf_attach_min")
     r.prop(props, "leaf_attach_max")
-    tb.prop(props, "leaf_twig_spread")
-    tb.label(text="Branching")
+    col.prop(props, "leaf_twig_spread")
+    tb.label(text="(× trunk radius. Spread 0 = exactly the closest point.)")
+    tb.label(text="3. Forking")
     col = tb.column(align=True)
     col.prop(props, "leaf_twig_levels")
     sub = col.column(align=True)
@@ -3494,6 +3535,7 @@ classes = [
     ARANTOOLS_OT_TreeSelectPart,
     ARANTOOLS_OT_TreeValidate,
     ARANTOOLS_OT_TreeLeafReseed,
+    ARANTOOLS_OT_TreeTwigDefaults,
     ARANTOOLS_OT_TreeToggleVolume,
     ARANTOOLS_OT_TreeDrawGuides,
     ARANTOOLS_OT_TreeMakeNormalsMesh,

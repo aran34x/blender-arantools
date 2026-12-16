@@ -364,9 +364,14 @@ rebuilds. Steps in `plan()`:
    (`leaf_twig_dir_*`) NEVER moves a twig's end (its target): it bends
    the way there (cubic Bezier leaving the branch along `_direction_mix`
    — `_TwigDir`; Branch = parent tangent, outward — and curving back
-   onto the target) and biases the START (`_attach_bias`, Up / Toward
-   Point only: a start against the direction counts up to 3x as far, so
-   Up negative makes twigs hang from above their targets);
+   onto the target). It does NOT move the start either.
+   **The twig rule he asked for (keep it this simple)**: a spot in the
+   volume → the closest point on the allowed branches (Attach range, no
+   roots / knobs; only Spread slides it) → the twig; Levels > 1 forks.
+   Nothing else may pick or move starts or ends. The Twigs block is laid
+   out in that order (1. Spots, 2. Start, 3. Forking) with a **Defaults**
+   button (`arantools.tree_twig_defaults`, `TWIG_PROPS`: every Twigs tab
+   setting except the seed, materials and target / guide objects);
    target / guides are shared with the leaves and then enter the WOOD
    signature. Leaves / Twigs show buttons sit on the Twigs and Leaves tabs:
    **Levels** (`leaf_twig_levels` 1-3, `_fork_twigs`): forking twigs.
