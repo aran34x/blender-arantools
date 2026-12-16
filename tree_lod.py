@@ -52,7 +52,7 @@ class ARANTOOLS_PG_TreeLODLevel(PropertyGroup):
         name="Ring Spacing ×", default=2.0, min=1.0, soft_max=8.0,
         description="Multiplies the tree's Resolution (distance between "
                     "rings) at this LOD. Used when the tree's Wood tab has "
-                    "a Resolution")
+                    "a Trunk / Branch Resolution")
     prune: bpy.props.FloatProperty(
         name="Prune", default=0.0, min=0.0, max=1.0, subtype='FACTOR',
         description="Remove branches thinner (at their base) than this "
@@ -289,6 +289,9 @@ along the chosen axis"""
                                            subdiv=lv.wood_subdiv,
                                            resample=(props.wood_resample
                                                      * lv.wood_res_mul),
+                                           resample_branch=(
+                                               props.wood_resample_branch
+                                               * lv.wood_res_mul),
                                            prune=lv.prune)
                 wmesh = bpy.data.meshes.new(name)
                 _gen.write_mesh(wmesh, _gen.generate(tree, root, cfg,
@@ -411,9 +414,9 @@ def draw_lod_box(layout, tree, context, collapsible=True):
         c = b.column(align=True)
         c.label(text="Wood")
         c.prop(lv, "wood_sides")
-        if props.wood_resample > 0:
+        if props.wood_resample > 0 or props.wood_resample_branch > 0:
             c.prop(lv, "wood_res_mul")
-        else:
+        if props.wood_resample <= 0 or props.wood_resample_branch <= 0:
             c.prop(lv, "wood_subdiv")
         c.prop(lv, "prune")
         c = b.column(align=True)

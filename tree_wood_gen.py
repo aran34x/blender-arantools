@@ -73,6 +73,7 @@ class GenSettings:
         self.subdiv = getattr(p, "wood_subdiv", 1)
         self.curve_smooth = getattr(p, "wood_curve_smooth", 0.0)
         self.resample = getattr(p, "wood_resample", 0.0)
+        self.resample_branch = getattr(p, "wood_resample_branch", 0.0)
         self.thickness = getattr(p, "wood_thickness", 1.0)
         self.weld = getattr(p, "wood_weld", True)
         self.flare = getattr(p, "wood_flare", 0.35)
@@ -132,6 +133,7 @@ class GenSettings:
         self.subdiv = max(0, int(self.subdiv))
         self.curve_smooth = max(0.0, float(self.curve_smooth))
         self.resample = max(0.0, float(self.resample))
+        self.resample_branch = max(0.0, float(self.resample_branch))
 
 
 # ============================================================================
@@ -597,7 +599,8 @@ def _branch_curve(b, sk, cfg, sco):
     for k, i in enumerate(vi):
         sco[i] = Vector(lim[k + off])
 
-    res = cfg.resample
+    # Trunk Resolution for the trunk, Branch Resolution for the rest.
+    res = cfg.resample if b["depth"] == 0 else cfg.resample_branch
     seg = np.linalg.norm(P[1:] - P[:-1], axis=1)
     if res > 0.0:
         K = int(min(32, max(4, math.ceil(2.0 * float(seg.max()) / res))))
@@ -1134,7 +1137,8 @@ def generate(skel_obj, root_index, cfg, twigs=None):
     # Smooth Curve / Resolution: the wood's axis is a rounded, resampled
     # copy of the skeleton (`_branch_curve`); `co` becomes where that axis
     # passes for each vertex, so junctions sit on the rounded parent.
-    curved = cfg.curve_smooth > 0.0 or cfg.resample > 0.0
+    resampled = cfg.resample > 0.0 or cfg.resample_branch > 0.0
+    curved = cfg.curve_smooth > 0.0 or resampled
     if curved:
         co = list(co)
 
@@ -1307,7 +1311,7 @@ def generate(skel_obj, root_index, cfg, twigs=None):
         # rings cut the corners of the curve, and twigs were planned on
         # the raw skeleton.
         if has_parent and (it.get("parent_id") in relaxed or (
-                curved and (is_twig or cfg.resample > 0.0))):
+                curved and (is_twig or resampled))):
             par = uv_track.get(it["parent_id"])
             if par is not None:
                 if par[2] is None:

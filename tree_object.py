@@ -343,6 +343,11 @@ def hook_leaves(tree, leaves):
 def _resolve_root(mesh):
     root = _tb.get_root_vert_index(mesh)
     note = ""
+    moved = _tb.moved_root_index(mesh)
+    if moved is not None:
+        # Vertices were deleted: the root's index shifted with them.
+        _tb.set_root_vert_index(mesh, moved)
+        root = moved
     if root is not None and not (0 <= root < len(mesh.vertices)):
         note = f" Stored root #{root} no longer exists; picked a new one."
         root = None
@@ -1189,6 +1194,7 @@ def _signature(obj, props):
     gen = tuple(getattr(props, k) for k in (
         "base_radius", "branch_start", "preserve_radius", "preserve_tilt",
         "wood_sides", "wood_subdiv", "wood_curve_smooth", "wood_resample",
+        "wood_resample_branch",
         "wood_thickness", "wood_weld",
         "wood_flare", "wood_flare_length", "wood_uv_scale", "wood_uv_match",
         "wood_weld_segments", "wood_spread_top", "wood_spread_bottom",
@@ -2870,9 +2876,10 @@ def _wood_shape(layout, props):
     col = layout.column(align=True)
     col.prop(props, "wood_curve_smooth")
     col.prop(props, "wood_resample")
+    col.prop(props, "wood_resample_branch")
     sub = col.row(align=True)
-    # Resolution places the rings; Smoothness then only picks the curve.
-    sub.active = props.wood_resample <= 0
+    # A Resolution places the rings; Smoothness is for what has none.
+    sub.active = props.wood_resample <= 0 or props.wood_resample_branch <= 0
     sub.prop(props, "wood_subdiv")
 
 
@@ -3380,7 +3387,8 @@ def _wood_noise(box, props):
     sub.prop(props, "wood_noise_seed")
     if props.wood_noise > 0 and props.wood_resample > 0:
         if props.wood_resample > props.wood_noise_scale:
-            box.label(text="Lower Resolution for finer bumps.", icon='INFO')
+            box.label(text="Lower Trunk Resolution for finer bumps.",
+                      icon='INFO')
     elif props.wood_noise > 0 and props.wood_subdiv < 2:
         box.label(text="Raise Smoothness for finer bumps.", icon='INFO')
 

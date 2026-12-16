@@ -180,7 +180,9 @@ Oval ≤ 0.95, thickness multiplier ≥ 0.05, lobe factor ≥ 0.05, knob
 jitter ≥ 0.1.
 
 **Smooth Curve / Resolution** (Wood tab → Shape; `wood_curve_smooth`,
-`wood_resample`, both 0 = off = the old `_branch_path`, bit-identical):
+`wood_resample` = Trunk Resolution, `wood_resample_branch` = Branch
+Resolution (he found one value far too dense on thin branches); all 0 =
+off = the old `_branch_path`, bit-identical):
 `_branch_curve` reads each branch's skeleton polyline as the cage of a
 SUBDIVISION curve (uniform cubic B-spline, ends fixed): Smooth Curve
 blends old curve → that one (radius too; above 1 the cage itself is
@@ -624,6 +626,14 @@ selects-and-frames the stored vertex from anywhere.
 This was a deliberate UX decision after an earlier iteration that read
 the selected vertex — that forced the artist to re-select before every
 re-bake, which is annoying once the skeleton is large.
+
+**Indices shift**: deleting / dissolving skeleton vertices renumbers them
+and the stored index then names another vertex (AutumnTree: a root's end
+became the trunk base). `bake_skeleton` records the index it used
+(`mesh["arantools_root_baked"]`); `_resolve_root` asks
+`tree_branch.moved_root_index`: if the stored index is still the baked
+one but the `is_root` attribute (which follows its vertex) flags exactly
+one OTHER vertex, the root moves there.
 
 ## Taper curves (radius shaping)
 
