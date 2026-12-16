@@ -9,7 +9,10 @@ vertex index.
 Per branch (parent first):
   * Path = skeleton vertices of the branch. A child branch's path starts
     at its parent junction vertex (the end of the deleted bridge edge).
-  * Optional Catmull-Rom subdivision between skeleton vertices.
+  * Optional Catmull-Rom subdivision between skeleton vertices, or
+    (Smooth Curve / Resolution) the skeleton as a subdivision curve
+    resampled by distance — see _branch_curve. The skeleton mesh itself
+    is never changed.
   * WELD (child branches): the path is trimmed to where it leaves the
     parent tube, and every vertex of the base ring is slid along the
     child's direction onto the parent's bark (ray vs parent cylinder),
@@ -68,6 +71,9 @@ class GenSettings:
         p = props
         self.sides = getattr(p, "wood_sides", 8)
         self.subdiv = getattr(p, "wood_subdiv", 1)
+        self.curve_smooth = getattr(p, "wood_curve_smooth", 0.0)
+        self.resample = getattr(p, "wood_resample", 0.0)
+        self.resample_branch = getattr(p, "wood_resample_branch", 0.0)
         self.thickness = getattr(p, "wood_thickness", 1.0)
         self.weld = getattr(p, "wood_weld", True)
         self.flare = getattr(p, "wood_flare", 0.35)
@@ -125,6 +131,9 @@ class GenSettings:
             setattr(self, k, v)
         self.sides = max(3, int(self.sides))
         self.subdiv = max(0, int(self.subdiv))
+        self.curve_smooth = max(0.0, float(self.curve_smooth))
+        self.resample = max(0.0, float(self.resample))
+        self.resample_branch = max(0.0, float(self.resample_branch))
 
 
 # ============================================================================
@@ -497,6 +506,137 @@ def _branch_path(b, sk, cfg):
             out.append((pos, r, t))
     out.append(pts[-1])
     return out
+
+
+# Smooth Curve / Resolution ---------------------------------------------
+# The skeleton polyline is read as the control cage of a SUBDIVISION curve
+# (uniform cubic B-spline = what Subdivision Surface makes of an edge
+# chain): corners are rounded off and the curve no longer passes through
+# the inner vertices; the two ends stay put. Smooth Curve blends from the
+# old curve (through the vertices) to that one; above 1 the cage itself
+# is smoothed first, once per extra unit. Resolution then puts the rings
+# at even distances along the result. Only the wood reads this; the
+# skeleton mesh is untouched.
+
+MAX_RESAMPLED_RINGS = 2000       # per branch, whatever Resolution says
+
+
+def _curve_basis(s, kind):
+    """(len(s), 4) weights of the 4 control points around a segment."""
+    s2, s3 = s * s, s * s * s
+    if kind == 'BSPLINE':
+        w = ((1 - s) ** 3, 3 * s3 - 6 * s2 + 4,
+             -3 * s3 + 3 * s2 + 3 * s + 1, s3)
+        return np.stack(w, axis=1) / 6.0
+    if kind == 'CATMULL':
+        w = (-s + 2 * s2 - s3, 2 - 5 * s2 + 3 * s3,
+             s + 4 * s2 - 3 * s3, -s2 + s3)
+        return np.stack(w, axis=1) * 0.5
+    z = np.zeros_like(s)
+    return np.stack((z, 1 - s, s, z), axis=1)
+
+
+_WEIGHTS = {}        # (K, smooth, catmull) → sample weights, few entries
+
+
+def _curve_weights(K, w, catmull):
+    """K samples per segment: their parameters, the position weights
+    (old curve → subdivision curve by w), the same for a child's straight
+    first segment, and the radius weights."""
+    key = (K, w, catmull)
+    out = _WEIGHTS.get(key)
+    if out is None:
+        if len(_WEIGHTS) > 64:
+            _WEIGHTS.clear()
+        s = np.arange(K, dtype=np.float64) / K
+        lin = _curve_basis(s, 'LINEAR')
+        base = _curve_basis(s, 'CATMULL') if catmull else lin
+        bs = _curve_basis(s, 'BSPLINE')
+        out = _WEIGHTS[key] = (s, (1.0 - w) * base + w * bs,
+                               (1.0 - w) * lin + w * bs,
+                               (1.0 - w) * lin + w * bs)
+    return out
+
+
+def _limit_points(P, w):
+    """Where the subdivision curve passes for each control point (ends
+    fixed), blended in by w."""
+    out = P.copy()
+    if len(P) > 2:
+        out[1:-1] += (w / 3.0) * ((P[:-2] + P[2:]) * 0.5 - P[1:-1])
+    return out
+
+
+def _branch_curve(b, sk, cfg, sco):
+    """_branch_path with Smooth Curve / Resolution. Returns (path, length
+    of the last skeleton edge along the curve). `sco` (skeleton vertex →
+    where the wood's axis passes) is read for the parent junction and
+    filled for this branch's vertices, so children start ON the rounded
+    parent (branches come parent first)."""
+    rad, tt = sk["radius"], sk["t"]
+    vi = b["vert_indices"]
+    th = cfg.thickness
+    P = [sco[i] for i in vi]
+    R = [rad[i] * th for i in vi]
+    Tt = [tt[i] for i in vi]
+    child = b["entry_vert_idx"] >= 0
+    if child:
+        P.insert(0, sco[b["entry_vert_idx"]])
+        R.insert(0, R[0])
+        Tt.insert(0, 0.0)
+    n = len(P)
+    if n < 2:
+        return [(P[k].copy(), R[k], Tt[k]) for k in range(n)], 0.0
+    P = np.array([p[:] for p in P], dtype=np.float64)
+    R = np.array(R, dtype=np.float64)
+    Tt = np.array(Tt, dtype=np.float64)
+    w = min(1.0, cfg.curve_smooth)
+    extra = cfg.curve_smooth - 1.0
+    for _ in range(16):                 # > 1: smooth the cage itself
+        if extra <= 0.0:
+            break
+        P = _limit_points(P, min(1.0, extra))
+        extra -= 1.0
+    lim = _limit_points(P, w)
+    off = 1 if child else 0
+    for k, i in enumerate(vi):
+        sco[i] = Vector(lim[k + off])
+
+    # Trunk Resolution for the trunk, Branch Resolution for the rest.
+    res = cfg.resample if b["depth"] == 0 else cfg.resample_branch
+    seg = np.linalg.norm(P[1:] - P[:-1], axis=1)
+    if res > 0.0:
+        K = int(min(32, max(4, math.ceil(2.0 * float(seg.max()) / res))))
+    else:
+        K = cfg.subdiv + 1
+    s, W, W0, Wr = _curve_weights(K, w, cfg.subdiv > 0)
+    Pp = np.concatenate((2 * P[:1] - P[1:2], P, 2 * P[-1:] - P[-2:-1]))
+    Rp = np.concatenate((2 * R[:1] - R[1:2], R, 2 * R[-1:] - R[-2:-1]))
+    idx = np.arange(n - 1)[:, None] + np.arange(4)[None, :]
+    pos = np.einsum('kj,ijd->ikd', W, Pp[idx])
+    if child and w < 1.0:
+        # (the old curve keeps a child's first segment straight)
+        pos[0] = W0 @ Pp[:4]
+    r = np.einsum('kj,ij->ik', Wr, Rp[idx])
+    t = Tt[:-1, None] + (Tt[1:] - Tt[:-1])[:, None] * s[None, :]
+    pos = np.concatenate((pos.reshape(-1, 3), P[-1:]))
+    r = np.maximum(np.concatenate((r.ravel(), R[-1:])), 0.0)
+    t = np.concatenate((t.ravel(), Tt[-1:]))
+    d = np.linalg.norm(pos[1:] - pos[:-1], axis=1)
+    cum = np.concatenate(([0.0], np.cumsum(d)))
+    L = float(cum[-1])
+    last = L - float(cum[(n - 2) * K])
+    if res > 0.0 and L > 1e-9:
+        m = int(min(MAX_RESAMPLED_RINGS, max(math.ceil(L / res - 1e-6),
+                                             2 if n > 2 else 1)))
+        at = np.linspace(0.0, L, m + 1)
+        pos = np.stack([np.interp(at, cum, pos[:, a]) for a in range(3)],
+                       axis=1)
+        r = np.interp(at, cum, r)
+        t = np.interp(at, cum, t)
+        r[-1] = R[-1]
+    return ([(Vector(p), rr, tt_) for p, rr, tt_
+             in zip(pos.tolist(), r.tolist(), t.tolist())], last)
 
 
 def _resample_at(path, cum, s):
@@ -997,11 +1137,23 @@ def generate(skel_obj, root_index, cfg, twigs=None):
     S = cfg.sides
     A = _Acc()
 
+    # Smooth Curve / Resolution: the wood's axis is a rounded, resampled
+    # copy of the skeleton (`_branch_curve`); `co` becomes where that axis
+    # passes for each vertex, so junctions sit on the rounded parent.
+    resampled = cfg.resample > 0.0 or cfg.resample_branch > 0.0
+    curved = cfg.curve_smooth > 0.0 or resampled
+    if curved:
+        co = list(co)
+
     items = []
     for b in branches:
         if b["id"] in pruned:
             continue
-        path = _branch_path(b, sk, cfg)
+        seg_last = None
+        if curved:
+            path, seg_last = _branch_curve(b, sk, cfg, co)
+        else:
+            path = _branch_path(b, sk, cfg)
         if len(path) < 2:
             continue
         has_parent = b["entry_vert_idx"] >= 0
@@ -1046,9 +1198,11 @@ def generate(skel_obj, root_index, cfg, twigs=None):
                       "knob_r": (rad[b["knob"]] * cfg.thickness
                                  if "knob" in b else None),
                       "knob_abs": b.get("knob_abs", (0.0, 0.0)),
-                      "knob_seg": ((co[b["vert_indices"][-1]]
-                                    - co[b["knob"]]).length
-                                   if "knob" in b else 0.0),
+                      "knob_seg": (0.0 if "knob" not in b
+                                   else seg_last if seg_last is not None
+                                   and b["knob"] != b["vert_indices"][-1]
+                                   else (co[b["vert_indices"][-1]]
+                                         - co[b["knob"]]).length),
                       "twm": _twist_profile(b, sk),
                       "pivot": (sk["bx"][v0], sk["by"][v0], sk["bz"][v0])})
 
@@ -1156,7 +1310,11 @@ def generate(skel_obj, root_index, cfg, twigs=None):
         # than its radius): the junction follows it. Left at the skeleton
         # vertex the child started OUTSIDE its parent there, and its
         # capped base showed as a flat patch on the bark.
-        if has_parent and it.get("parent_id") in relaxed:
+        # The same goes for a parent on a rounded / resampled curve: its
+        # rings cut the corners of the curve, and twigs were planned on
+        # the raw skeleton.
+        if has_parent and (it.get("parent_id") in relaxed or (
+                curved and (is_twig or resampled))):
             par = uv_track.get(it["parent_id"])
             if par is not None:
                 if par[2] is None:

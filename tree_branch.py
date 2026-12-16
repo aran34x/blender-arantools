@@ -387,6 +387,31 @@ class ARANTOOLS_TreeBranch_Props(bpy.types.PropertyGroup):
                     "Catmull-Rom so bends are round)",
         default=1, min=0, max=6,
     )
+    wood_curve_smooth: bpy.props.FloatProperty(
+        name="Smooth Curve",
+        description="Round off the corners of the skeleton like a "
+                    "Subdivision Surface does: 0 = the wood passes through "
+                    "every skeleton vertex, 1 = the skeleton is the cage of "
+                    "a smooth curve (above 1 smooths even more). Only the "
+                    "wood changes, the skeleton you edit stays as it is",
+        default=0.0, min=0.0, soft_max=1.0,
+    )
+    wood_resample: bpy.props.FloatProperty(
+        name="Trunk Resolution",
+        description="Distance between the rings along the TRUNK, in "
+                    "metres: the curve is resampled evenly, whatever the "
+                    "spacing of the skeleton vertices. 0 = off (Smoothness "
+                    "rings between skeleton vertices instead)",
+        default=0.0, min=0.0, soft_max=20.0, subtype='DISTANCE',
+    )
+    wood_resample_branch: bpy.props.FloatProperty(
+        name="Branch Resolution",
+        description="Distance between the rings along branches and roots, "
+                    "in metres. 0 = off "
+                    "(Smoothness rings between skeleton vertices instead: "
+                    "the lightest)",
+        default=0.0, min=0.0, soft_max=20.0, subtype='DISTANCE',
+    )
     wood_thickness: bpy.props.FloatProperty(
         name="Thickness", description="Multiplies every branch radius",
         default=1.0, min=0.01, soft_max=5.0,
@@ -1116,6 +1141,33 @@ def set_root_vert_index(mesh, index):
     mesh[ROOT_VERT_KEY] = int(index)
 
 
+# The root is an INDEX, and deleting / dissolving skeleton vertices
+# renumbers them: the stored index then names another vertex (a root's
+# end became the "trunk base" on AutumnTree — a slab of a trunk lying on
+# the ground). The last bake's `is_root` attribute stays on its vertex
+# through such edits, so it tells where the root went.
+ROOT_BAKED_KEY = "arantools_root_baked"   # index the last bake used
+
+
+def moved_root_index(mesh):
+    """New index of the root vertex if the indices shifted since the last
+    bake (and the artist has not set another root since), else None."""
+    stored = get_root_vert_index(mesh)
+    if stored is None or mesh.get(ROOT_BAKED_KEY) != stored:
+        return None
+    a = mesh.attributes.get("is_root")
+    n = len(mesh.vertices)
+    if a is None or a.domain != 'POINT' or a.data_type != 'BOOLEAN' \
+            or len(a.data) != n or n == 0:
+        return None
+    flags = [False] * n
+    a.data.foreach_get("value", flags)
+    if sum(flags) != 1:
+        return None           # none, or copies (the root was extruded)
+    i = flags.index(True)
+    return None if i == stored else i
+
+
 def clear_root_vert_index(mesh):
     if ROOT_VERT_KEY in mesh.keys():
         del mesh[ROOT_VERT_KEY]
@@ -1240,6 +1292,7 @@ def bake_skeleton(obj, props, root_index):
     bm.from_mesh(obj.data)
     bm.verts.ensure_lookup_table()
     root = bm.verts[root_index]
+    obj.data[ROOT_BAKED_KEY] = int(root_index)
 
     branches = build_branches(obj.data, root_index)
 
