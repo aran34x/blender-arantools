@@ -617,8 +617,8 @@ def _knob_tail(path, r_k, seg, cfg, rng, abs_r=0.0, abs_len=0.0):
     taper to a point), then a collar swelling to Swell × radius over
     Knob Length × radius ends in the cut rim. Knob Random varies size
     and lengths per knob."""
-    jit = 1.0 + cfg.knob_random * (rng.random() * 2 - 1)
-    jit2 = 1.0 + cfg.knob_random * (rng.random() * 2 - 1)
+    jit = max(0.1, 1.0 + cfg.knob_random * (rng.random() * 2 - 1))
+    jit2 = max(0.1, 1.0 + cfg.knob_random * (rng.random() * 2 - 1))
     if abs_r > 0:
         # The artist's own radius (Skeleton tab) = the widest part of the
         # knob, so the collar swells to exactly that. No random.
@@ -971,11 +971,13 @@ def generate(skel_obj, root_index, cfg, twigs=None):
         r_mul, e_ov, ph_ov = 1.0, 0.0, 0.0
         if not is_twig:
             if cfg.radius_random > 0:
-                r_mul = 1.0 + cfg.radius_random * (rng.random() * 2 - 1)
+                r_mul = max(0.05, 1.0 + cfg.radius_random
+                            * (rng.random() * 2 - 1))
             if cfg.oval > 0:
                 e_ov = cfg.oval * (1.0 + cfg.oval_random
                                    * (rng.random() * 2 - 1))
-                e_ov = min(0.6, max(0.0, e_ov))
+                # Sliders are uncapped; 0.95 keeps the flat side > 0.
+                e_ov = min(0.95, max(0.0, e_ov))
                 ph_ov = rng.random() * math.pi
         # Twist: the cross-section shape (oval, lobes), the noise and
         # optionally the bark UVs turn along the branch.
@@ -1514,7 +1516,8 @@ def _assemble(A, cfg, a_scale, noise_f):
             m = nl > 0
             if m.any():
                 c = 0.5 + 0.5 * np.cos(nl[m, None] * th[m])
-                f[m] *= 1.0 + ld[sel][m, None] * (2.0 * c ** sharp - 1.0)
+                f[m] *= np.maximum(
+                    0.05, 1.0 + ld[sel][m, None] * (2.0 * c ** sharp - 1.0))
             if strand_rows:
                 for j, row in enumerate(sel.tolist()):
                     sr = strand_rows.get(row)
