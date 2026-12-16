@@ -179,6 +179,22 @@ only (he wants to type any value); the generator keeps it valid instead:
 Oval ≤ 0.95, thickness multiplier ≥ 0.05, lobe factor ≥ 0.05, knob
 jitter ≥ 0.1.
 
+**Smooth Curve / Resolution** (Wood tab → Shape; `wood_curve_smooth`,
+`wood_resample`, both 0 = off = the old `_branch_path`, bit-identical):
+`_branch_curve` reads each branch's skeleton polyline as the cage of a
+SUBDIVISION curve (uniform cubic B-spline, ends fixed): Smooth Curve
+blends old curve → that one (radius too; above 1 the cage itself is
+smoothed once per extra unit), Resolution resamples the result every N
+metres (≤ `MAX_RESAMPLED_RINGS` per branch; Smoothness then only picks
+Catmull-Rom vs straight for the un-smoothed share). The skeleton mesh is
+never written. Junctions: inside `generate()` `co` becomes "where the
+wood axis passes for this vertex" (`_limit_points`), filled parent
+first, so a child starts ON the rounded parent; with Resolution, and for
+twigs (planned on the raw skeleton), the start is also snapped to the
+parent's final path (same code as the `_relax_bends` follow). Knob cut
+length uses the curve length of the last skeleton edge. LOD levels
+multiply the tree's Resolution by `wood_res_mul` (Ring Spacing ×).
+
 **Twist & Shape** (Wood tab block): the ring is a POLAR shape f(θ) ×
 radius at fixed vertex angles (rings never rotate, so faces don't shear):
 Oval (polar ellipse, random phase), Lobes (n ridges, `Sharpness` =

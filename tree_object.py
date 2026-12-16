@@ -1188,7 +1188,8 @@ def _signature(obj, props):
                             for p in node.mapping.curves[0].points))
     gen = tuple(getattr(props, k) for k in (
         "base_radius", "branch_start", "preserve_radius", "preserve_tilt",
-        "wood_sides", "wood_subdiv", "wood_thickness", "wood_weld",
+        "wood_sides", "wood_subdiv", "wood_curve_smooth", "wood_resample",
+        "wood_thickness", "wood_weld",
         "wood_flare", "wood_flare_length", "wood_uv_scale", "wood_uv_match",
         "wood_weld_segments", "wood_spread_top", "wood_spread_bottom",
         "wood_normal_blend", "wood_connect", "wood_weld_smooth",
@@ -2866,7 +2867,13 @@ def _wood_shape(layout, props):
     col = layout.column(align=True)
     col.prop(props, "wood_thickness")
     col.prop(props, "wood_sides")
-    col.prop(props, "wood_subdiv")
+    col = layout.column(align=True)
+    col.prop(props, "wood_curve_smooth")
+    col.prop(props, "wood_resample")
+    sub = col.row(align=True)
+    # Resolution places the rings; Smoothness then only picks the curve.
+    sub.active = props.wood_resample <= 0
+    sub.prop(props, "wood_subdiv")
 
 
 def _draw_wood_stack(layout, tree, props):
@@ -3371,7 +3378,10 @@ def _wood_noise(box, props):
     sub.prop(props, "wood_noise_stretch")
     sub.prop(props, "wood_noise_detail")
     sub.prop(props, "wood_noise_seed")
-    if props.wood_noise > 0 and props.wood_subdiv < 2:
+    if props.wood_noise > 0 and props.wood_resample > 0:
+        if props.wood_resample > props.wood_noise_scale:
+            box.label(text="Lower Resolution for finer bumps.", icon='INFO')
+    elif props.wood_noise > 0 and props.wood_subdiv < 2:
         box.label(text="Raise Smoothness for finer bumps.", icon='INFO')
 
 

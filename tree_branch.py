@@ -387,6 +387,23 @@ class ARANTOOLS_TreeBranch_Props(bpy.types.PropertyGroup):
                     "Catmull-Rom so bends are round)",
         default=1, min=0, max=6,
     )
+    wood_curve_smooth: bpy.props.FloatProperty(
+        name="Smooth Curve",
+        description="Round off the corners of the skeleton like a "
+                    "Subdivision Surface does: 0 = the wood passes through "
+                    "every skeleton vertex, 1 = the skeleton is the cage of "
+                    "a smooth curve (above 1 smooths even more). Only the "
+                    "wood changes, the skeleton you edit stays as it is",
+        default=0.0, min=0.0, soft_max=1.0,
+    )
+    wood_resample: bpy.props.FloatProperty(
+        name="Resolution",
+        description="Distance between the rings along every branch, in "
+                    "metres: the curve is resampled evenly, whatever the "
+                    "spacing of the skeleton vertices. 0 = off (Smoothness "
+                    "rings between skeleton vertices instead)",
+        default=0.0, min=0.0, soft_max=20.0, subtype='DISTANCE',
+    )
     wood_thickness: bpy.props.FloatProperty(
         name="Thickness", description="Multiplies every branch radius",
         default=1.0, min=0.01, soft_max=5.0,
