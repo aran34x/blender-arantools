@@ -109,9 +109,18 @@ def _draw_tris(shader, pos, col, idx):
     batch.draw(shader)
 
 
+def _rgba(col, n, alpha=1.0):
+    c = np.array(np.broadcast_to(np.asarray(col, dtype=np.float32),
+                                 (n, 4)))
+    if alpha != 1.0:
+        c[:, 3] *= alpha
+    return c
+
+
 def _draw_tubes(shader, view, a, b, ra, rb, col):
     """Edges a→b as camera-facing strips of world half-width ra / rb:
-    they get thinner with distance, like tubes."""
+    they get thinner with distance, like tubes. Antialiased: the last
+    pixel on each side fades to transparent."""
     n = len(a)
     if not n:
         return
@@ -120,33 +129,52 @@ def _draw_tubes(shader, view, a, b, ra, rb, col):
     sb = np.cross(d, view.to_eye(b))
     sa /= np.maximum(np.linalg.norm(sa, axis=1, keepdims=True), 1e-12)
     sb /= np.maximum(np.linalg.norm(sb, axis=1, keepdims=True), 1e-12)
-    sa *= ra[:, None]
-    sb *= rb[:, None]
-    pos = np.stack((a - sa, a + sa, b + sb, b - sb), axis=1).reshape(-1, 3)
-    col = np.asarray(col, dtype=np.float32)
-    col = np.repeat(np.broadcast_to(col, (n, 4)), 4, axis=0)
-    q = np.arange(n, dtype=np.int32)[:, None] * 4
-    idx = np.concatenate((q + (0, 1, 2), q + (0, 2, 3)))
-    _draw_tris(shader, pos, col, idx)
+    ha = 0.5 / view.px_per_unit(a)          # half a pixel, in world units
+    hb = 0.5 / view.px_per_unit(b)
+    ia, oa = np.maximum(ra - ha, 0.0)[:, None], (ra + ha)[:, None]
+    ib, ob = np.maximum(rb - hb, 0.0)[:, None], (rb + hb)[:, None]
+    # Across each end: outer(0 alpha), inner, inner, outer(0 alpha).
+    pos = np.stack((a - sa * oa, a - sa * ia, a + sa * ia, a + sa * oa,
+                    b - sb * ob, b - sb * ib, b + sb * ib, b + sb * ob),
+                   axis=1).reshape(-1, 3)
+    solid, clear = _rgba(col, n), _rgba(col, n, 0.0)
+    col8 = np.stack((clear, solid, solid, clear) * 2, axis=1).reshape(-1, 4)
+    q = np.arange(n, dtype=np.int32)[:, None] * 8
+    tri = []
+    for k in range(3):                      # three quads across the strip
+        tri.append(q + (k, k + 1, k + 5))
+        tri.append(q + (k, k + 5, k + 4))
+    _draw_tris(shader, pos, col8, np.concatenate(tri))
 
 
 def _draw_discs(shader, view, c, r, col):
-    """Round, camera-facing discs of world radius r at points c."""
+    """Round, camera-facing discs of world radius r at points c, with an
+    antialiased rim (the last pixel fades out)."""
     n = len(c)
     if not n:
         return
-    ang = np.linspace(0.0, 2.0 * np.pi, _DISC_SEGS, endpoint=False)
+    S = _DISC_SEGS
+    ang = np.linspace(0.0, 2.0 * np.pi, S, endpoint=False)
     ring = (np.cos(ang)[:, None] * view.right
             + np.sin(ang)[:, None] * view.up)          # (S, 3)
-    rim = c[:, None, :] + r[:, None, None] * ring[None]
-    pos = np.concatenate((c[:, None, :], rim), axis=1).reshape(-1, 3)
-    col = np.asarray(col, dtype=np.float32)
-    col = np.repeat(np.broadcast_to(col, (n, 4)), _DISC_SEGS + 1, axis=0)
-    k = np.arange(_DISC_SEGS, dtype=np.int32)
-    fan = np.stack((np.zeros_like(k), k + 1, (k + 1) % _DISC_SEGS + 1),
-                   axis=1)                              # (S, 3)
-    base = np.arange(n, dtype=np.int32)[:, None, None] * (_DISC_SEGS + 1)
-    _draw_tris(shader, pos, col, (base + fan[None]).reshape(-1, 3))
+    h = 0.5 / view.px_per_unit(c)
+    ri, ro = np.maximum(r - h, 0.0), r + h
+    rim = c[:, None, :] + ri[:, None, None] * ring[None]
+    out = c[:, None, :] + ro[:, None, None] * ring[None]
+    pos = np.concatenate((c[:, None, :], rim, out), axis=1).reshape(-1, 3)
+    solid, clear = _rgba(col, n), _rgba(col, n, 0.0)
+    colv = np.concatenate((np.repeat(solid[:, None], S + 1, axis=1),
+                           np.repeat(clear[:, None], S, axis=1)),
+                          axis=1).reshape(-1, 4)
+    k = np.arange(S, dtype=np.int32)
+    k2 = (k + 1) % S
+    fan = np.stack((np.zeros_like(k), k + 1, k2 + 1), axis=1)
+    band = np.concatenate((
+        np.stack((k + 1, k + 1 + S, k2 + 1 + S), axis=1),
+        np.stack((k + 1, k2 + 1 + S, k2 + 1), axis=1)))
+    loc = np.concatenate((fan, band))                   # (3S, 3)
+    base = np.arange(n, dtype=np.int32)[:, None, None] * (2 * S + 1)
+    _draw_tris(shader, pos, colv, (base + loc[None]).reshape(-1, 3))
 
 
 def _dim_viewport(shader, view, amount):
@@ -250,7 +278,10 @@ def _draw_overlay_impl():
     # with distance. Never under ~1 px, so far branches stay readable.
     size = float(np.linalg.norm(allp.max(axis=0) - allp.min(axis=0)))
     tube = max(size, 1e-6) * 0.0012 * props.skel_view_width
-    dot = tube * 1.9
+    dot = tube * 1.9 * props.skel_view_point_size
+    ol = props.skel_view_outline          # black outline, pixels
+    big = props.skel_view_sel_size        # selected dots x this
+    ring = 1.0 + props.skel_view_ring     # white ring around them
 
     def R(pts, base, min_px, mul=1.0, extra_px=0.0):
         return _radius(view.px_per_unit(pts), base, min_px, mul, extra_px)
@@ -265,33 +296,40 @@ def _draw_overlay_impl():
     try:
         if props.skel_view_dim > 0:
             _dim_viewport(sh, view, props.skel_view_dim)
-        _draw_tubes(sh, view, ea, eb, R(ea, tube, 0.8, 1.0, 1.3),
-                    R(eb, tube, 0.8, 1.0, 1.3), _OUTLINE)
+        if ol > 0:
+            _draw_tubes(sh, view, ea, eb, R(ea, tube, 0.8, 1.0, ol),
+                        R(eb, tube, 0.8, 1.0, ol), _OUTLINE)
         _draw_tubes(sh, view, ea, eb, R(ea, tube, 0.8), R(eb, tube, 0.8),
                     ecol)
         # Selected edges: wider, with a bright core.
-        _draw_tubes(sh, view, sa, sb, R(sa, tube, 1.6, 1.7, 1.3),
-                    R(sb, tube, 1.6, 1.7, 1.3), _OUTLINE)
-        _draw_tubes(sh, view, sa, sb, R(sa, tube, 1.6, 1.7),
-                    R(sb, tube, 1.6, 1.7), _SEL)
+        if ol > 0:
+            _draw_tubes(sh, view, sa, sb, R(sa, tube, 1.2, 1.3, ol),
+                        R(sb, tube, 1.2, 1.3, ol), _OUTLINE)
+        _draw_tubes(sh, view, sa, sb, R(sa, tube, 1.2, 1.3),
+                    R(sb, tube, 1.2, 1.3), _SEL)
         _draw_tubes(sh, view, sa, sb, R(sa, tube, 0.6, 0.5),
                     R(sb, tube, 0.6, 0.5), _SEL_CORE)
         # Vertices with a multiplier: a coloured halo.
         _draw_discs(sh, view, mc, R(mc, dot, 2.5, 2.0, 1.0),
                     np.asarray(m_col, dtype=np.float32).reshape(-1, 4))
         # Unselected vertices stay small and grey...
-        _draw_discs(sh, view, vc, R(vc, dot, 2.2, 1.0, 1.2), _OUTLINE)
+        if ol > 0:
+            _draw_discs(sh, view, vc, R(vc, dot, 2.2, 1.0, ol), _OUTLINE)
         _draw_discs(sh, view, vc, R(vc, dot, 2.2), _VERT)
         # ...the root a bit bigger...
-        _draw_discs(sh, view, rc, R(rc, dot, 3.5, 1.5, 1.3), _OUTLINE)
+        if ol > 0:
+            _draw_discs(sh, view, rc, R(rc, dot, 3.5, 1.5, ol), _OUTLINE)
         _draw_discs(sh, view, rc, R(rc, dot, 3.5, 1.5), _ROOT)
         # ...and the selection is a big dot with a white ring, drawn last.
-        big = props.skel_view_sel_size
-        _draw_discs(sh, view, sc, R(sc, dot, 4.0, big * 1.45, 1.3),
-                    _OUTLINE)
-        _draw_discs(sh, view, sc, R(sc, dot, 4.0, big * 1.45), _RING)
-        _draw_discs(sh, view, sc, R(sc, dot, 4.0, big * 1.08), _OUTLINE)
-        _draw_discs(sh, view, sc, R(sc, dot, 4.0, big),
+        if ring > 1.0:
+            if ol > 0:
+                _draw_discs(sh, view, sc, R(sc, dot, 3.0, big * ring, ol),
+                            _OUTLINE)
+            _draw_discs(sh, view, sc, R(sc, dot, 3.0, big * ring), _RING)
+        if ol > 0:
+            _draw_discs(sh, view, sc, R(sc, dot, 3.0, big, ol * 0.8),
+                        _OUTLINE)
+        _draw_discs(sh, view, sc, R(sc, dot, 3.0, big),
                     np.asarray(sel_col, dtype=np.float32).reshape(-1, 4))
     finally:
         gpu.state.blend_set(was[0])

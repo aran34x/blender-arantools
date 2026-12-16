@@ -1053,14 +1053,28 @@ class ARANTOOLS_TreeBranch_Props(bpy.types.PropertyGroup):
         "(wood, leaves, background) while the skeleton is edited",
         default=0.45, min=0.0, max=0.9, subtype='FACTOR')
     skel_view_width: bpy.props.FloatProperty(
-        name="Thickness", description="How thick the skeleton is drawn. "
-        "The lines have a real size in the scene, so they get thinner "
-        "with distance like tubes (never under about a pixel)",
-        default=3.0, min=0.5, max=10.0)
+        name="Tube Thickness", description="How thick the skeleton's "
+        "edges are drawn. They have a real size in the scene, so they "
+        "get thinner with distance like tubes (never under about a pixel)",
+        default=3.0, min=0.2, soft_max=10.0, max=40.0)
+    skel_view_point_size: bpy.props.FloatProperty(
+        name="Point Size", description="Size of the vertex dots, compared "
+        "to the tubes", default=1.0, min=0.2, soft_max=4.0, max=10.0)
     skel_view_sel_size: bpy.props.FloatProperty(
-        name="Selection Size", description="How big the selected "
-        "vertices are drawn, compared to the others", default=1.6,
-        min=1.0, max=4.0)
+        name="Selected Size", description="How big the selected "
+        "vertices are drawn, compared to the others", default=1.2,
+        min=1.0, soft_max=4.0, max=10.0)
+    skel_view_ring: bpy.props.FloatProperty(
+        name="Selected Ring", description="Width of the white ring "
+        "around selected vertices, as a fraction of the dot. 0 = no ring",
+        default=0.2, min=0.0, soft_max=1.5, max=4.0)
+    skel_view_outline: bpy.props.FloatProperty(
+        name="Outline", description="Width of the black outline around "
+        "tubes and dots, in pixels. 0 = none", default=1.3, min=0.0,
+        soft_max=5.0, max=12.0)
+    ui_skel_view: bpy.props.BoolProperty(
+        name="Sizes", description="Show or hide the size settings of the "
+        "skeleton view", default=False)
     preserve_tilt: bpy.props.BoolProperty(
         name="Preserve Manual Tilt",
         description="Keep existing per-vertex tilt values from a previous "

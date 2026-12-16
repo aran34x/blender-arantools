@@ -3116,10 +3116,17 @@ def _skeleton_view(layout, tree, props):
         row.operator("arantools.tree_edit_skeleton", text="Edit",
                      icon='EDITMODE_HLT')
     if props.skel_view_show:
+        box.prop(props, "skel_view_dim", slider=True)
         row = box.row(align=True)
-        row.prop(props, "skel_view_dim", slider=True)
-        row.prop(props, "skel_view_width")
-        box.prop(props, "skel_view_sel_size", slider=True)
+        row.prop(props, "ui_skel_view", text="Sizes", emboss=False,
+                 icon='TRIA_DOWN' if props.ui_skel_view else 'TRIA_RIGHT')
+        if props.ui_skel_view:
+            col = box.column(align=True)
+            col.prop(props, "skel_view_width")
+            col.prop(props, "skel_view_point_size")
+            col.prop(props, "skel_view_sel_size")
+            col.prop(props, "skel_view_ring")
+            col.prop(props, "skel_view_outline")
         if tree.mode != 'EDIT':
             box.label(text="Shown on top of the wood in Edit Mode.",
                       icon='INFO')
