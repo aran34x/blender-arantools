@@ -2489,13 +2489,20 @@ def _leaf_spread(kb, props):
     kb.prop(props, "leaf_spread")
     m = props.leaf_spread
     col = kb.column(align=True)
-    if m in ('VIRTUAL', 'FAN'):
+    if m == 'VIRTUAL':
+        r = col.row(align=True)
+        r.prop(props, "leaf_virtual_along")
+        r.prop(props, "leaf_virtual_out")
+        col.prop(props, "leaf_virtual_random")
+    elif m == 'FAN':
         col.prop(props, "leaf_virtual_count")
         r = col.row(align=True)
         r.prop(props, "leaf_virtual_length")
         r.prop(props, "leaf_virtual_angle")
     elif m == 'SCATTER':
         col.prop(props, "leaf_spread_radius")
+    if m != 'TWIGS':
+        kb.prop(props, "leaf_keep_inside")
     r = kb.row(align=True)
     r.prop(props, "leaf_on_branches")
     sub = r.row(align=True)

@@ -833,23 +833,44 @@ class ARANTOOLS_TreeBranch_Props(bpy.types.PropertyGroup):
         name="Spread", description="How the leaves are spread around the "
         "twigs",
         items=(('TWIGS', "On Twigs", "Along the real twigs"),
-               ('VIRTUAL', "Virtual Twigs", "Along the twigs and extra "
-                "invisible twigs that branch off them (not in the wood)"),
+               ('VIRTUAL', "Virtual Twigs", "Scattered around the twigs: "
+                "every leaf sits somewhere along its own invisible twig, "
+                "whose direction you set with Along and Out"),
                ('FAN', "Fan from Tips", "On invisible twigs fanning out "
                 "of each twig's tip"),
                ('SCATTER', "Scatter", "Along the twigs, then pushed a "
                 "random distance in any direction")),
         default='TWIGS')
     leaf_virtual_count: bpy.props.IntProperty(
-        name="Virtual per Twig", description="Invisible twigs per real "
-        "twig", default=3, min=1, soft_max=10, max=50)
+        name="Virtual per Twig", description="Fan from Tips: invisible "
+        "twigs per real twig", default=3, min=1, soft_max=10, max=50)
     leaf_virtual_length: bpy.props.FloatProperty(
-        name="Length", description="Virtual twig length, as a share of "
-        "its real twig", default=0.5, min=0.02, soft_max=1.5,
+        name="Length", description="Fan from Tips: virtual twig length, "
+        "as a share of its real twig", default=0.5, min=0.02, soft_max=1.5,
         subtype='FACTOR')
     leaf_virtual_angle: bpy.props.FloatProperty(
-        name="Angle", description="How far virtual twigs turn away from "
-        "their twig", default=0.8, min=0.0, max=3.1416, subtype='ANGLE')
+        name="Angle", description="Fan from Tips: how wide the fan opens "
+        "around the twig's direction",
+        default=0.8, min=0.0, max=3.1416, subtype='ANGLE')
+    leaf_virtual_along: bpy.props.FloatProperty(
+        name="Along", description="Direction of the invisible twigs, "
+        "lengthwise: how far their ends run along the real twig, as a "
+        "share of its length. 0 = square to the twig, negative = leaning "
+        "back", default=0.15,
+        soft_min=-1.0, soft_max=1.5)
+    leaf_virtual_out: bpy.props.FloatProperty(
+        name="Out", description="Direction of the invisible twigs, "
+        "radius-wise: how far their ends stand out to the side of the "
+        "real twig, as a share of its length", default=0.5, min=0.0, soft_max=1.5)
+    leaf_virtual_random: bpy.props.FloatProperty(
+        name="Random", description="Randomness of the invisible twigs: "
+        "which way round the real twig they point and how far Along and "
+        "Out they reach. 0 = a regular spiral", default=0.5,
+        min=0.0, max=1.0, subtype='FACTOR')
+    leaf_keep_inside: bpy.props.BoolProperty(
+        name="Keep Inside Volume", description="Last step of the spread: "
+        "leaves that Virtual Twigs, Fan or Scatter pushed out of the Leaf "
+        "Volume are pulled back onto its surface", default=True)
     leaf_spread_radius: bpy.props.FloatProperty(
         name="Radius", description="How far leaves are pushed (for a 10 m "
         "tree)", default=0.3, min=0.0, soft_max=3.0, unit='LENGTH')
