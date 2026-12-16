@@ -2416,7 +2416,9 @@ def _leaf_normals(nb, tree, props):
     twigs = props.leaf_method == 'TWIGS'
     if props.leaf_style == 'CLUMPS' and not twigs:
         nb.label(text="Clumps style: each clump's hemisphere.")
-        nb.prop(props, "leaf_smooth_normals")
+        col = nb.column(align=True)
+        col.prop(props, "leaf_smooth_normals")
+        col.prop(props, "leaf_normal_crown")
         return
     nb.prop(props, "leaf_normal_source", text="From")
     src = props.leaf_normal_source
@@ -2481,7 +2483,9 @@ def _leaf_normals(nb, tree, props):
     r.prop(props, "leaf_normal_noise_scale", text="Size")
     if src != 'RANDOM' and props.leaf_normal_noise > 0:
         col.prop(props, "leaf_normal_seed")
-    nb.prop(props, "leaf_smooth_normals")
+    col = nb.column(align=True)
+    col.prop(props, "leaf_smooth_normals")
+    col.prop(props, "leaf_normal_crown")
 
 
 def _leaf_spread(kb, props):
@@ -3508,13 +3512,13 @@ def register():
         name="Knob Radius", description="Radius of the selected knob(s) "
         "at their widest, in scene units. Shows the automatic size until "
         "you change it (Wood → Knob Shape sets the automatic one)",
-        min=0.0, soft_max=10.0, subtype='DISTANCE', unit='LENGTH',
+        min=0.0, soft_max=100.0, subtype='DISTANCE', unit='LENGTH',
         get=lambda self: _knob_get(_gen.KNOB_SIZE_ATTR),
         set=lambda self, v: _knob_set(_gen.KNOB_SIZE_ATTR, v))
     bpy.types.WindowManager.arantools_knob_stub = bpy.props.FloatProperty(
         name="Knob Length", description="How far the selected knob(s) "
         "stick out along their edge before the cut, in scene units",
-        min=0.0, soft_max=20.0, subtype='DISTANCE', unit='LENGTH',
+        min=0.0, soft_max=200.0, subtype='DISTANCE', unit='LENGTH',
         get=lambda self: _knob_get(_gen.KNOB_STUB_ATTR),
         set=lambda self, v: _knob_set(_gen.KNOB_STUB_ATTR, v))
     bpy.types.Object.arantools_tree_leaves = bpy.props.PointerProperty(

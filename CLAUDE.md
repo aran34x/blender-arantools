@@ -170,6 +170,13 @@ child's first point (= the parent's junction point) moves with the
 parent (twigs fade it out towards their clump end); Oval squashes the
 ring. A child's hidden base ring clamp includes the parent's
 multiplier × (1 − shape amount).
+**Slider limits (rule for every tree prop)**: his trees are ~10× real
+size (fantasy trees) and he drags sliders, so a drag stop reads as a cap.
+Use `soft_max`, never a hard `max`, unless a higher value is meaningless
+or breaks code (shares / probabilities 0..1, positions along a twig,
+enumerated level counts, angles at their natural limit); size the soft
+range of metre values for a 100 m tree (Trunk Radius 100, Noise Size 50,
+Gnarl Size / Tile Length 200).
 Wood Variety / Twist / Twister / Knobs / Noise sliders have SOFT limits
 only (he wants to type any value); the generator keeps it valid instead:
 Oval ≤ 0.95, thickness multiplier ≥ 0.05, lobe factor ≥ 0.05, knob
@@ -326,6 +333,10 @@ rebuilds. Steps in `plan()`:
    Normals block; Generate again reuses the object. `Noise` (`_noise_vec`, sums of sines)
    wobbles any source. Clumps style (Cards First) always uses its
    hemispheres.
+   `Crown Centre` slider (`leaf_normal_crown`, 0..1, card-only): the
+   FINAL normal (after Smooth Normals) is blended toward "out from the
+   volume bbox centre", on top of any source (he asked for a slider on
+   the final result; the CENTER source stays for old files).
 3b. **Direction Guides** (`obj.arantools_tree_leaf_guides`: Curve, hair
    Curves or edge mesh; `guide["arantools_guides_of"]` = tree): each card's
    local Y (a spray's Z) turns to the guides' TANGENT (segment direction,

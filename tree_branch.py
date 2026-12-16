@@ -347,29 +347,29 @@ class ARANTOOLS_TreeBranch_Props(bpy.types.PropertyGroup):
         description="Radius at the very base of the trunk. Every other "
                     "radius in the tree is inferred from this plus the "
                     "taper curves",
-        default=1.0, min=0.001, soft_max=10.0,
+        default=1.0, min=0.001, soft_max=100.0,
     )
     branch_start: bpy.props.FloatProperty(
         name="Branch Start",
         description="How thick a branch is where it leaves its parent, as "
                     "a fraction of the parent's radius at that point. "
                     "1 = as thick as the parent there",
-        default=0.7, min=0.05, max=1.0, subtype='FACTOR',
+        default=0.7, min=0.05, soft_max=1.0, subtype='FACTOR',
     )
     # ── Wood generator (tree_wood_gen) ───────────────────────────────
     wood_sides: bpy.props.IntProperty(
         name="Sides", description="Number of sides around each branch",
-        default=8, min=3, max=32,
+        default=8, min=3, soft_max=32,
     )
     wood_subdiv: bpy.props.IntProperty(
         name="Smoothness",
         description="Extra rings between skeleton vertices (curved with "
                     "Catmull-Rom so bends are round)",
-        default=1, min=0, max=6,
+        default=1, min=0, soft_max=6,
     )
     wood_thickness: bpy.props.FloatProperty(
         name="Thickness", description="Multiplies every branch radius",
-        default=1.0, min=0.01, soft_max=5.0,
+        default=1.0, min=0.01, soft_max=10.0,
     )
     wood_weld: bpy.props.BoolProperty(
         name="Weld Junctions",
@@ -395,10 +395,10 @@ class ARANTOOLS_TreeBranch_Props(bpy.types.PropertyGroup):
     wood_weld_smooth: bpy.props.IntProperty(
         name="Weld Smoothing", description="Smoothing passes on the seam "
         "where a branch meets its parent (needs Connect Meshes): rounds "
-        "the crease into a fillet", default=3, min=0, max=20)
+        "the crease into a fillet", default=3, min=0, soft_max=20)
     wood_weld_segments: bpy.props.IntProperty(
         name="Weld Segments", description="Rings in the weld region; more "
-        "= smoother fillet, more polygons", default=4, min=1, max=12)
+        "= smoother fillet, more polygons", default=4, min=1, soft_max=12)
     wood_spread_top: bpy.props.FloatProperty(
         name="Spread Top", description="Stretch the weld footprint along "
         "the parent towards its tip", default=0.5, min=0.0, soft_max=3.0)
@@ -437,7 +437,7 @@ class ARANTOOLS_TreeBranch_Props(bpy.types.PropertyGroup):
     wood_uv_tile: bpy.props.FloatProperty(
         name="Tile Length", description="World Size: metres of bark per "
         "texture tile along the branch", default=1.0, min=0.01,
-        soft_max=20.0, subtype='DISTANCE')
+        soft_max=200.0, subtype='DISTANCE')
     wood_uv_around: bpy.props.IntProperty(
         name="Around", description="Texture tiles around each branch",
         default=1, min=1, soft_max=8)
@@ -451,12 +451,12 @@ class ARANTOOLS_TreeBranch_Props(bpy.types.PropertyGroup):
     wood_uv_random: bpy.props.FloatProperty(
         name="Random Offset", description="Shift every branch's bark by a "
         "random amount (0..this, U and V) so branches don't all start on "
-        "the same part of the texture", default=0.0, min=0.0, max=1.0,
+        "the same part of the texture", default=0.0, min=0.0, soft_max=1.0,
         subtype='FACTOR')
     wood_atlas_pad: bpy.props.IntProperty(
         name="Island Padding", description="Sculpt atlas (UVMap4): gap "
         "between islands, in pixels of a 2048 map", default=12, min=2,
-        max=64)
+        soft_max=64)
     ui_wood_sculpt: bpy.props.BoolProperty(
         name="Sculpt", description="Show or hide these settings",
         default=True)
@@ -474,7 +474,7 @@ class ARANTOOLS_TreeBranch_Props(bpy.types.PropertyGroup):
         "tears apart", default=0.0, min=0.0, soft_max=3.0)
     wood_wobble_size: bpy.props.FloatProperty(
         name="Gnarl Size", description="Length of the bends, in metres",
-        default=2.0, min=0.01, soft_max=20.0, subtype='DISTANCE')
+        default=2.0, min=0.01, soft_max=200.0, subtype='DISTANCE')
     wood_oval: bpy.props.FloatProperty(
         name="Oval", description="Squash the cross-section into an oval "
         "(real trunks are rarely round); each branch turned at random",
@@ -588,7 +588,7 @@ class ARANTOOLS_TreeBranch_Props(bpy.types.PropertyGroup):
         default=0.0, min=0.0, soft_max=0.5, subtype='FACTOR')
     wood_noise_scale: bpy.props.FloatProperty(
         name="Noise Size", description="Size of the bumps, in metres",
-        default=0.4, min=0.001, soft_max=5.0, subtype='DISTANCE')
+        default=0.4, min=0.001, soft_max=50.0, subtype='DISTANCE')
     wood_noise_detail: bpy.props.IntProperty(
         name="Detail", description="Noise octaves (finer bumps on top)",
         default=3, min=1, soft_max=8)
@@ -620,10 +620,10 @@ class ARANTOOLS_TreeBranch_Props(bpy.types.PropertyGroup):
         name="Simplify", description="After following the sculpt, merge "
         "trunk / branch faces that are flatter than this angle (never "
         "across UV islands or materials; ngons are triangulated). 0 = off",
-        default=0.0, min=0.0, max=0.5236, subtype='ANGLE')
+        default=0.0, min=0.0, soft_max=0.5236, subtype='ANGLE')
     sculpt_levels: bpy.props.IntProperty(
         name="Subdivisions", description="Multires levels (each × 4 "
-        "faces)", default=3, min=1, max=6)
+        "faces)", default=3, min=1, soft_max=6)
     sculpt_detail: bpy.props.FloatProperty(
         name="Sculpt Detail", description="Voxel size of the sculpt copy, "
         "as a fraction of the trunk radius (smaller = more polygons to "
@@ -734,14 +734,14 @@ class ARANTOOLS_TreeBranch_Props(bpy.types.PropertyGroup):
         subtype='FACTOR')
     leaf_dir_branch: bpy.props.FloatProperty(
         name="Branch", description="Leaves point the way the branch (or "
-        "twig) they grow from is going", default=0.0, min=-1.0, max=1.0,
+        "twig) they grow from is going", default=0.0, min=-1.0, soft_max=1.0,
         subtype='FACTOR')
     leaf_dir_up: bpy.props.FloatProperty(
         name="Up", description="Leaves point toward the sky (negative = "
-        "down)", default=0.0, min=-1.0, max=1.0, subtype='FACTOR')
+        "down)", default=0.0, min=-1.0, soft_max=1.0, subtype='FACTOR')
     leaf_dir_point: bpy.props.FloatProperty(
         name="Toward Point", description="Leaves point toward the Target "
-        "object (negative = away from it)", default=0.0, min=-1.0, max=1.0,
+        "object (negative = away from it)", default=0.0, min=-1.0, soft_max=1.0,
         subtype='FACTOR')
     leaf_twig_leaves: bpy.props.IntProperty(
         name="Leaves per Twig", default=12, min=1, soft_max=60)
@@ -797,6 +797,11 @@ class ARANTOOLS_TreeBranch_Props(bpy.types.PropertyGroup):
                ('MESH', "Normals Mesh", "The smooth normal of a separate "
                 "mesh you shape just for the shading")),
         default='CLUMPS')
+    leaf_normal_crown: bpy.props.FloatProperty(
+        name="Crown Centre", description="Blend the finished leaf normals "
+        "toward pointing out from the centre of the leaf volume, like one "
+        "big sphere. Works on top of every source", default=0.0, min=0.0,
+        max=1.0, subtype='FACTOR')
     leaf_normal_noise: bpy.props.FloatProperty(
         name="Noise", description="Wobble the soft normals with 3D noise "
         "(works with every source)", default=0.0, min=0.0, soft_max=2.0)
@@ -805,13 +810,13 @@ class ARANTOOLS_TreeBranch_Props(bpy.types.PropertyGroup):
         "10 m tree)", default=1.0, min=0.01, soft_max=10.0, unit='LENGTH')
     leaf_normal_spheres: bpy.props.IntProperty(
         name="Spheres", description="How many random spheres", default=12,
-        min=1, soft_max=100, max=2000)
+        min=1, soft_max=100)
     leaf_sphere_blend: bpy.props.FloatProperty(
         name="Blend", description="Leaf normals come from the helper "
         "spheres melted into one smooth blob (like a smooth remesh), so "
         "leaves between two spheres don't flip. 0 = hard spheres, higher "
         "= softer, rounder blob (× the typical sphere size)",
-        default=0.5, min=0.0, soft_max=2.0, max=10.0)
+        default=0.5, min=0.0, soft_max=2.0)
     leaf_show_spheres: bpy.props.BoolProperty(
         name="Show Spheres", description="Show the helper spheres instead "
         "of the leaves (same as Debug View → Helper Spheres)",
@@ -842,7 +847,7 @@ class ARANTOOLS_TreeBranch_Props(bpy.types.PropertyGroup):
         default='TWIGS')
     leaf_virtual_count: bpy.props.IntProperty(
         name="Virtual per Twig", description="Invisible twigs per real "
-        "twig", default=3, min=1, soft_max=10, max=50)
+        "twig", default=3, min=1, soft_max=10)
     leaf_virtual_length: bpy.props.FloatProperty(
         name="Length", description="Virtual twig length, as a share of "
         "its real twig", default=0.5, min=0.02, soft_max=1.5,
@@ -881,11 +886,11 @@ class ARANTOOLS_TreeBranch_Props(bpy.types.PropertyGroup):
         soft_max=10.0)
     leaf_spray_cards: bpy.props.IntProperty(
         name="Cards per Spray", description="Leaf cards in each spray",
-        default=5, min=1, max=16)
+        default=5, min=1, soft_max=16)
     leaf_spray_lift: bpy.props.FloatProperty(
         name="Lift", description="How far the spray's cards rise out of the "
         "surface (0 = flat star, 1 = straight out)", default=0.3, min=0.0,
-        max=1.0, subtype='FACTOR')
+        soft_max=1.0, subtype='FACTOR')
     leaf_clump_seed: bpy.props.IntProperty(name="Seed", default=89)
     leaf_clump_density: bpy.props.FloatProperty(
         name="Density", description="Clumps per square metre of the leaf "
@@ -932,7 +937,7 @@ class ARANTOOLS_TreeBranch_Props(bpy.types.PropertyGroup):
         "quads", default=3, min=1, max=3)
     leaf_card_spread: bpy.props.FloatProperty(
         name="Spread", description="How far the extra quads turn away "
-        "from the first (1 = 90°)", default=1.0, min=0.0, max=1.0,
+        "from the first (1 = 90°)", default=1.0, min=0.0, soft_max=1.0,
         subtype='FACTOR')
     leaf_smooth_normals: bpy.props.FloatProperty(
         name="Smooth Normals", description="Blend card normals toward "
@@ -951,15 +956,14 @@ class ARANTOOLS_TreeBranch_Props(bpy.types.PropertyGroup):
         subtype='FACTOR')
     leaf_twig_tip: bpy.props.FloatProperty(
         name="Tip Thickness", description="Twig thickness at its tip, as a "
-        "share of its base (0 = a point)", default=0.0, min=0.0, max=1.0,
+        "share of its base (0 = a point)", default=0.0, min=0.0, soft_max=1.0,
         subtype='FACTOR')
     leaf_twig_segments: bpy.props.IntProperty(
         name="Segments", description="Rings along each twig (more = "
-        "smoother bends, heavier mesh)", default=8, min=2, soft_max=24,
-        max=64)
+        "smoother bends, heavier mesh)", default=8, min=2, soft_max=24)
     leaf_twig_length: bpy.props.FloatProperty(
         name="Length", description="How far each twig goes toward its "
-        "target (1 = all the way)", default=1.0, min=0.05, max=1.5,
+        "target (1 = all the way)", default=1.0, min=0.05, soft_max=1.5,
         subtype='FACTOR')
     leaf_twig_length_random: bpy.props.FloatProperty(
         name="Length Random", description="Shorten some twigs by up to "
@@ -978,7 +982,7 @@ class ARANTOOLS_TreeBranch_Props(bpy.types.PropertyGroup):
         min=0.0, soft_max=1.0)
     leaf_twig_waves: bpy.props.IntProperty(
         name="Wiggle Waves", description="How many bends the Wiggle makes "
-        "along each twig", default=1, min=1, soft_max=6, max=20)
+        "along each twig", default=1, min=1, soft_max=6)
     leaf_twig_dir_branch: bpy.props.FloatProperty(
         name="Branch", description="Twigs grow along their parent branch "
         "(negative = against it)", default=0.0, soft_min=-1.0, soft_max=1.0)
@@ -1000,8 +1004,7 @@ class ARANTOOLS_TreeBranch_Props(bpy.types.PropertyGroup):
         "volume", default=1, min=1, max=3)
     leaf_twig_split: bpy.props.IntProperty(
         name="Split", description="About how many twigs each fork "
-        "splits into (2 = bifurcation)", default=2, min=2, soft_max=8,
-        max=16)
+        "splits into (2 = bifurcation)", default=2, min=2, soft_max=8)
     leaf_twig_branch_from: bpy.props.FloatProperty(
         name="Fork At", description="How far along the way to its "
         "targets a stem forks (0 = right at the branch, 1 = just before "
