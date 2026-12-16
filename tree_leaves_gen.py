@@ -172,6 +172,7 @@ class LeafSettings:
         "virt_angle": ("leaf_virtual_angle", 0.8),
         "spread_radius": ("leaf_spread_radius", 0.3),
         "normal_noise": ("leaf_normal_noise", 0.0),
+        "normal_crown": ("leaf_normal_crown", 0.0),
         "normal_noise_scale": ("leaf_normal_noise_scale", 1.0),
         "normal_spheres": ("leaf_normal_spheres", 12),
         "normal_seed": ("leaf_normal_seed", 3),
@@ -204,7 +205,7 @@ CARD_ONLY_PROPS = (
     "leaf_hemisphere_cut", "leaf_debug", "leaf_on_branches",
     "leaf_branch_levels", "leaf_spread", "leaf_virtual_count",
     "leaf_virtual_length", "leaf_virtual_angle", "leaf_spread_radius",
-    "leaf_normal_noise", "leaf_normal_noise_scale",
+    "leaf_normal_noise", "leaf_normal_noise_scale", "leaf_normal_crown",
     "leaf_normal_spheres", "leaf_normal_seed", "leaf_sphere_blend")
 
 
@@ -954,6 +955,11 @@ def _plan_cards(cfg, unit, vol, vtotal, clumps, gsegs=None, twigs=None,
                    * float(cfg.normal_noise))
     t = float(cfg.smooth)
     normals = _norm(fnc * (1 - t) + sn * t)
+    # Crown Centre: blended into the FINAL normal, whatever the source.
+    cw = max(0.0, min(1.0, float(getattr(cfg, "normal_crown", 0.0))))
+    if cw > 0 and vol is not None and len(vol["co"]):
+        c = (vol["co"].min(0) + vol["co"].max(0)) * 0.5
+        normals = _norm(normals * (1 - cw) + _norm(verts - c) * cw)
     return {"n": n, "verts": verts, "normals": normals, "flat": fn,
             "sample": sample, "dir": nrm, "size": s, "spheres": spheres}
 

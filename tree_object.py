@@ -2416,7 +2416,9 @@ def _leaf_normals(nb, tree, props):
     twigs = props.leaf_method == 'TWIGS'
     if props.leaf_style == 'CLUMPS' and not twigs:
         nb.label(text="Clumps style: each clump's hemisphere.")
-        nb.prop(props, "leaf_smooth_normals")
+        col = nb.column(align=True)
+        col.prop(props, "leaf_smooth_normals")
+        col.prop(props, "leaf_normal_crown")
         return
     nb.prop(props, "leaf_normal_source", text="From")
     src = props.leaf_normal_source
@@ -2481,7 +2483,9 @@ def _leaf_normals(nb, tree, props):
     r.prop(props, "leaf_normal_noise_scale", text="Size")
     if src != 'RANDOM' and props.leaf_normal_noise > 0:
         col.prop(props, "leaf_normal_seed")
-    nb.prop(props, "leaf_smooth_normals")
+    col = nb.column(align=True)
+    col.prop(props, "leaf_smooth_normals")
+    col.prop(props, "leaf_normal_crown")
 
 
 def _leaf_spread(kb, props):

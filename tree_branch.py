@@ -797,6 +797,11 @@ class ARANTOOLS_TreeBranch_Props(bpy.types.PropertyGroup):
                ('MESH', "Normals Mesh", "The smooth normal of a separate "
                 "mesh you shape just for the shading")),
         default='CLUMPS')
+    leaf_normal_crown: bpy.props.FloatProperty(
+        name="Crown Centre", description="Blend the finished leaf normals "
+        "toward pointing out from the centre of the leaf volume, like one "
+        "big sphere. Works on top of every source", default=0.0, min=0.0,
+        max=1.0, subtype='FACTOR')
     leaf_normal_noise: bpy.props.FloatProperty(
         name="Noise", description="Wobble the soft normals with 3D noise "
         "(works with every source)", default=0.0, min=0.0, soft_max=2.0)
