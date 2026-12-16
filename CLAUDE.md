@@ -403,8 +403,12 @@ First": groups = twig ends (UI: Twig Density / End Depth), twigs grown
 first, `Leaves per Twig` cards along each from `Start` to the tip, golden-
 angle spiral, `Angle` off the twig, blade in the twig/side plane facing up,
 pivot at base; then guides). `Spread` (`leaf_spread`): TWIGS, VIRTUAL
-(+ `Virtual per Twig` invisible twigs off each twig, `_virtual_twigs`,
-never in the wood), FAN (only virtual twigs fanning from each tip),
+(+ `Virtual per Twig` invisible side shoots off each twig,
+`_virtual_twigs`, never in the wood: stratified from Start to the tip, each
+a golden angle further around the twig, leaving at ~`Angle` (0.8-1.15 ×,
+default 60°), shorter towards the tip, bending up/forward — the artist
+wanted them to fill the space AROUND the twig like Scatter, not run along
+it), FAN (only virtual twigs fanning from each tip),
 SCATTER (positions pushed up to `Radius`). `Leaves on Branches` adds the
 outermost skeleton branches (`_outer_branch_paths`, `Levels` 1-3: no
 children, + parents …) as extra holders split into twig-length pieces

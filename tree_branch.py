@@ -834,7 +834,8 @@ class ARANTOOLS_TreeBranch_Props(bpy.types.PropertyGroup):
         "twigs",
         items=(('TWIGS', "On Twigs", "Along the real twigs"),
                ('VIRTUAL', "Virtual Twigs", "Along the twigs and extra "
-                "invisible twigs that branch off them (not in the wood)"),
+                "invisible side shoots spiralling out around them (not in "
+                "the wood)"),
                ('FAN', "Fan from Tips", "On invisible twigs fanning out "
                 "of each twig's tip"),
                ('SCATTER', "Scatter", "Along the twigs, then pushed a "
@@ -848,8 +849,9 @@ class ARANTOOLS_TreeBranch_Props(bpy.types.PropertyGroup):
         "its real twig", default=0.5, min=0.02, soft_max=1.5,
         subtype='FACTOR')
     leaf_virtual_angle: bpy.props.FloatProperty(
-        name="Angle", description="How far virtual twigs turn away from "
-        "their twig", default=0.8, min=0.0, max=3.1416, subtype='ANGLE')
+        name="Angle", description="How far virtual twigs lean away from "
+        "their twig: 0 = along it, 90° = straight out to the side",
+        default=1.05, min=0.0, max=3.1416, subtype='ANGLE')
     leaf_spread_radius: bpy.props.FloatProperty(
         name="Radius", description="How far leaves are pushed (for a 10 m "
         "tree)", default=0.3, min=0.0, soft_max=3.0, unit='LENGTH')

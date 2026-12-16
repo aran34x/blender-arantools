@@ -168,7 +168,7 @@ class LeafSettings:
         "spread_mode": ("leaf_spread", 'TWIGS'),
         "virt_count": ("leaf_virtual_count", 3),
         "virt_length": ("leaf_virtual_length", 0.5),
-        "virt_angle": ("leaf_virtual_angle", 0.8),
+        "virt_angle": ("leaf_virtual_angle", 1.05),
         "spread_radius": ("leaf_spread_radius", 0.3),
         "normal_noise": ("leaf_normal_noise", 0.0),
         "normal_noise_scale": ("leaf_normal_noise_scale", 1.0),
@@ -1085,41 +1085,68 @@ def _noise_vec(pts, scale, seed):
 
 
 def _virtual_twigs(cfg, rng, holders, fan=False):
-    """Invisible twigs for the leaves only (never in the wood). VIRTUAL:
-    Count per holder, from random points along it (Start → tip); FAN: all
-    from its tip, spread in a cone. Each leaves its holder at up to Angle,
+    """Invisible twigs for the leaves only (never in the wood).
+    VIRTUAL: Count per holder, like side shoots: evenly spaced from Start
+    to the tip, each turned a golden angle further AROUND the holder (so
+    they fill the space around it, not just its length), leaving it at
+    about Angle, shorter towards the tip and bending gently up and
+    forward. FAN: all from the tip, spread in a cone of up to Angle.
     Length × the holder's length."""
     from mathutils import Vector
     ns = len(holders[0]["path"])
     per = max(1, int(cfg.virt_count))
     ang = float(cfg.virt_angle)
+    vlen = max(0.02, cfg.virt_length)
+    kk = np.arange(ns) / (ns - 1)
+    lift = np.array((0.0, 0.0, 0.35))
     out = []
     for tw in holders:
         P = np.array([tuple(p) for p, _r, _t in tw["path"]], dtype=float)
-        seg = np.linalg.norm(np.diff(P, axis=0), axis=1)
-        L = float(seg.sum())
+        L = float(np.linalg.norm(np.diff(P, axis=0), axis=1).sum())
         if L < 1e-6:
             continue
         r_tip = float(tw["path"][-1][1])
         r_mid = float(tw["path"][len(P) // 2][1])
-        for _j in range(per):
-            u = 1.0 if fan else rng.uniform(
-                max(0.0, min(0.95, tw.get("start", cfg.twig_start))), 1.0)
-            x = u * (ns - 1)
-            i0 = min(int(x), ns - 2)
-            f = x - i0
-            q = P[i0] + (P[i0 + 1] - P[i0]) * f
-            t = _norm((P[i0 + 1] - P[i0])[None])[0]
-            side = _norm(np.cross(t, rng.normal(size=3))[None])[0]
-            a = rng.uniform(0.3, 1.0) * ang
-            d = t * math.cos(a) + side * math.sin(a)
-            ln = L * max(0.02, cfg.virt_length) * rng.uniform(0.7, 1.0)
-            r0 = max(r_tip, r_mid * 0.5)
-            path = [(Vector(tuple(q + d * ln * k / (ns - 1))),
-                     r0 * (1 - k / (ns - 1)), k / (ns - 1))
-                    for k in range(ns)]
-            out.append({"path": path, "leaf": True, "start": 0.0,
-                        "virtual": True})
+        r0 = max(r_tip, r_mid * 0.5)
+        if fan:
+            u = np.ones(per)
+            phi = rng.uniform(0.0, 2 * math.pi, per)
+            a = rng.uniform(0.3, 1.0, per) * ang
+            ln = L * vlen * rng.uniform(0.7, 1.0, per)
+        else:
+            s0 = max(0.0, min(0.95, tw.get("start", cfg.twig_start)))
+            j = np.arange(per)
+            w = (j + 0.5 + rng.uniform(-0.35, 0.35, per)) / per
+            u = s0 + (1 - s0) * w
+            phi = (rng.uniform(0.0, 2 * math.pi) + j * 2.39996
+                   + rng.uniform(-0.4, 0.4, per))
+            a = np.minimum(ang * rng.uniform(0.8, 1.15, per), math.pi)
+            ln = L * vlen * (1 - 0.5 * w) * rng.uniform(0.8, 1.0, per)
+        x = u * (ns - 1)
+        i0 = np.minimum(x.astype(np.int64), ns - 2)
+        ab = P[i0 + 1] - P[i0]
+        q = P[i0] + ab * (x - i0)[:, None]
+        t = _norm(ab)
+        F = _frames(t)
+        side = (F[:, :, 0] * np.cos(phi)[:, None]
+                + F[:, :, 1] * np.sin(phi)[:, None])
+        d = t * np.cos(a)[:, None] + side * np.sin(a)[:, None]
+        if fan:
+            pts = q[:, None, :] + d[:, None, :] * (
+                ln[:, None, None] * kk[None, :, None])
+        else:
+            # Starts at the angle, then bends towards the light and the
+            # holder's own direction, like a real side shoot.
+            dirs = _norm(d[:, None, :] + (lift[None, None, :] + t[:, None, :]
+                                          * 0.15) * kk[None, :, None])
+            pts = np.empty((per, ns, 3))
+            pts[:, 0] = q
+            pts[:, 1:] = q[:, None, :] + np.cumsum(
+                dirs[:, :-1] * (ln / (ns - 1))[:, None, None], axis=1)
+        for i in range(per):
+            out.append({"path": [(Vector(pts[i, k]), r0 * (1 - kk[k]),
+                                  float(kk[k])) for k in range(ns)],
+                        "leaf": True, "start": 0.0, "virtual": True})
     return out
 
 
