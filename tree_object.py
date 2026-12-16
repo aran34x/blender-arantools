@@ -39,6 +39,7 @@ from . import tree_wood_gen as _gen
 from . import tree_leaves_gen as _lg
 from . import tree_sculpt as _sculpt
 from . import tree_normals_gen as _ngen
+from . import tree_settings as _ts
 
 active_obj = _tb.active_obj
 
@@ -478,6 +479,8 @@ def rebuild_tree(tree, props, preview=False, sig=None):
     with the SAME signature reuses it: the full build that follows a
     preview only has to do the union. Without sig (Make Tree, Recalculate,
     LODs) everything is always computed afresh."""
+    # The scene settings are one tree's at a time: make them this one's.
+    _ts.sync(props.id_data, tree)
     tmp = None
     src = tree
     if tree.mode == 'EDIT':
@@ -597,6 +600,60 @@ def tree_collection(tree):
     c = tree.get(TREE_COLL_KEY)
     return c if isinstance(c, bpy.types.Collection) and \
         bpy.data.collections.get(c.name) == c else None
+
+
+def _layer_collection(view_layer, coll):
+    """The view layer's entry for `coll` (None when it isn't in it)."""
+    stack = [view_layer.layer_collection]
+    while stack:
+        lc = stack.pop()
+        if lc.collection == coll:
+            return lc
+        stack.extend(lc.children)
+    return None
+
+
+def tree_hidden(context, tree):
+    """The whole tree is hidden: its collection's eye is off (or the
+    collection is excluded). Read from the view layer, nothing stored."""
+    coll = tree_collection(tree)
+    lc = _layer_collection(context.view_layer, coll) if coll else None
+    if lc is None:
+        return False
+    return lc.hide_viewport or lc.exclude or coll.hide_viewport
+
+
+def set_tree_hidden(context, tree, hide):
+    """Hide / show the whole tree through its collection, so every part
+    keeps its own eye state for when the tree is shown again. Returns a
+    warning text or None."""
+    coll = tree_collection(tree)
+    if coll is None:
+        try:
+            coll = ensure_tree_collection(tree, context.scene)
+        except Exception as e:
+            return f"Couldn't group '{tree.name}' in a collection: {e}"
+    lc = _layer_collection(context.view_layer, coll)
+    if lc is None:
+        return f"'{tree.name}' isn't in this view layer"
+    if hide:
+        parts = set(tree_parts(tree)) | set(coll.all_objects)
+        vl = context.view_layer
+        for o in parts:
+            try:
+                o.select_set(False)
+            except RuntimeError:
+                pass
+        if vl.objects.active in parts:
+            vl.objects.active = None     # the panel stays on the tree list
+        lc.hide_viewport = True
+    else:
+        if lc.exclude:
+            lc.exclude = False
+            lc = _layer_collection(context.view_layer, coll) or lc
+        lc.hide_viewport = False
+        coll.hide_viewport = False
+    return None
 
 
 def ensure_tree_collection(tree, scene=None):
@@ -1112,6 +1169,7 @@ def rebuild_leaves_only(tree, props, sig=None):
     sig: the watcher's signature; when its wood part is the one the twigs
     of the last build were grown for, those twigs are reused instead of
     grown again (most of the time of a card change on a twiggy tree)."""
+    _ts.sync(props.id_data, tree)
     vol = volume_of(tree)
     if vol is None:
         return False
@@ -1297,7 +1355,11 @@ def _watch():
                             area.tag_redraw()
         tree = tree_of(active)
         if tree is None:
+            _ts.release_missing(ctx.scene)
             return 0.25
+        # Each tree has its own settings: the panel shows this tree's.
+        if _ts.sync(ctx.scene, tree):
+            _redraw(ctx)
         if sync_wood_visibility(tree):
             # A leftover view may have been removed while it was active.
             active = view_layer.objects.active
@@ -1554,6 +1616,9 @@ Object Mode)"""
             bpy.ops.object.mode_set(mode='OBJECT')
         tree = tree_of(active)
         if tree is None:
+            # A new tree starts from the default settings (the values on
+            # screen stay with the tree they belong to).
+            _ts.begin_new(context.scene)
             if (active is not None and active.type == 'MESH'
                     and _can_fill_in_place(active)):
                 _fill_starter_trunk(active.data, props)
@@ -1564,6 +1629,7 @@ Object Mode)"""
             else:
                 tree = _new_starter_skeleton(context, props)
                 was_edit = False     # the new tree stays in Object Mode
+            _ts.claim(context.scene, tree)
         try:
             return self._run(tree, props)
         finally:
@@ -1703,12 +1769,39 @@ class ARANTOOLS_OT_TreePick(Operator):
             return {'CANCELLED'}
         if context.mode != 'OBJECT':
             bpy.ops.object.mode_set(mode='OBJECT')
+        if tree_hidden(context, tree):
+            set_tree_hidden(context, tree, False)
         sync_wood_visibility(tree)
         keep_selection(context, tree, prefer=tree)
         try:
             ensure_tree_collection(tree, context.scene)
         except Exception as e:
             print("arantools tree: collection skipped:", e)
+        return {'FINISHED'}
+
+
+class ARANTOOLS_OT_TreeToggleTree(Operator):
+    """Hide or show this whole tree (every part of it, LODs included)"""
+    bl_idname = "arantools.tree_toggle_tree"
+    bl_label = "Hide / Show Tree"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    tree_name: bpy.props.StringProperty()
+
+    def execute(self, context):
+        tree = bpy.data.objects.get(self.tree_name)
+        if not is_tree(tree):
+            self.report({'WARNING'}, "That tree is gone")
+            return {'CANCELLED'}
+        hide = not tree_hidden(context, tree)
+        if hide and context.mode != 'OBJECT':
+            active = active_obj(context)
+            if tree_of(active) == tree:
+                bpy.ops.object.mode_set(mode='OBJECT')
+        msg = set_tree_hidden(context, tree, hide)
+        if msg:
+            self.report({'WARNING'}, msg)
+            return {'CANCELLED'}
         return {'FINISHED'}
 
 
@@ -2723,7 +2816,8 @@ def _draw_leaves_box(layout, tree, props):
 
 def _draw_tree_list(layout, context):
     """Trees in the scene: a name field (renames the tree, its parts and
-    its collection) and a button that selects it."""
+    its collection), an eye that hides / shows the whole tree and a
+    button that selects it."""
     trees = [o for o in context.scene.objects if is_tree(o)]
     box = layout.box()
     box.label(text=f"Trees ({len(trees)})", icon='OUTLINER_OB_CURVES')
@@ -2735,6 +2829,9 @@ def _draw_tree_list(layout, context):
         row = col.row(align=True)
         row.prop(t, "name", text="", icon='OUTLINER_COLLECTION'
                  if tree_collection(t) is not None else 'OBJECT_DATA')
+        row.operator("arantools.tree_toggle_tree", text="",
+                     icon='HIDE_ON' if tree_hidden(context, t)
+                     else 'HIDE_OFF').tree_name = t.name
         row.operator("arantools.tree_pick", text="",
                      icon='RESTRICT_SELECT_OFF').tree_name = t.name
 
@@ -3499,6 +3596,7 @@ classes = [
     ARANTOOLS_OT_TreeMakeNormalsMesh,
     ARANTOOLS_OT_TreeTogglePart,
     ARANTOOLS_OT_TreePick,
+    ARANTOOLS_OT_TreeToggleTree,
     ARANTOOLS_OT_TreeRemove,
     ARANTOOLS_OT_TreeRebuildAllGroups,
     ARANTOOLS_OT_TreeSetRootHere,
@@ -3508,6 +3606,7 @@ classes = [
 def register():
     for cls in classes:
         bpy.utils.register_class(cls)
+    _ts.register()
     bpy.types.WindowManager.arantools_knob_size = bpy.props.FloatProperty(
         name="Knob Radius", description="Radius of the selected knob(s) "
         "at their widest, in scene units. Shows the automatic size until "
@@ -3592,5 +3691,6 @@ def unregister():
                  "arantools_mat_leaves"):
         delattr(bpy.types.Object, attr)
     del bpy.types.Object.arantools_tree_leaves
+    _ts.unregister()
     for cls in reversed(classes):
         bpy.utils.unregister_class(cls)
