@@ -351,9 +351,13 @@ rebuilds. Steps in `plan()`:
    `tree_wood_gen.root_branch_ids`: starts / mostly lies / ends at or
    below the trunk base, or leaves the trunk's first vertex rising less
    than ~20°, plus everything growing from one; Leaves on Branches uses
-   the same set). `Spread Along Branch` (`leaf_twig_spread`, default 0.6,
-   `_slide_back`) then slides each start back down its branch by a
-   random share of the branch below it (≤ 1.5 × Spread × twig length):
+   the same set). The Attach range is EXACT (`_attach_range` clips each
+   segment to the part whose radius is in range; a whole segment used to
+   count, so long tapering edges let twigs start on thick wood).
+   `Spread Along Branch` (`leaf_twig_spread`, default 0.6,
+   `_slide_back`) then slides each start back down its branch by
+   random(0..1) × min(Spread × twig length, what the allowed part has
+   left):
    the nearest point alone put most twigs on a few spots (segment end
    vertices, the end of the thick-enough part). 0 = old behaviour.
    Planned BEFORE the cards (and after the guides, which

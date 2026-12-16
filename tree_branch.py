@@ -1011,17 +1011,21 @@ class ARANTOOLS_TreeBranch_Props(bpy.types.PropertyGroup):
         "the leaf volume)", default=0.5, min=0.05, max=0.95,
         subtype='FACTOR')
     leaf_twig_spread: bpy.props.FloatProperty(
-        name="Spread Along Branch", description="Slide each twig's start "
-        "back down its branch by up to this share of the twig's length, "
-        "so twigs spread along the branch instead of all leaving from "
-        "the nearest point", default=0.6, min=0.0, soft_max=2.0,
+        name="Spread Along Branch", description="0 = every twig "
+        "starts at the closest point. Higher: each start slides down its "
+        "branch, toward the trunk, by a random amount up to this × the "
+        "twig's length (never out of the Attach range), so twigs spread "
+        "along the branch", default=0.6, min=0.0, soft_max=2.0,
         subtype='FACTOR')
     leaf_attach_min: bpy.props.FloatProperty(
-        name="Attach Min", description="Twigs only start on branch parts "
-        "at least this thick (fraction of the trunk radius)",
+        name="Attach Min", description="Twigs only start where the "
+        "wood is at least this thick (× trunk radius). Raise it to keep "
+        "twigs off the thin branch ends",
         default=0.15, min=0.0, max=1.0, subtype='FACTOR')
     leaf_attach_max: bpy.props.FloatProperty(
-        name="Attach Max", description="…and at most this thick",
+        name="Attach Max", description="Twigs only start where the "
+        "wood is at most this thick (× trunk radius). Lower it to keep "
+        "twigs off the trunk and the thick limbs",
         default=0.8, min=0.0, max=1.0, subtype='FACTOR')
     preserve_radius: bpy.props.BoolProperty(
         name="Preserve Manual Radius",

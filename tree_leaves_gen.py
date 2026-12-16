@@ -1235,14 +1235,39 @@ def _volume_islands(vol):
     return isl[comp]
 
 
+def _attach_range(segs, lo, hi):
+    """The PARTS of the skeleton segments whose radius is in [lo, hi]
+    (the radius runs linearly along a segment). A whole segment used to
+    count as soon as any of it was in range, so on a long tapering edge
+    twigs started on wood far thicker than Attach Max / thinner than
+    Attach Min."""
+    eps = 1e-6 * max(abs(hi), 1e-9)
+    lo, hi = lo - eps, hi + eps
+    out = []
+    for s in segs:
+        ra, rb = float(s[4]), float(s[5])
+        if lo <= ra <= hi and lo <= rb <= hi:
+            out.append(s)
+            continue
+        if abs(rb - ra) < 1e-12:
+            continue
+        t0, t1 = sorted(((lo - ra) / (rb - ra), (hi - ra) / (rb - ra)))
+        t0, t1 = max(0.0, t0), min(1.0, t1)
+        if t1 - t0 <= 1e-6:
+            continue
+        a, d = s[2], s[3] - s[2]
+        out.append((s[0], s[1], a + d * t0, a + d * t1,
+                    ra + (rb - ra) * t0, ra + (rb - ra) * t1))
+    return out
+
+
 def _plan_twigs(cfg, unit, segs, trunk_r, centers, trng, gsegs=None,
                 islands=None):
     """Twigs from the branches to `centers`. Levels > 1: a twig forks on
     its way (`_fork_twigs`); only the last level carries leaves
     (tw["leaf"]). islands: the volume island of every centre."""
-    lo, hi = cfg.attach_min * trunk_r, cfg.attach_max * trunk_r
-    allowed = [s for s in segs
-               if max(s[4], s[5]) >= lo and min(s[4], s[5]) <= hi] or segs
+    allowed = _attach_range(segs, cfg.attach_min * trunk_r,
+                            cfg.attach_max * trunk_r) or segs
     levels = max(1, min(4, int(getattr(cfg, "twig_levels", 1))))
     if levels <= 1 or len(centers) < 2:
         twigs = _grow_twigs(cfg, unit, allowed, centers, trng, gsegs)
@@ -1374,12 +1399,13 @@ def _nearest_seg(allowed, centers, only=None):
     return best_i, best_f
 
 
-def _slide_back(allowed, A, B, best_i, best_f, reach, frac):
+def _slide_back(allowed, A, B, best_i, best_f, reach, u):
     """Move each attach point back down its branch, toward the base, by
-    a random share (`frac`) of what the branch has below it, at most
-    `reach` (m), staying on the allowed segments of that branch. The nearest
-    point alone sent most twigs to the same few spots: where the allowed
-    (thick enough) part of a branch ends, or a segment's end vertex."""
+    a random share (`u`, 0-1) of `reach` (m) — never further than the
+    allowed part of that branch goes (then by a share of that instead,
+    so starts don't pile up at its end). The nearest point alone sent
+    most twigs to the same few spots: where the allowed (thick enough)
+    part of a branch ends, or a segment's end vertex."""
     seg_len = np.sqrt(np.sum((B - A) ** 2, axis=1))
     m = len(allowed)
     # Runs = consecutive segments of one branch that touch end to start.
@@ -1393,9 +1419,7 @@ def _slide_back(allowed, A, B, best_i, best_f, reach, frac):
     run_id = np.cumsum(new_run) - 1
     run_start = G[new_run][run_id]
     here = G[best_i] + best_f * seg_len[best_i]
-    # Never more than the branch has left below: clamping at its start
-    # would only pile the twigs up there instead.
-    pos = here - np.minimum(reach, (here - run_start[best_i]) * frac)
+    pos = here - u * np.minimum(reach, here - run_start[best_i])
     pos = np.maximum(pos, run_start[best_i])
     j = np.searchsorted(G, pos, side='right') - 1
     j = np.clip(j, 0, m - 1)
@@ -1442,9 +1466,9 @@ def _grow_twigs(cfg, unit, allowed, centers, trng, gsegs=None, r_scale=1.0,
         # Drawn only with Spread on, so Spread 0 keeps the old twigs.
         u = trng.random(n)
         q0 = A[best_i] + AB[best_i] * best_f[:, None]
-        reach = np.sqrt(np.sum((centers - q0) ** 2, axis=1)) * 1.5 * spread
+        reach = np.sqrt(np.sum((centers - q0) ** 2, axis=1)) * spread
         best_i, best_f = _slide_back(allowed, A, B, best_i, best_f, reach,
-                                     np.minimum(1.0, spread) * u)
+                                     u)
     twigs = []
     twig_r = cfg.twig_radius * unit * r_scale
     wiggle = cfg.twig_wiggle * unit * min(1.0, r_scale)
