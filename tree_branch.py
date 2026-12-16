@@ -922,6 +922,11 @@ class ARANTOOLS_TreeBranch_Props(bpy.types.PropertyGroup):
         "surface", default=30.0, min=0.0, soft_max=100.0)
     leaf_card_scale: bpy.props.FloatProperty(name="Scale", default=0.9, min=0.01,
                                      soft_max=10.0)
+    leaf_card_scale_top: bpy.props.FloatProperty(
+        name="Size at Top", description="Leaf size at the top of the tree, "
+        "as a multiple of Scale, fading in from the bottom. 0.5 = leaves "
+        "at the top are half as big. 1 = the same everywhere",
+        default=1.0, min=0.0, soft_max=2.0)
     leaf_card_scale_min: bpy.props.FloatProperty(name="Scale Min", default=1.012,
                                          min=0.0, soft_max=3.0)
     leaf_card_scale_max: bpy.props.FloatProperty(name="Scale Max", default=1.0,
@@ -976,6 +981,11 @@ class ARANTOOLS_TreeBranch_Props(bpy.types.PropertyGroup):
         name="Droop", description="Let the tip hang down (gravity), as a "
         "share of the twig length", default=0.0, soft_min=-0.5,
         soft_max=1.0)
+    leaf_twig_droop_top: bpy.props.FloatProperty(
+        name="Droop at Top", description="Added to Droop at the top of the "
+        "tree, fading in from the bottom. Negative with a positive Droop = "
+        "twigs hang low down and rise near the top (a pine). 0 = the same "
+        "everywhere", default=0.0, soft_min=-1.0, soft_max=1.0)
     leaf_twig_out: bpy.props.FloatProperty(
         name="Out from Branch", description="Leave the parent branch "
         "sideways first, then turn toward the target", default=0.0,
@@ -988,6 +998,11 @@ class ARANTOOLS_TreeBranch_Props(bpy.types.PropertyGroup):
         "(negative = against it)", default=0.0, soft_min=-1.0, soft_max=1.0)
     leaf_twig_dir_up: bpy.props.FloatProperty(
         name="Up", description="Twigs bend upward (negative = down)",
+        default=0.0, soft_min=-1.0, soft_max=1.0)
+    leaf_twig_dir_up_top: bpy.props.FloatProperty(
+        name="Up at Top", description="Added to Up at the top of the tree, "
+        "fading in from the bottom: twigs near the top bend up more (or "
+        "less, negative) than the low ones. 0 = the same everywhere",
         default=0.0, soft_min=-1.0, soft_max=1.0)
     leaf_twig_dir_point: bpy.props.FloatProperty(
         name="Toward Point", description="Twigs bend toward the Direction "
@@ -1023,6 +1038,53 @@ class ARANTOOLS_TreeBranch_Props(bpy.types.PropertyGroup):
     leaf_attach_max: bpy.props.FloatProperty(
         name="Attach Max", description="…and at most this thick",
         default=0.8, min=0.0, max=1.0, subtype='FACTOR')
+    # ── Branch Tiers (tree_tiers.py: rings of branches up the trunk) ──
+    ui_tiers: bpy.props.BoolProperty(
+        name="Branch Tiers", description="Show or hide these settings",
+        default=False)
+    tier_count: bpy.props.IntProperty(
+        name="Tiers", description="Rings of branches up the trunk",
+        default=8, min=1, soft_max=30)
+    tier_branches: bpy.props.IntProperty(
+        name="Branches per Tier", description="Branches in every ring",
+        default=5, min=1, soft_max=12)
+    tier_from: bpy.props.FloatProperty(
+        name="From", description="Where the lowest tier sits on the trunk "
+        "(0 = the base, 1 = the top)", default=0.2, min=0.0, max=1.0,
+        subtype='FACTOR')
+    tier_to: bpy.props.FloatProperty(
+        name="To", description="Where the highest tier sits on the trunk",
+        default=0.95, min=0.0, max=1.0, subtype='FACTOR')
+    tier_length: bpy.props.FloatProperty(
+        name="Length", description="Branch length of the lowest tier, as a "
+        "share of the trunk's length", default=0.3, min=0.0, soft_max=1.0)
+    tier_length_top: bpy.props.FloatProperty(
+        name="Length at Top", description="Branch length of the highest "
+        "tier, as a share of the trunk's length. Short = a pointed cone",
+        default=0.04, min=0.0, soft_max=1.0)
+    tier_angle: bpy.props.FloatProperty(
+        name="Angle", description="How the lowest tier leaves the trunk: "
+        "0 = level, negative = hanging, positive = rising",
+        default=math.radians(-10.0), soft_min=-math.pi / 2,
+        soft_max=math.pi / 2, subtype='ANGLE')
+    tier_angle_top: bpy.props.FloatProperty(
+        name="Angle at Top", description="The same for the highest tier",
+        default=math.radians(35.0), soft_min=-math.pi / 2,
+        soft_max=math.pi / 2, subtype='ANGLE')
+    tier_curve: bpy.props.FloatProperty(
+        name="Tip Curve", description="How much every branch turns up "
+        "toward its tip (negative = droops)", default=math.radians(20.0),
+        soft_min=-math.pi / 2, soft_max=math.pi / 2, subtype='ANGLE')
+    tier_shoots: bpy.props.IntProperty(
+        name="Side Shoots", description="Side branches on every tier "
+        "branch, alternating left and right (flat boughs). 0 = none",
+        default=2, min=0, soft_max=6)
+    tier_random: bpy.props.FloatProperty(
+        name="Random", description="Irregular spacing, turn, length and "
+        "angle. 0 = perfectly regular", default=0.3, min=0.0, max=1.0,
+        subtype='FACTOR')
+    tier_seed: bpy.props.IntProperty(
+        name="Seed", description="Variation of Random", default=0, min=0)
     preserve_radius: bpy.props.BoolProperty(
         name="Preserve Manual Radius",
         description="Keep existing per-vertex radius values from a previous "
@@ -1210,6 +1272,35 @@ until a new root is designated."""
         return {'FINISHED'}
 
 
+def _branch_ts(bm, verts, flag):
+    """branch_t per vertex of a branch that holds inserted tier junction
+    vertices (flag 2), or None when it holds none. The other vertices
+    keep exactly the t they have without the junctions (by index among
+    themselves); a junction gets the t of its place between its two
+    neighbours, by distance."""
+    hand = [i for i, vi in enumerate(verts) if flag[vi] != 2]
+    if len(hand) == len(verts) or len(hand) < 2:
+        return None
+    ts = [0.0] * len(verts)
+    for j, i in enumerate(hand):
+        ts[i] = j / (len(hand) - 1)
+    for i in range(hand[0]):
+        ts[i] = 0.0
+    for i in range(hand[-1] + 1, len(verts)):
+        ts[i] = 1.0
+    for a, b in zip(hand, hand[1:]):
+        if b - a < 2:
+            continue
+        d = [0.0]
+        for i in range(a, b):
+            d.append(d[-1] + (bm.verts[verts[i + 1]].co
+                              - bm.verts[verts[i]].co).length)
+        for k in range(1, b - a):
+            f = d[k] / d[-1] if d[-1] > 1e-12 else k / (b - a)
+            ts[a + k] = ts[a] + (ts[b] - ts[a]) * f
+    return ts
+
+
 def bake_skeleton(obj, props, root_index):
     """Analyze the skeleton on `obj` (must be in OBJECT mode) from
     vertex `root_index` and write every attribute in _ATTR_SPEC.
@@ -1273,6 +1364,18 @@ def bake_skeleton(obj, props, root_index):
         first_z = bm.verts[b["vert_indices"][0]].co.z
         b["category"] = 'ROOT' if first_z < root_z else 'BRANCH'
 
+    # Branch Tiers (tree_tiers.py) insert junction vertices into the trunk
+    # (POINT int tier_gen == 2). They must not shift the taper of the
+    # vertices the artist drew: see _branch_ts.
+    tier_flag = None
+    ta = obj.data.attributes.get("tier_gen")
+    if (ta is not None and ta.domain == 'POINT' and ta.data_type == 'INT'
+            and len(ta.data) == n_v):
+        tier_flag = [0] * n_v
+        ta.data.foreach_get("value", tier_flag)
+        if 2 not in tier_flag:
+            tier_flag = None
+
     # Pre-initialize the three taper curves for fast per-vertex lookup.
     taper_curves = _initialize_taper_curves()
     category_curve = {
@@ -1324,8 +1427,10 @@ def bake_skeleton(obj, props, root_index):
         else:
             pj_x = pj_y = pj_z = 0.0
 
+        ts = (None if tier_flag is None
+              else _branch_ts(bm, verts_in_branch, tier_flag))
         for i, vi in enumerate(verts_in_branch):
-            t = i / max(1, count - 1)
+            t = i / max(1, count - 1) if ts is None else ts[i]
             # Per-VERTEX curve selection: any vertex below root_z
             # uses the Root curve, regardless of which branch it sits
             # in. This handles a trunk whose base dips underground.

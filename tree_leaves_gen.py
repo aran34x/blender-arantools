@@ -114,6 +114,7 @@ class LeafSettings:
         "card_seed": ("leaf_card_seed", 89),
         "card_density": ("leaf_card_density", 30.0),
         "card_scale": ("leaf_card_scale", 0.9),
+        "card_scale_top": ("leaf_card_scale_top", 1.0),
         "card_scale_min": ("leaf_card_scale_min", 1.012),
         "card_scale_max": ("leaf_card_scale_max", 1.0),
         "card_depth_min": ("leaf_card_depth_min", -0.4),
@@ -156,10 +157,12 @@ class LeafSettings:
         "twig_len_rand": ("leaf_twig_length_random", 0.0),
         "twig_arc": ("leaf_twig_arc", 0.0),
         "twig_droop": ("leaf_twig_droop", 0.0),
+        "twig_droop_top": ("leaf_twig_droop_top", 0.0),
         "twig_out": ("leaf_twig_out", 0.0),
         "twig_waves": ("leaf_twig_waves", 1),
         "twig_dir_branch": ("leaf_twig_dir_branch", 0.0),
         "twig_dir_up": ("leaf_twig_dir_up", 0.0),
+        "twig_dir_up_top": ("leaf_twig_dir_up_top", 0.0),
         "twig_dir_point": ("leaf_twig_dir_point", 0.0),
         "twig_dir_curves": ("leaf_twig_dir_curves", 0.0),
         "twig_levels": ("leaf_twig_levels", 1),
@@ -182,6 +185,7 @@ class LeafSettings:
     def __init__(self, props, **over):
         self.target = None        # Toward Point target (tree space)
         self.branch_paths = None  # Leaves on Branches: [[(Vector, r)]]
+        self.z_range = None       # (lowest, highest Z) of the tree: By Height
         for attr, (prop, default) in self._MAP.items():
             setattr(self, attr, getattr(props, prop, default))
         for k, v in over.items():
@@ -193,6 +197,7 @@ SIGNATURE_PROPS = tuple(p for p, _d in LeafSettings._MAP.values())
 # wood). Used by the watcher to skip the wood when only these moved.
 CARD_ONLY_PROPS = (
     "leaf_style", "leaf_card_seed", "leaf_card_density", "leaf_card_scale",
+    "leaf_card_scale_top",
     "leaf_card_scale_min", "leaf_card_scale_max", "leaf_card_depth_min",
     "leaf_card_depth_max", "leaf_card_rot_random", "leaf_card_aspect",
     "leaf_face_up", "leaf_quads_per_card", "leaf_card_spread",
@@ -518,6 +523,28 @@ def _steer(R, g, w, axis):
     return np.stack((x, y, z), axis=2)
 
 
+def tree_z_range(vol, segs):
+    """(lowest, highest Z) of the volume + skeleton, tree space: what the
+    "at Top" settings (twig Droop / Up, leaf Size) measure height in."""
+    zs = [vol["co"][:, 2]] if vol is not None and len(vol["co"]) else []
+    if segs:
+        zs.append(np.array([s[2][2] for s in segs] + [s[3][2] for s in segs],
+                           dtype=float))
+    if not zs:
+        return None
+    z = np.concatenate(zs)
+    return float(z.min()), float(z.max())
+
+
+def _height(cfg, pos):
+    """0 at the bottom of the tree → 1 at its top, per position (N,)."""
+    zr = getattr(cfg, "z_range", None)
+    if zr is None or zr[1] - zr[0] < 1e-9:
+        return np.zeros(len(pos))
+    return np.clip((np.asarray(pos)[:, 2] - zr[0]) / (zr[1] - zr[0]),
+                   0.0, 1.0)
+
+
 def tree_size(vol, segs):
     """Largest side of the bounding box of the volume + skeleton (tree
     space)."""
@@ -567,6 +594,7 @@ def plan(tree, volume, segs, trunk_r, cfg, depsgraph, guides=None,
     size = tree_size(vol, segs)
     unit = size / REF_SIZE if cfg.fit else 1.0
     out["unit"], out["size"] = unit, size
+    cfg.z_range = tree_z_range(vol, segs)
     vtotal = float(vol["area"].sum())
 
     # ── 1: groups (clumps) ────────────────────────────────────────────
@@ -748,7 +776,13 @@ def _direction_mix(cfg, unit, pos, gsegs, segs, twig_t):
         if d is not None:
             acc += d * cfg.dir_branch
             tot += abs(cfg.dir_branch)
-    if cfg.dir_up != 0:
+    up_top = getattr(cfg, "dir_up_top", 0.0)
+    if up_top != 0:
+        # Up at Top: the Up weight changes with the height in the tree.
+        w_up = cfg.dir_up + up_top * _height(cfg, pos)
+        acc[:, 2] += w_up
+        tot += np.abs(w_up)
+    elif cfg.dir_up != 0:
         acc[:, 2] += cfg.dir_up
         tot += abs(cfg.dir_up)
     if cfg.dir_point != 0 and cfg.target is not None:
@@ -874,6 +908,10 @@ def _plan_cards(cfg, unit, vol, vtotal, clumps, gsegs=None, twigs=None,
             depth[inside] = 0.0       # already inside: no extra push
         pos = sample + nrm * depth[:, None]
         R = _frames(face) @ _rand_euler(crng, n, cfg.card_rot)
+    top = float(getattr(cfg, "card_scale_top", 1.0))
+    if top != 1.0:
+        # Size at Top: leaves shrink (or grow) toward the top of the tree.
+        s = s * np.maximum(0.0, 1.0 + (top - 1.0) * _height(cfg, pos))
     mix = _direction_mix(cfg, unit, pos, gsegs, segs, twig_t)
     if mix is not None:
         R = _steer(R, mix[0], mix[1], 2 if style == 'SPRAYS' else 1)
@@ -1188,13 +1226,15 @@ class _TwigDir:
     def __init__(self, cfg):
         self.dir_branch = cfg.twig_dir_branch
         self.dir_up = cfg.twig_dir_up
+        self.dir_up_top = getattr(cfg, "twig_dir_up_top", 0.0)
+        self.z_range = getattr(cfg, "z_range", None)
         self.dir_point = cfg.twig_dir_point
         self.guide_strength = cfg.twig_dir_curves
         self.guide_reach = cfg.guide_reach
         self.target = cfg.target
 
     def active(self, gsegs):
-        return bool(self.dir_branch or self.dir_up
+        return bool(self.dir_branch or self.dir_up or self.dir_up_top
                     or (self.dir_point and self.target is not None)
                     or (gsegs is not None and self.guide_strength > 0))
 
@@ -1541,8 +1581,14 @@ def _grow_twigs(cfg, unit, allowed, centers, trng, gsegs=None, r_scale=1.0,
         # would turn them into loops, so it is tied to their length.
         side = side * np.minimum(1.0, 0.2 * L_all / max(
             1e-9, 0.7 * wiggle))[:, None]
+    w_up = w_up[None, :]
+    droop_top = float(getattr(cfg, "twig_droop_top", 0.0))
+    if droop_top != 0.0:
+        # Droop at Top: added to Droop by the height of the twig's start.
+        w_up = w_up - (droop_top * _height(cfg, q_all))[:, None] \
+            * (t_a * t_a)[None, :]
     pts = (back + side[:, None, :] * w_side[None, :, None]
-           + up[None, None, :] * (L_all[:, None] * w_up[None, :])[:, :, None]
+           + up[None, None, :] * (L_all[:, None] * w_up)[:, :, None]
            + rad[:, None, :] * w_out[:, :, None])
     radii = r0_all[:, None] * np.array(
         [_taper(t) * (1 - tip) + tip if stem is None else 1.0 - 0.25 * t

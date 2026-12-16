@@ -39,6 +39,7 @@ from . import tree_wood_gen as _gen
 from . import tree_leaves_gen as _lg
 from . import tree_sculpt as _sculpt
 from . import tree_normals_gen as _ngen
+from . import tree_tiers as _tiers
 
 active_obj = _tb.active_obj
 
@@ -1314,6 +1315,9 @@ def _watch():
                 and active.mode != 'OBJECT'):
             return 0.25
         props = ctx.scene.arantools_tree_branch
+        # Branch Tiers sliders: redraw the generated branches first, the
+        # changed skeleton is then picked up like any edit.
+        _tiers.sync(tree, props)
         sig = _signature(tree, props)
         key = tree.session_uid
         skey = ("edit", key) if editing else key
@@ -2388,6 +2392,7 @@ def _leaf_cards(kb, props):
         col.prop(props, "leaf_card_density",
                  text="Sprays / 10 m²" if style == 'SPRAYS' else "Density")
     col.prop(props, "leaf_card_scale")
+    col.prop(props, "leaf_card_scale_top")
     col.prop(props, "leaf_card_aspect")
     if style == 'CROSSED' or (style == 'CLUMPS' and not twigs):
         col.prop(props, "leaf_quads_per_card")
@@ -2575,6 +2580,7 @@ def _twig_shape(tb, props):
     col.prop(props, "leaf_twig_out")
     col.prop(props, "leaf_twig_arc")
     col.prop(props, "leaf_twig_droop")
+    col.prop(props, "leaf_twig_droop_top")
     col = tb.column(align=True)
     col.prop(props, "leaf_twig_wiggle")
     col.prop(props, "leaf_twig_waves")
@@ -2587,6 +2593,7 @@ def _twig_direction(gb, tree, props):
     col = gb.column(align=True)
     col.prop(props, "leaf_twig_dir_branch")
     col.prop(props, "leaf_twig_dir_up")
+    col.prop(props, "leaf_twig_dir_up_top")
     r = col.row(align=True)
     r.prop(props, "leaf_twig_dir_point")
     r.prop(tree, "arantools_tree_leaf_target", text="")
@@ -2833,6 +2840,7 @@ def draw_tree_panel(layout, context):
         col.prop(props, "base_radius", text="Trunk Radius")
         col.prop(props, "branch_start")
         _skeleton_knobs(layout, tree)
+        _tiers.draw(layout, tree, props)
         _draw_taper(layout, props)
         _draw_advanced(layout, tree, props)
 
@@ -3362,6 +3370,7 @@ def _card_skeleton(layout, tree, props, context):
     col.prop(props, "preserve_radius")
     col.prop(props, "preserve_tilt")
     _skeleton_knobs(layout, tree)
+    _tiers.draw(layout, tree, props)
 
 
 def _card_taper(curve_name):
@@ -3508,6 +3517,7 @@ classes = [
 def register():
     for cls in classes:
         bpy.utils.register_class(cls)
+    _tiers.register()
     bpy.types.WindowManager.arantools_knob_size = bpy.props.FloatProperty(
         name="Knob Radius", description="Radius of the selected knob(s) "
         "at their widest, in scene units. Shows the automatic size until "
@@ -3579,6 +3589,7 @@ def register():
 
 
 def unregister():
+    _tiers.unregister()
     for name in ("arantools_knob_size", "arantools_knob_stub"):
         if hasattr(bpy.types.WindowManager, name):
             delattr(bpy.types.WindowManager, name)
