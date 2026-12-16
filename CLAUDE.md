@@ -58,6 +58,22 @@ root or the vertex nearest the object origin (`mesh["arantools_root_auto"]`),
 `bake_skeleton`, create/update the Wood, hook leaves, and remove the old
 Tubes / UV / Blend geonode modifiers from the skeleton (old setups).
 
+**Per-tree settings** (`tree_settings.py`): the panel still edits the
+scene groups (`scene.arantools_tree_branch`, `scene.arantools_tree_lod`)
+and the three shared taper curves, but those are the editing buffer of
+ONE tree, `scene.arantools_tree_settings_owner`. Every tree keeps all its
+settings as JSON in `tree["arantools_tree_settings"]` (props, taper curve
+points, LOD levels; not panel state: `tree_tab`, `ui_*`, `show_*`).
+`_ts.sync(scene, tree)` (watcher tick, top of `rebuild_tree` /
+`rebuild_leaves_only`) saves the buffer to its owner and loads `tree`'s
+snapshot when another tree is worked on, and keeps the owner's snapshot
+up to date otherwise. Make Tree on something that isn't a tree yet
+(New Tree included) calls `begin_new` (all defaults) then `claim`. Trees
+without a snapshot (older files) take the scene values the first time
+they are seen (`_adopt`). New settings need nothing: every property of
+the two groups is stored. Code that reads the settings for a tree other
+than the active one must call `_ts.sync` first.
+
 **Live updates**: persistent timer `tree_object._watch` (0.25 s, reference
 in `bpy.app.driver_namespace["arantools_tree_watch"]`) watches the active
 tree in Object Mode. It hashes skeleton coords/edges, root, taper-curve
@@ -526,6 +542,7 @@ properties (`mod["Socket_N"]` raises). They live at
 | [tree_leaves_gen.py](tree_leaves_gen.py) | Port of BS_LeafGenerator: hemisphere clumps on the leaf volume, crossed cards, smoothed normals, twigs to clump centres, debug views. |
 | [tree_normals_gen.py](tree_normals_gen.py) | Generated Normals Mesh: GN group (subdivide, scale islands, remesh, noise) on a mesh sharing the volume's data. |
 | [tree_sculpt.py](tree_sculpt.py) | Start Sculpt (voxel copy of the wood) and Bake Sculpt → normal map on UVMap4, preview wiring, stale check. |
+| [tree_settings.py](tree_settings.py) | Per-tree settings: snapshot on each skeleton, swapped into the scene groups when the worked-on tree changes; defaults for a new tree. |
 | [tree_lod.py](tree_lod.py) | LOD levels + Generate LODs (staggered on X/Y/Z, wood+leaves joined). |
 | [tree_branch.py](tree_branch.py) | Skeleton authoring + attribute stamping (`bake_skeleton`, Object Mode); the tree PropertyGroup (radius, Branch Start, wood settings), taper curves, root vertex. |
 | [tree_uv_geonode.py](tree_uv_geonode.py) | Leaves UV geonode (used) and the old wood UV geonode (old files only). |

@@ -39,6 +39,7 @@ from . import tree_wood_gen as _gen
 from . import tree_leaves_gen as _lg
 from . import tree_sculpt as _sculpt
 from . import tree_normals_gen as _ngen
+from . import tree_settings as _ts
 
 active_obj = _tb.active_obj
 
@@ -485,6 +486,8 @@ def rebuild_tree(tree, props, preview=False, sig=None):
     with the SAME signature reuses it: the full build that follows a
     preview only has to do the union. Without sig (Make Tree, Recalculate,
     LODs) everything is always computed afresh."""
+    # The scene settings are one tree's at a time: make them this one's.
+    _ts.sync(props.id_data, tree)
     tmp = None
     src = tree
     if tree.mode == 'EDIT':
@@ -1119,6 +1122,7 @@ def rebuild_leaves_only(tree, props, sig=None):
     sig: the watcher's signature; when its wood part is the one the twigs
     of the last build were grown for, those twigs are reused instead of
     grown again (most of the time of a card change on a twiggy tree)."""
+    _ts.sync(props.id_data, tree)
     vol = volume_of(tree)
     if vol is None:
         return False
@@ -1304,7 +1308,11 @@ def _watch():
                             area.tag_redraw()
         tree = tree_of(active)
         if tree is None:
+            _ts.release_missing(ctx.scene)
             return 0.25
+        # Each tree has its own settings: the panel shows this tree's.
+        if _ts.sync(ctx.scene, tree):
+            _redraw(ctx)
         if sync_wood_visibility(tree):
             # A leftover view may have been removed while it was active.
             active = view_layer.objects.active
@@ -1561,6 +1569,9 @@ Object Mode)"""
             bpy.ops.object.mode_set(mode='OBJECT')
         tree = tree_of(active)
         if tree is None:
+            # A new tree starts from the default settings (the values on
+            # screen stay with the tree they belong to).
+            _ts.begin_new(context.scene)
             if (active is not None and active.type == 'MESH'
                     and _can_fill_in_place(active)):
                 _fill_starter_trunk(active.data, props)
@@ -1571,6 +1582,7 @@ Object Mode)"""
             else:
                 tree = _new_starter_skeleton(context, props)
                 was_edit = False     # the new tree stays in Object Mode
+            _ts.claim(context.scene, tree)
         try:
             return self._run(tree, props)
         finally:
@@ -3515,6 +3527,7 @@ classes = [
 def register():
     for cls in classes:
         bpy.utils.register_class(cls)
+    _ts.register()
     bpy.types.WindowManager.arantools_knob_size = bpy.props.FloatProperty(
         name="Knob Radius", description="Radius of the selected knob(s) "
         "at their widest, in scene units. Shows the automatic size until "
@@ -3599,5 +3612,6 @@ def unregister():
                  "arantools_mat_leaves"):
         delattr(bpy.types.Object, attr)
     del bpy.types.Object.arantools_tree_leaves
+    _ts.unregister()
     for cls in reversed(classes):
         bpy.utils.unregister_class(cls)
