@@ -457,6 +457,32 @@ flag so the artist's choice wins).
 Cards carry FACE `card_id` (a crossed card / a
 spray is one id; LOD Remove groups by it) and POINT `Leaf`.
 
+**Card Shapes & UVs** (`tree_leaf_cards.py`, Leaves tab block; he asked
+to edit the card's base UVs and define areas + direction "like the
+feather tool"): `tree.arantools_tree_leaf_cards` = a COLLECTION
+(`<Tree>_LeafCards`, `coll["arantools_cards_of"]` = tree, nested in the
+tree collection), every mesh object in it is one card, the same model as
+the feather tool's Feather Cards Collection. The card's UVs = its area
+of the leaf texture (edited in the UV Editor), its mesh = the shape (any
+topology), its origin = where it attaches, `obj.arantools_card_axis`
+(±X/±Y/±Z) = base → tip, `obj.arantools_card_weight` = pick chance.
+**New Card** makes an upright quad (tip +Z) next to the tree with the
+Leaves material, optionally a Columns × Rows atlas grid; **Turn UV**
+rotates the texture a quarter inside the card's UV bounding box. A
+viewport arrow shows base → tip (`WindowManager.arantools_card_arrows`,
+POST_VIEW handler `arantools_leaf_card_overlay`). Generator:
+`card_templates` puts every mesh in card space (+Y tip, +Z = thinnest
+other axis, all divided by the longest card so Card Scale still sets the
+size and cards keep their relative sizes), `_pick_templates` picks one
+per QUAD (own rng: other randomness is untouched), arrays are padded to
+the largest vertex count and `card_topology` drops the padding when
+writing. No cards = the built-in quad, bit-identical; one New Card =
+the same leaves as the built-in quad at Aspect 1. `Card Aspect` is
+ignored with card shapes. `tree_of` resolves a card to its tree; the
+watcher's card signature includes `_lc.signature` and it flushes a card
+in Edit Mode (`update_from_editmode`), so UV / mesh edits update the
+leaves live.
+
 **Speed**: settings in `CARD_ONLY_PROPS` don't touch the wood; the
 watcher's signature is (wood part, card part) and a card-only change only
 rewrites the leaves (`rebuild_leaves_only`). The wood's
@@ -541,6 +567,7 @@ properties (`mod["Socket_N"]` raises). They live at
 | [tree_leaves_gen.py](tree_leaves_gen.py) | Port of BS_LeafGenerator: hemisphere clumps on the leaf volume, crossed cards, smoothed normals, twigs to clump centres, debug views. |
 | [tree_normals_gen.py](tree_normals_gen.py) | Generated Normals Mesh: GN group (subdivide, scale islands, remesh, noise) on a mesh sharing the volume's data. |
 | [tree_sculpt.py](tree_sculpt.py) | Start Sculpt (voxel copy of the wood) and Bake Sculpt → normal map on UVMap4, preview wiring, stale check. |
+| [tree_leaf_cards.py](tree_leaf_cards.py) | Leaf Card Shapes: the collection of editable card meshes (UV area, tip axis, weight), New Card / Turn UV, direction arrows, panel block. |
 | [tree_lod.py](tree_lod.py) | LOD levels + Generate LODs (staggered on X/Y/Z, wood+leaves joined). |
 | [tree_branch.py](tree_branch.py) | Skeleton authoring + attribute stamping (`bake_skeleton`, Object Mode); the tree PropertyGroup (radius, Branch Start, wood settings), taper curves, root vertex. |
 | [tree_uv_geonode.py](tree_uv_geonode.py) | Leaves UV geonode (used) and the old wood UV geonode (old files only). |

@@ -182,6 +182,7 @@ class LeafSettings:
     def __init__(self, props, **over):
         self.target = None        # Toward Point target (tree space)
         self.branch_paths = None  # Leaves on Branches: [[(Vector, r)]]
+        self.card_templates = None  # Card Shapes: card_templates(...)
         for attr, (prop, default) in self._MAP.items():
             setattr(self, attr, getattr(props, prop, default))
         for k, v in over.items():
@@ -542,6 +543,149 @@ def _quad_corners(aspect, base=False):
                     dtype=float)
 
 
+CARD_AXES = {'+X': (0, 1.0), '-X': (0, -1.0), '+Y': (1, 1.0),
+             '-Y': (1, -1.0), '+Z': (2, 1.0), '-Z': (2, -1.0)}
+
+
+def card_templates(sources):
+    """Card Shapes: the artist's own card meshes (shape + UVs), the way
+    the feather tool takes its card meshes from a collection.
+
+    sources: [(mesh, object scale (3,), tip axis key of CARD_AXES, weight)]
+    Each mesh becomes a template in CARD space: +Y = base → tip (the tip
+    axis picked on the object), +Z = the card's face normal (the thinnest
+    of the other two axes), origin = the object's origin ("mid" is the
+    middle of the card, for cards centred on their point).
+    All templates share one scale: the longest card is 1 long, so the
+    cards keep their sizes relative to each other and Card Scale still
+    sets the size. Returns None when no mesh has faces."""
+    out = []
+    longest = 0.0
+    for mesh, scale, axis, weight in sources:
+        nv, nl, nf = len(mesh.vertices), len(mesh.loops), len(mesh.polygons)
+        if nv == 0 or nf == 0 or weight <= 0:
+            continue
+        co = np.empty(nv * 3)
+        mesh.vertices.foreach_get("co", co)
+        co = co.reshape(-1, 3) * np.asarray(scale, dtype=float)[None]
+        vn = np.empty(nv * 3)
+        mesh.vertices.foreach_get("normal", vn)
+        vn = vn.reshape(-1, 3)
+        ti, sign = CARD_AXES.get(axis, CARD_AXES['+Y'])
+        rest = [i for i in (2, 1, 0) if i != ti]
+        ext = co.max(0) - co.min(0)
+        # Face normal axis: the thinnest of the two others (Z, then Y,
+        # wins a tie).
+        ni = rest[0] if ext[rest[0]] <= ext[rest[1]] + 1e-9 else rest[1]
+        t = np.zeros(3)
+        t[ti] = sign
+        n = np.zeros(3)
+        n[ni] = 1.0
+        # Most faces look along +n or -n? Keep their side as the front.
+        if float(np.sum(vn[:, ni])) < 0:
+            n[ni] = -1.0
+        x = np.cross(t, n)
+        frame = np.stack((x, t, n))                 # rows: card X, Y, Z
+        cc = co @ frame.T
+        cn = _norm(vn @ frame.T)
+        mid = (cc.min(0) + cc.max(0)) * 0.5
+        mid[2] = 0.0
+        lv = np.empty(nl, dtype=np.int32)
+        mesh.loops.foreach_get("vertex_index", lv)
+        lt = np.empty(nf, dtype=np.int32)
+        mesh.polygons.foreach_get("loop_total", lt)
+        ls = np.empty(nf, dtype=np.int32)
+        mesh.polygons.foreach_get("loop_start", ls)
+        order = np.concatenate([np.arange(a, a + c)
+                                for a, c in zip(ls, lt)])
+        uv = np.zeros(nl * 2, dtype=np.float32)
+        layer = mesh.uv_layers.active
+        if layer is not None and len(layer.uv) == nl:
+            layer.uv.foreach_get("vector", uv)
+        uv = uv.reshape(-1, 2)[order]
+        lv = lv[order]
+        # Flipped frame (left-handed pick) would turn the faces inside
+        # out: x = t × n is always right-handed, nothing to fix.
+        longest = max(longest, float(cc[:, 1].max() - cc[:, 1].min()))
+        out.append({"co": cc, "mid": mid, "nrm": cn, "k": nv,
+                    "loop_vert": lv,
+                    "loop_total": lt, "uv": uv, "weight": float(weight)})
+    if not out:
+        return None
+    if longest > 1e-9:
+        for tpl in out:
+            tpl["co"] = tpl["co"] / longest
+            tpl["mid"] = tpl["mid"] / longest
+    return out
+
+
+def _pick_templates(cfg, n, nq, base):
+    """(variant (n, nq), corners (M, K, 3), normals (M, K, 3)) for the
+    Card Shapes; every quad of a crossed card / spray picks its own."""
+    tpls = cfg.card_templates
+    m = len(tpls)
+    kmax = max(t["k"] for t in tpls)
+    co = np.zeros((m, kmax, 3))
+    nr = np.zeros((m, kmax, 3))
+    for i, t in enumerate(tpls):
+        c = t["co"] if base else t["co"] - t["mid"]
+        co[i, :t["k"]] = c
+        co[i, t["k"]:] = c[0]              # padding, dropped when writing
+        nr[i, :t["k"]] = t["nrm"]
+        nr[i, t["k"]:] = t["nrm"][0]
+    w = np.array([t["weight"] for t in tpls], dtype=float)
+    prng = np.random.default_rng((int(cfg.card_seed) * 2713 + 7)
+                                 & 0x7fffffff)
+    var = np.minimum(np.searchsorted(np.cumsum(w), prng.random((n, nq))
+                                     * w.sum()), m - 1)
+    return var, co, nr
+
+
+def _build_template_cards(pos, R, s, quad_rots, var, co, nr):
+    """Like _build_cards with a card mesh per quad. Returns verts
+    (N,Q,K,3), per-vertex card normals (N,Q,K,3), plane normals (N,Q,3)."""
+    M = np.einsum('nij,qjk->nqik', R, quad_rots)               # (N,Q,3,3)
+    v = pos[:, None, None, :] + s[:, None, None, None] * \
+        np.einsum('nqik,nqvk->nqvi', M, co[var])
+    vn = np.einsum('nqik,nqvk->nqvi', M, nr[var])
+    return v, vn, M[:, :, :, 2]
+
+
+def card_topology(cards):
+    """How the planned cards become a mesh: dict with keep (mask over the
+    (N·Q, K) vertex slots, None = all), loop_vert, loop_total, uv (L,2),
+    card (card index per face)."""
+    V = cards["verts"]
+    n, q, K = V.shape[0], V.shape[1], V.shape[2]
+    tpls = cards.get("templates")
+    if not tpls:
+        nf = n * q
+        return {"keep": None,
+                "loop_vert": np.arange(nf * 4, dtype=np.int32),
+                "loop_total": np.full(nf, 4, dtype=np.int32),
+                "uv": np.tile(np.array(((0, 0), (1, 0), (1, 1), (0, 1)),
+                                       dtype=np.float32), (nf, 1)),
+                "card": np.repeat(np.arange(n, dtype=np.int32), q)}
+    var = cards["variant"].reshape(-1)
+    kv = np.array([t["k"] for t in tpls])[var]
+    start = np.concatenate(([0], np.cumsum(kv)[:-1]))
+    keep = np.arange(K)[None, :] < kv[:, None]
+    lv, lt, uv, card = [], [], [], []
+    for m, t in enumerate(tpls):
+        idx = np.nonzero(var == m)[0]
+        if not len(idx):
+            continue
+        lv.append((start[idx][:, None] + t["loop_vert"][None]).reshape(-1))
+        lt.append(np.tile(t["loop_total"], len(idx)))
+        uv.append(np.tile(t["uv"], (len(idx), 1)))
+        card.append(np.repeat(idx // q, len(t["loop_total"])))
+    return {"keep": keep,
+            "loop_vert": np.concatenate(lv).astype(np.int32),
+            "loop_total": np.concatenate(lt).astype(np.int32),
+            "uv": np.concatenate(uv).astype(np.float32),
+            "card": np.concatenate(card).astype(np.int32)}
+
+
 def _build_cards(pos, R, s, quad_rots, corners):
     """Quads for cards at pos (N,3), rotation R (N,3,3), size s (N).
     quad_rots: (Q,3,3). Returns verts (N,Q,4,3), face normals (N,Q,3)."""
@@ -876,6 +1020,7 @@ def _plan_cards(cfg, unit, vol, vtotal, clumps, gsegs=None, twigs=None,
         theta = (2 * math.pi * np.arange(k_sp) / k_sp)
         lift = cfg.spray_lift * math.pi / 2       # Y axis toward +Z
         quad_rots = _rot_z(theta) @ _rot_x(np.full(k_sp, lift))
+        from_base = True
         corners = _quad_corners(aspect, base=True)
     else:
         q = 1 if style == 'SINGLE' else max(1, min(3, int(cfg.quads)))
@@ -887,8 +1032,8 @@ def _plan_cards(cfg, unit, vol, vtotal, clumps, gsegs=None, twigs=None,
         if q > 2:
             rots.append(_rot_y(np.array([math.pi / 2 * cfg.spread]))[0])
         quad_rots = np.array(rots)
-        corners = _quad_corners(aspect,
-                                base=bool(cfg.from_base) or twig_mode)
+        from_base = bool(cfg.from_base) or twig_mode
+        corners = _quad_corners(aspect, base=from_base)
     nq = len(quad_rots)
     if n * nq > MAX_QUADS:
         keep = max(1, MAX_QUADS // nq)
@@ -898,9 +1043,16 @@ def _plan_cards(cfg, unit, vol, vtotal, clumps, gsegs=None, twigs=None,
         if soft_center is not None:
             soft_center = soft_center[:keep]
         n = keep
-    verts, fn = _build_cards(pos, R, s, quad_rots, corners)
-    # Custom normals: mix(quad normal, soft normal, Smooth Normals).
-    fnc = np.broadcast_to(fn[:, :, None, :], verts.shape)
+    variant = None
+    if cfg.card_templates:
+        # Card Shapes: the artist's meshes instead of the built-in quad.
+        variant, tco, tnr = _pick_templates(cfg, n, nq, from_base)
+        verts, fnc, fn = _build_template_cards(pos, R, s, quad_rots,
+                                               variant, tco, tnr)
+    else:
+        verts, fn = _build_cards(pos, R, s, quad_rots, corners)
+        fnc = np.broadcast_to(fn[:, :, None, :], verts.shape)
+    # Custom normals: mix(card normal, soft normal, Smooth Normals).
     src = cfg.normal_src
     if style == 'CLUMPS' and not twig_mode:
         src = 'CLUMPS'                  # the blob's own hemispheres
@@ -961,7 +1113,9 @@ def _plan_cards(cfg, unit, vol, vtotal, clumps, gsegs=None, twigs=None,
         c = (vol["co"].min(0) + vol["co"].max(0)) * 0.5
         normals = _norm(normals * (1 - cw) + _norm(verts - c) * cw)
     return {"n": n, "verts": verts, "normals": normals, "flat": fn,
-            "sample": sample, "dir": nrm, "size": s, "spheres": spheres}
+            "sample": sample, "dir": nrm, "size": s, "spheres": spheres,
+            "variant": variant,
+            "templates": cfg.card_templates if variant is not None else None}
 
 
 def _blob_normals(verts, pos, spheres, blend, k_near=8):
@@ -1462,11 +1616,25 @@ def _debug_geometry(cfg, res):
                 faces.extend(tuple(i0 + i for i in f) for f in tf)
                 count[0] += len(tv)
     elif mode in ('CARDS_FLAT', 'NORMALS'):
-        quads(cd["verts"])
+        V = cd["verts"]
+        per = V.shape[1] * V.shape[2]
+        v = V.reshape(-1, 3)
+        nn = cd["normals"].reshape(-1, 3)
+        sz = np.repeat(cd["size"], per)
+        if cd.get("templates"):
+            topo = card_topology(cd)
+            keep = topo["keep"].reshape(-1)
+            v, nn, sz = v[keep], nn[keep], sz[keep]
+            i0 = count[0]
+            vparts.append(v)
+            count[0] += len(v)
+            ends = np.cumsum(topo["loop_total"])
+            lvl = (topo["loop_vert"] + i0).tolist()
+            faces.extend(lvl[e - c:e] for e, c in
+                         zip(ends.tolist(), topo["loop_total"].tolist()))
+        else:
+            quads(V)
         if mode == 'NORMALS':
-            v = cd["verts"].reshape(-1, 3)
-            nn = cd["normals"].reshape(-1, 3)
-            sz = np.repeat(cd["size"], cd["verts"].shape[1] * 4)
             lines(v, v + nn * (0.3 * sz)[:, None])
     v = np.concatenate(vparts) if vparts else np.zeros((0, 3))
     e = np.concatenate(eparts) if eparts else np.zeros((0, 2), dtype=int)
@@ -1502,33 +1670,39 @@ def write_debug(mesh, result):
 
 
 def write_leaves(mesh, result, cfg):
-    """The cards (UVMap 0..1 per quad, card_id per face, Leaf=True,
-    custom normals). Debug views go to write_debug's overlay instead."""
+    """The cards (UVMap, card_id per face, Leaf=True, custom normals).
+    Built-in quads: UVMap 0..1 per quad. Card Shapes: the artist's own
+    card meshes with their UVs. Debug views go to write_debug's overlay
+    instead."""
     _clear(mesh)
     cards = result["cards"]
     if cards is None or cards["n"] == 0:
         mesh.update()
         return
-    V = cards["verts"]
-    n, q = V.shape[0], V.shape[1]
-    nf = n * q
-    nv = nf * 4
+    topo = card_topology(cards)
+    V = cards["verts"].reshape(-1, 3)
+    N = cards["normals"].reshape(-1, 3)
+    if topo["keep"] is not None:
+        keep = topo["keep"].reshape(-1)
+        V = V[keep]
+        N = N[keep][topo["loop_vert"]]
+    lt = topo["loop_total"]
+    nv, nl, nf = len(V), len(topo["loop_vert"]), len(lt)
     mesh.vertices.add(nv)
     mesh.vertices.foreach_set("co", V.reshape(-1).astype(np.float32))
-    mesh.loops.add(nv)
-    mesh.loops.foreach_set("vertex_index", np.arange(nv, dtype=np.int32))
+    mesh.loops.add(nl)
+    mesh.loops.foreach_set("vertex_index", topo["loop_vert"])
     mesh.polygons.add(nf)
-    mesh.polygons.foreach_set("loop_start",
-                              np.arange(0, nv, 4, dtype=np.int32))
-    mesh.polygons.foreach_set("loop_total", np.full(nf, 4, dtype=np.int32))
+    mesh.polygons.foreach_set(
+        "loop_start", (np.cumsum(lt) - lt).astype(np.int32))
+    mesh.polygons.foreach_set("loop_total", lt)
     mesh.update(calc_edges=True)
     layer = mesh.uv_layers.new(name="UVMap")
-    layer.uv.foreach_set("vector", np.tile(
-        np.array((0, 0, 1, 0, 1, 1, 0, 1), dtype=np.float32), nf))
+    layer.uv.foreach_set("vector", topo["uv"].reshape(-1))
     a = mesh.attributes.new("card_id", 'INT', 'FACE')
-    a.data.foreach_set("value", np.repeat(np.arange(n, dtype=np.int32), q))
+    a.data.foreach_set("value", topo["card"])
     a = mesh.attributes.new("Leaf", 'BOOLEAN', 'POINT')
     a.data.foreach_set("value", np.ones(nv, dtype=bool))
     # (.tolist(): far faster for Blender to read than a 2-D numpy array)
-    mesh.normals_split_custom_set(cards["normals"].reshape(-1, 3).tolist())
+    mesh.normals_split_custom_set(N.tolist())
     mesh.update()
