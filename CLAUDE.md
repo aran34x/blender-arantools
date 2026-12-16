@@ -558,11 +558,45 @@ properties (`mod["Socket_N"]` raises). They live at
 | [tree_leaves_gen.py](tree_leaves_gen.py) | Port of BS_LeafGenerator: hemisphere clumps on the leaf volume, crossed cards, smoothed normals, twigs to clump centres, debug views. |
 | [tree_normals_gen.py](tree_normals_gen.py) | Generated Normals Mesh: GN group (subdivide, scale islands, remesh, noise) on a mesh sharing the volume's data. |
 | [tree_sculpt.py](tree_sculpt.py) | Start Sculpt (voxel copy of the wood) and Bake Sculpt → normal map on UVMap4, preview wiring, stale check. |
+| [tree_tiers.py](tree_tiers.py) | Branch Tiers: generated rings of branches in the skeleton (conifers), live sliders, Make Editable / Remove. |
 | [tree_lod.py](tree_lod.py) | LOD levels + Generate LODs (staggered on X/Y/Z, wood+leaves joined). |
 | [tree_branch.py](tree_branch.py) | Skeleton authoring + attribute stamping (`bake_skeleton`, Object Mode); the tree PropertyGroup (radius, Branch Start, wood settings), taper curves, root vertex. |
 | [tree_uv_geonode.py](tree_uv_geonode.py) | Leaves UV geonode (used) and the old wood UV geonode (old files only). |
 | [tree_tubes_geonode.py](tree_tubes_geonode.py), [tree_blend_geonode.py](tree_blend_geonode.py) | Old geonode wood pipeline, kept so old files load. Make Tree removes their modifiers. |
 | [tree_inspect.py](tree_inspect.py) | The wood UV validator (`_validate_tree_uvs`, used by Validate Tree). Its JSON-dump Tree Inspector panel section was removed. |
+
+## Branch Tiers (tree_tiers.py) and "at Top" settings — conifers
+
+**Branch Tiers** (Skeleton tab block, `props.tier_*`): rings of branches
+up the trunk, written INTO the skeleton as ordinary vertices + edges
+(`generate`): `Tiers` × `Branches per Tier` from `From` to `To` along the
+trunk (never its two ends), `Length` / `Angle` at the lowest tier
+blending to `… at Top`, `Tip Curve`, `Side Shoots` (flat, alternating),
+`Random` + `Seed`. Lengths are shares of the trunk length (no metre
+setting → nothing for Rescale). Generated vertices carry POINT INT
+`tier_gen` (1 = branch, 2 = junction vertex inserted into the trunk);
+`mesh["arantools_tiers"]` marks a skeleton with tiers. Regenerating
+deletes the flagged vertices and takes the junctions back out, so the
+artist's own skeleton is never touched; Remove gives the original
+skeleton back exactly. **Make Editable** drops the flags (normal
+skeleton from then on). The sliders are live through `tree_tiers.sync`,
+called by the watcher before `_signature`: it only regenerates when a
+tier setting changes WHILE that tree is the active one (first sight of a
+tree just records), so switching trees (per-tree settings) never
+rewrites a skeleton. Do not use property update callbacks for this: the
+per-tree settings swap sets every property.
+`bake_skeleton` → `_branch_ts`: junction vertices get a `branch_t`
+interpolated between their hand-drawn neighbours, the hand-drawn ones
+keep their index-based t, so adding tiers does not change the trunk's
+taper. Registered from `tree_object.register()` (not `__init__.py`).
+
+**At Top** (all default to "no change"; height = Z between the lowest
+and highest point of skeleton + volume, `LeafSettings.z_range`,
+`_height`): Twigs → `Droop at Top` (`leaf_twig_droop_top`, added to
+Droop by the height of the twig's start), `Up at Top`
+(`leaf_twig_dir_up_top`, added to the twig Direction's Up weight);
+Leaves → `Size at Top` (`leaf_card_scale_top`, multiplies the card
+size; card-only).
 
 ## Skeleton attribute spec (what Setup writes)
 
