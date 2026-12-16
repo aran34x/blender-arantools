@@ -410,7 +410,11 @@ rebuilds. Steps in `plan()`:
      `arantools.tree_toggle_tree` → `set_tree_hidden`, flips the tree
      collection's view-layer eye so parts keep their own hide state, and
      clears the selection / active object of that tree; state read by
-     `tree_hidden`, nothing stored; Select shows a hidden tree first) and **New Tree**
+     `tree_hidden`, nothing stored; Select shows a hidden tree first; a
+     short vertex count, `tree_vert_counts`; a trash button,
+     `arantools.tree_delete` → `delete_tree`, confirms then deletes
+     `tree_everything`: parts, the tree collection's objects, LODs, unused
+     data) and **New Tree**
      (`tree_make(new=True)`, ignores the active object). Exception: a
      HIDDEN active tree part (everything hidden) keeps the tree's panel
      and eye row; `keep_selection` re-selects it once it is shown again.

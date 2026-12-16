@@ -1812,6 +1812,87 @@ class ARANTOOLS_OT_TreeToggleTree(Operator):
         return {'FINISHED'}
 
 
+def tree_everything(tree):
+    """(objects, collections) that make up the tree as the outliner shows
+    it: every part, whatever sits in its collection (LODs included) and
+    any object that resolves to it."""
+    objs = set(tree_parts(tree))
+    colls = []
+    coll = tree_collection(tree)
+    if coll is not None:
+        objs.update(coll.all_objects)
+        colls = list(coll.children_recursive) + [coll]
+    lods = bpy.data.collections.get(f"{tree.name}_LODs")
+    if lods is not None and lods not in colls:
+        objs.update(lods.all_objects)
+        colls = list(lods.children_recursive) + [lods] + colls
+    for o in bpy.data.objects:
+        if o not in objs and o.type != 'EMPTY':
+            try:
+                if tree_of(o) == tree:
+                    objs.add(o)
+            except Exception:
+                pass
+    return objs, colls
+
+
+def delete_tree(context, tree):
+    """Delete the whole tree: its objects, their data when nothing else
+    uses it, and its collections. Returns the number of objects."""
+    objs, colls = tree_everything(tree)
+    for d in (_last_sig, _pending):
+        d.pop(tree.session_uid, None)
+        d.pop(("edit", tree.session_uid), None)
+    datas = {o.data for o in objs if o.data is not None}
+    n = len(objs)
+    for o in objs:
+        bpy.data.objects.remove(o, do_unlink=True)
+    for d in datas:
+        if d.users == 0:
+            try:
+                bpy.data.batch_remove([d])
+            except Exception:
+                pass
+    for c in colls:
+        if not c.all_objects:
+            bpy.data.collections.remove(c)
+    return n
+
+
+class ARANTOOLS_OT_TreeDelete(Operator):
+    """Delete this whole tree: skeleton, wood, leaves, leaf volume,
+guides, LODs and its collection. Ctrl+Z brings it back"""
+    bl_idname = "arantools.tree_delete"
+    bl_label = "Delete Tree"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    tree_name: bpy.props.StringProperty(options={'SKIP_SAVE'})
+
+    def invoke(self, context, event):
+        tree = bpy.data.objects.get(self.tree_name)
+        if not is_tree(tree):
+            self.report({'WARNING'}, "That tree is gone")
+            return {'CANCELLED'}
+        objs, _colls = tree_everything(tree)
+        return context.window_manager.invoke_confirm(
+            self, event, title=f"Delete '{tree.name}'?",
+            message=f"Deletes the whole tree: {len(objs)} object(s), "
+                    "with its skeleton, leaf volume and LODs.",
+            confirm_text="Delete", icon='WARNING')
+
+    def execute(self, context):
+        tree = bpy.data.objects.get(self.tree_name)
+        if not is_tree(tree):
+            self.report({'WARNING'}, "That tree is gone")
+            return {'CANCELLED'}
+        name = tree.name
+        if context.mode != 'OBJECT':
+            bpy.ops.object.mode_set(mode='OBJECT')
+        n = delete_tree(context, tree)
+        self.report({'INFO'}, f"Deleted '{name}' ({n} objects).")
+        return {'FINISHED'}
+
+
 class ARANTOOLS_OT_TreeSelectPart(Operator):
     """Make a part of the tree active (and the only selection)"""
     bl_idname  = "arantools.tree_select_part"
@@ -2900,6 +2981,8 @@ def _draw_tree_list(layout, context):
                      depress=not hidden).tree_name = t.name
         row.operator("arantools.tree_pick", text="",
                      icon='RESTRICT_SELECT_OFF').tree_name = t.name
+        row.operator("arantools.tree_delete", text="",
+                     icon='TRASH').tree_name = t.name
 
 
 def _nothing_selected(context, obj):
@@ -3663,6 +3746,7 @@ classes = [
     ARANTOOLS_OT_TreeTogglePart,
     ARANTOOLS_OT_TreePick,
     ARANTOOLS_OT_TreeToggleTree,
+    ARANTOOLS_OT_TreeDelete,
     ARANTOOLS_OT_TreeRemove,
     ARANTOOLS_OT_TreeRebuildAllGroups,
     ARANTOOLS_OT_TreeSetRootHere,
