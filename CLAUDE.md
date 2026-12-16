@@ -417,8 +417,9 @@ gets its own invisible twig leaving the real twig at the leaf's place,
 ending `Along` (`leaf_virtual_along`, lengthwise) × twig length along it +
 `Out` (`leaf_virtual_out`, radius-wise) × twig length to the side, the
 side turning a golden angle per leaf; the leaf sits at a random distance
-along it and is turned to grow along it; `Random` jitters turn and
-reaches. Rows of leaves on a few extra holders read as "strange" /
+along it and is turned to grow along it (the turn fades in until the
+invisible twig is 15 % of the real one long, else Out 0 → 0.00001
+snapped every leaf sideways); `Random` jitters turn and reaches. Rows of leaves on a few extra holders read as "strange" /
 extensions of the twig to the artist, twice), FAN (`_virtual_twigs`:
 `Virtual per Twig` invisible holders fanning from each tip, Length /
 Angle),

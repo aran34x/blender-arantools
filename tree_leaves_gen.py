@@ -1153,7 +1153,14 @@ def _directed_scatter(cfg, rng, pos, R, nrm, T, length, per):
            * (1 + rng.uniform(-0.6, 0.6, n) * rnd))
     end = T * fwd[:, None] + side * sid[:, None]
     ln = np.linalg.norm(end, axis=1)
-    d = np.where((ln > 1e-9)[:, None], end / np.maximum(ln, 1e-12)[:, None], T)
+    # The leaf turns to its invisible twig only as that twig gets some
+    # length (full turn from 15 % of the real twig): a direction taken
+    # from a 0.00001 reach snapped every leaf sideways at once.
+    w = np.clip(ln / np.maximum(0.15 * length, 1e-9), 0.0, 1.0)
+    w = (w * w * (3 - 2 * w))[:, None]
+    d = T * (1 - w) + end / np.maximum(ln, 1e-12)[:, None] * w
+    dl = np.linalg.norm(d, axis=1, keepdims=True)
+    d = np.where(dl > 1e-6, d / np.maximum(dl, 1e-12), T)
     # sqrt: even fill of the fan the invisible twigs sweep, not a pile-up
     # at the real twig.
     pos = pos + end * np.sqrt(rng.random(n))[:, None]
