@@ -18,8 +18,8 @@ Trees from before this existed have no snapshot: the first time the
 add-on sees them they take the scene values of that moment (`_adopt`), so
 nothing changes for them.
 
-Panel state (the current tab, which sections are open) is not a tree
-setting and stays shared.
+Panel state (the current tab, which sections are open) and the Clear
+Skeleton View display settings are not tree settings and stay shared.
 """
 
 import json
@@ -34,7 +34,9 @@ _VERSION = 1
 
 # Scene properties that are panel state, not settings of a tree.
 _SHARED = {"tree_tab"}
-_SHARED_PREFIXES = ("ui_", "show_")
+# (skel_view_*: how the skeleton is drawn in Edit Mode, the same for
+# every tree.)
+_SHARED_PREFIXES = ("ui_", "show_", "skel_view_")
 
 _busy = [False]
 

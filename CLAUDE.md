@@ -63,7 +63,8 @@ scene groups (`scene.arantools_tree_branch`, `scene.arantools_tree_lod`)
 and the three shared taper curves, but those are the editing buffer of
 ONE tree, `scene.arantools_tree_settings_owner`. Every tree keeps all its
 settings as JSON in `tree["arantools_tree_settings"]` (props, taper curve
-points, LOD levels; not panel state: `tree_tab`, `ui_*`, `show_*`).
+points, LOD levels; not panel state: `tree_tab`, `ui_*`, `show_*`, nor
+the Clear Skeleton View display `skel_view_*`, shared by all trees).
 `_ts.sync(scene, tree)` (watcher tick, top of `rebuild_tree` /
 `rebuild_leaves_only`) saves the buffer to its owner and loads `tree`'s
 snapshot when another tree is worked on, and keeps the owner's snapshot
