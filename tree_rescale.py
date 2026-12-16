@@ -46,7 +46,8 @@ from mathutils import Matrix, Vector
 # scene.arantools_tree_branch, metres → × s
 LENGTH_PROPS = (
     "base_radius",          # Trunk Radius
-    "wood_resample",        # Resolution: distance between rings
+    "wood_resample",        # Trunk Resolution: distance between rings
+    "wood_resample_branch", # Branch Resolution
     "wood_uv_tile",         # Bark Tile Length (World Size mode)
     "wood_wobble_size",     # Gnarl Size
     "wood_noise_scale",     # Bark Noise Size
