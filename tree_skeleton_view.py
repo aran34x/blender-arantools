@@ -14,6 +14,7 @@
 
 import bmesh
 import bpy
+import numpy as np
 from bpy.types import Operator
 from mathutils import Vector
 
@@ -64,28 +65,88 @@ def _shader(names):
     return None
 
 
-def _draw_lines(shader, coords, colors, width, viewport):
-    if not coords:
-        return
+_DISC_SEGS = 20
+
+
+class _View:
+    """What the billboards need from the 3D view: pixels per world unit
+    at a point, and the directions facing the camera."""
+
+    def __init__(self, region, rv3d):
+        self.persp = np.array(rv3d.perspective_matrix, dtype=np.float64)
+        vi = np.array(rv3d.view_matrix.inverted(), dtype=np.float64)
+        self.right, self.up, self.back = vi[:3, 0], vi[:3, 1], vi[:3, 2]
+        self.eye = vi[:3, 3]
+        self.is_persp = bool(rv3d.is_perspective)
+        self.k = float(rv3d.window_matrix[1][1]) * region.height * 0.5
+
+    def px_per_unit(self, pts):
+        w = pts @ self.persp[3, :3] + self.persp[3, 3]
+        return self.k / np.maximum(w, 1e-6)
+
+    def to_eye(self, pts):
+        if not self.is_persp:
+            return np.broadcast_to(self.back, pts.shape)
+        d = self.eye - pts
+        n = np.linalg.norm(d, axis=1, keepdims=True)
+        return d / np.maximum(n, 1e-9)
+
+
+def _radius(ppu, base, min_px, mul=1.0, extra_px=0.0):
+    """World radius per point: `base` world units (never thinner than
+    min_px on screen) x mul, + extra_px of outline."""
+    return np.maximum(base, min_px / ppu) * mul + extra_px / ppu
+
+
+def _draw_tris(shader, pos, col, idx):
     from gpu_extras.batch import batch_for_shader
-    batch = batch_for_shader(shader, 'LINES',
-                             {"pos": coords, "color": colors})
+    batch = batch_for_shader(
+        shader, 'TRIS',
+        {"pos": np.ascontiguousarray(pos, dtype=np.float32),
+         "color": np.ascontiguousarray(col, dtype=np.float32)},
+        indices=np.ascontiguousarray(idx, dtype=np.int32))
     shader.bind()
-    shader.uniform_float("viewportSize", viewport)
-    shader.uniform_float("lineWidth", width)
     batch.draw(shader)
 
 
-def _draw_points(shader, coords, colors, size):
-    if not coords:
+def _draw_tubes(shader, view, a, b, ra, rb, col):
+    """Edges a→b as camera-facing strips of world half-width ra / rb:
+    they get thinner with distance, like tubes."""
+    n = len(a)
+    if not n:
         return
-    import gpu
-    from gpu_extras.batch import batch_for_shader
-    gpu.state.point_size_set(size)
-    batch = batch_for_shader(shader, 'POINTS',
-                             {"pos": coords, "color": colors})
-    shader.bind()
-    batch.draw(shader)
+    d = b - a
+    sa = np.cross(d, view.to_eye(a))
+    sb = np.cross(d, view.to_eye(b))
+    sa /= np.maximum(np.linalg.norm(sa, axis=1, keepdims=True), 1e-12)
+    sb /= np.maximum(np.linalg.norm(sb, axis=1, keepdims=True), 1e-12)
+    sa *= ra[:, None]
+    sb *= rb[:, None]
+    pos = np.stack((a - sa, a + sa, b + sb, b - sb), axis=1).reshape(-1, 3)
+    col = np.asarray(col, dtype=np.float32)
+    col = np.repeat(np.broadcast_to(col, (n, 4)), 4, axis=0)
+    q = np.arange(n, dtype=np.int32)[:, None] * 4
+    idx = np.concatenate((q + (0, 1, 2), q + (0, 2, 3)))
+    _draw_tris(shader, pos, col, idx)
+
+
+def _draw_discs(shader, view, c, r, col):
+    """Round, camera-facing discs of world radius r at points c."""
+    n = len(c)
+    if not n:
+        return
+    ang = np.linspace(0.0, 2.0 * np.pi, _DISC_SEGS, endpoint=False)
+    ring = (np.cos(ang)[:, None] * view.right
+            + np.sin(ang)[:, None] * view.up)          # (S, 3)
+    rim = c[:, None, :] + r[:, None, None] * ring[None]
+    pos = np.concatenate((c[:, None, :], rim), axis=1).reshape(-1, 3)
+    col = np.asarray(col, dtype=np.float32)
+    col = np.repeat(np.broadcast_to(col, (n, 4)), _DISC_SEGS + 1, axis=0)
+    k = np.arange(_DISC_SEGS, dtype=np.int32)
+    fan = np.stack((np.zeros_like(k), k + 1, (k + 1) % _DISC_SEGS + 1),
+                   axis=1)                              # (S, 3)
+    base = np.arange(n, dtype=np.int32)[:, None, None] * (_DISC_SEGS + 1)
+    _draw_tris(shader, pos, col, (base + fan[None]).reshape(-1, 3))
 
 
 def _dim_viewport(amount):
@@ -180,13 +241,28 @@ def _draw_overlay_impl():
             v_co.append(p)
             v_col.append(_VERT)
 
-    line = _shader(("POLYLINE_FLAT_COLOR", "POLYLINE_SMOOTH_COLOR"))
-    pts = _shader(("POINT_FLAT_COLOR", "FLAT_COLOR"))
-    if line is None or pts is None:
+    sh = _shader(("SMOOTH_COLOR", "FLAT_COLOR"))
+    rv3d = context.region_data
+    if sh is None or rv3d is None or not e_co and not v_co and not sel_co:
         return
-    region = context.region
-    vp = (region.width, region.height)
-    w = max(1.0, props.skel_view_width)
+    view = _View(context.region, rv3d)
+
+    def arr(lst):
+        return np.asarray(lst, dtype=np.float64).reshape(-1, 3)
+
+    ea, eb = arr(e_co[0::2]), arr(e_co[1::2])
+    ecol = np.asarray(e_col[0::2], dtype=np.float32).reshape(-1, 4)
+    sa, sb = arr(s_co[0::2]), arr(s_co[1::2])
+    vc, mc, rc, sc = arr(v_co), arr(m_co), arr(r_co), arr(sel_co)
+    allp = np.concatenate((ea, eb, vc, sc, rc))
+    # Tube half-width in WORLD units, from the skeleton's size: it shrinks
+    # with distance. Never under ~1 px, so far branches stay readable.
+    size = float(np.linalg.norm(allp.max(axis=0) - allp.min(axis=0)))
+    tube = max(size, 1e-6) * 0.0012 * props.skel_view_width
+    dot = tube * 1.9
+
+    def R(pts, base, min_px, mul=1.0, extra_px=0.0):
+        return _radius(view.px_per_unit(pts), base, min_px, mul, extra_px)
 
     gpu.state.blend_set('ALPHA')
     gpu.state.depth_test_set('NONE')
@@ -194,29 +270,35 @@ def _draw_overlay_impl():
     try:
         if props.skel_view_dim > 0:
             _dim_viewport(props.skel_view_dim)
-        _draw_lines(line, e_co, [_OUTLINE] * len(e_co), w + 2.5, vp)
-        _draw_lines(line, e_co, e_col, w, vp)
+        _draw_tubes(sh, view, ea, eb, R(ea, tube, 0.8, 1.0, 1.3),
+                    R(eb, tube, 0.8, 1.0, 1.3), _OUTLINE)
+        _draw_tubes(sh, view, ea, eb, R(ea, tube, 0.8), R(eb, tube, 0.8),
+                    ecol)
         # Selected edges: wider, with a bright core.
-        _draw_lines(line, s_co, [_OUTLINE] * len(s_co), w + 5.5, vp)
-        _draw_lines(line, s_co, [_SEL] * len(s_co), w + 3.0, vp)
-        _draw_lines(line, s_co, [_SEL_CORE] * len(s_co),
-                    max(1.0, w * 0.45), vp)
-        ps = w * 2.0 + 3.0
-        _draw_points(pts, m_co, m_col, ps + 7.0)
+        _draw_tubes(sh, view, sa, sb, R(sa, tube, 1.6, 1.7, 1.3),
+                    R(sb, tube, 1.6, 1.7, 1.3), _OUTLINE)
+        _draw_tubes(sh, view, sa, sb, R(sa, tube, 1.6, 1.7),
+                    R(sb, tube, 1.6, 1.7), _SEL)
+        _draw_tubes(sh, view, sa, sb, R(sa, tube, 0.6, 0.5),
+                    R(sb, tube, 0.6, 0.5), _SEL_CORE)
+        # Vertices with a multiplier: a coloured halo.
+        _draw_discs(sh, view, mc, R(mc, dot, 2.5, 2.0, 1.0),
+                    np.asarray(m_col, dtype=np.float32).reshape(-1, 4))
         # Unselected vertices stay small and grey...
-        _draw_points(pts, v_co, [_OUTLINE] * len(v_co), ps + 1.5)
-        _draw_points(pts, v_co, v_col, ps - 1.0)
+        _draw_discs(sh, view, vc, R(vc, dot, 2.2, 1.0, 1.2), _OUTLINE)
+        _draw_discs(sh, view, vc, R(vc, dot, 2.2), _VERT)
         # ...the root a bit bigger...
-        _draw_points(pts, r_co, [_OUTLINE] * len(r_co), ps + 5.0)
-        _draw_points(pts, r_co, [_ROOT] * len(r_co), ps + 2.5)
+        _draw_discs(sh, view, rc, R(rc, dot, 3.5, 1.5, 1.3), _OUTLINE)
+        _draw_discs(sh, view, rc, R(rc, dot, 3.5, 1.5), _ROOT)
         # ...and the selection is a big dot with a white ring, drawn last.
-        big = ps * props.skel_view_sel_size
-        _draw_points(pts, sel_co, [_OUTLINE] * len(sel_co), big + 7.5)
-        _draw_points(pts, sel_co, [_RING] * len(sel_co), big + 5.0)
-        _draw_points(pts, sel_co, [_OUTLINE] * len(sel_co), big + 1.5)
-        _draw_points(pts, sel_co, sel_col, big)
+        big = props.skel_view_sel_size
+        _draw_discs(sh, view, sc, R(sc, dot, 4.0, big * 1.45, 1.3),
+                    _OUTLINE)
+        _draw_discs(sh, view, sc, R(sc, dot, 4.0, big * 1.45), _RING)
+        _draw_discs(sh, view, sc, R(sc, dot, 4.0, big * 1.08), _OUTLINE)
+        _draw_discs(sh, view, sc, R(sc, dot, 4.0, big),
+                    np.asarray(sel_col, dtype=np.float32).reshape(-1, 4))
     finally:
-        gpu.state.point_size_set(1.0)
         gpu.state.blend_set('NONE')
         gpu.state.depth_test_set('LESS_EQUAL')
         gpu.state.depth_mask_set(True)

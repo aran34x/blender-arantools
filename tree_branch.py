@@ -1053,8 +1053,10 @@ class ARANTOOLS_TreeBranch_Props(bpy.types.PropertyGroup):
         "(wood, leaves, background) while the skeleton is edited",
         default=0.45, min=0.0, max=0.9, subtype='FACTOR')
     skel_view_width: bpy.props.FloatProperty(
-        name="Line Width", description="Skeleton line thickness in "
-        "pixels", default=3.0, min=1.0, max=10.0)
+        name="Thickness", description="How thick the skeleton is drawn. "
+        "The lines have a real size in the scene, so they get thinner "
+        "with distance like tubes (never under about a pixel)",
+        default=3.0, min=0.5, max=10.0)
     skel_view_sel_size: bpy.props.FloatProperty(
         name="Selection Size", description="How big the selected "
         "vertices are drawn, compared to the others", default=1.6,

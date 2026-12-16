@@ -560,6 +560,12 @@ POINT.
   vertices with a multiplier get a yellow (radius) / purple (twist)
   halo. Blender's own edit overlay is under the dim, so the handler
   draws the selection itself. **Edit** button = `tree_edit_skeleton`.
+  Everything is camera-facing TRIANGLES in world space (numpy:
+  `_draw_tubes` strips, `_draw_discs` round fans): the half-width is a
+  WORLD size (skeleton bbox diagonal × 0.0012 × Thickness) so edges thin
+  out with distance like tubes, clamped to a minimum in pixels
+  (`_radius`, `_View.px_per_unit`); outlines add pixels. He asked for
+  tubes + round points instead of fixed-pixel lines / square points.
 - **Push In / Out** (`tree_push_view`): modal, moves the selected verts
   along the view's forward axis; mouse X drag (≈1:1 at the selection's
   depth), Shift slow, Ctrl 0.1 steps, typed value; works from the
