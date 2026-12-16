@@ -1081,10 +1081,12 @@ class ARANTOOLS_TreeBranch_Props(bpy.types.PropertyGroup):
         name="Roundness", description="Shades the tubes and dots darker "
         "towards their sides, so they read as round", default=0.4,
         min=0.0, max=1.0, subtype='FACTOR')
-    skel_view_fade: bpy.props.FloatProperty(
-        name="Depth Fade", description="Darkens the parts of the "
-        "skeleton that are further away", default=0.45, min=0.0,
-        max=0.9, subtype='FACTOR')
+    skel_view_hidden: bpy.props.FloatProperty(
+        name="Behind Things", description="How differently the parts of "
+        "the skeleton that are BEHIND something (another branch, the "
+        "trunk, any object) are drawn: darker and see-through. A "
+        "branch's own bark doesn't count. 0 = everything looks the same",
+        default=0.7, min=0.0, max=1.0, subtype='FACTOR')
     ui_skel_view: bpy.props.BoolProperty(
         name="Sizes", description="Show or hide the size settings of the "
         "skeleton view", default=False)

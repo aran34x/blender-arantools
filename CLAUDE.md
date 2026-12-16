@@ -568,8 +568,14 @@ POINT.
   0.0012 × Tube Thickness) × (median depth / depth)^Perspective
   (`skel_view_persp`, exaggerates the shrink), min size in pixels;
   outlines add pixels; antialiasing = a 1 px alpha feather in the
-  geometry; `Roundness` darkens tube sides / dot rims, `Depth Fade`
-  darkens far parts. Sizes block: tube, point, selected, ring, outline.
+  geometry; `Roundness` darkens tube sides / dot rims. **Behind Things**
+  (`skel_view_hidden`): pass 1 draws everything ghosted (darker, more
+  transparent) with no depth test, pass 2 again at full colour WITH the
+  depth test against the scene, each vertex moved towards the eye by
+  its `lift` (baked radius × Thickness × 2.2 + margin) so a branch's
+  own bark never hides its skeleton, only other geometry does. (He
+  rejected a distance-based Depth Fade: "shade differently the ones
+  BEHIND something".) Sizes block: tube, point, selected, ring, outline.
   The handler restores the GPU state it found and never touches the
   matrix stacks (the gizmo is drawn right after it). He asked for all of
   this: tubes not lines, round antialiased points, overlap + 3D shrink.

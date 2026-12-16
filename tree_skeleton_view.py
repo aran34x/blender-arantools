@@ -116,15 +116,20 @@ class _Painter:
 
     Sizes are world sizes, so they shrink with distance; `persp` > 0
     exaggerates that (radius × (reference depth / depth)^persp).
-    `shade` darkens the sides of tubes / rims of dots (round look),
-    `fade` darkens what is far away."""
+    `shade` darkens the sides of tubes / rims of dots (round look).
 
-    def __init__(self, view, w_ref, w_lo, w_hi, persp, shade, fade):
+    Parts BEHIND something in the scene are drawn ghosted (`hidden`:
+    darker and more transparent), the rest at full colour: pass 1 draws
+    everything ghosted with no depth test, pass 2 draws it again at full
+    colour WITH the depth test, each vertex moved towards the eye by its
+    `lift` (so a branch's own bark doesn't hide its skeleton)."""
+
+    def __init__(self, view, w_ref, persp, shade, hidden):
         self.view = view
         self.w_ref, self.persp = max(w_ref, 1e-6), persp
-        self.w_lo, self.w_span = w_lo, max(w_hi - w_lo, 1e-6)
-        self.shade, self.fade = shade, fade
+        self.shade, self.hidden = shade, hidden
         self.pos, self.col, self.tri, self.key = [], [], [], []
+        self.lift = []
         self.n = 0          # vertices so far
         self.seq = 0        # layer order (later = on top at equal depth)
 
@@ -145,14 +150,10 @@ class _Painter:
         return np.maximum(r, min_px * px) * mul + extra_px * px
 
     def _lit(self, col, pts, n):
-        """Colours darkened by distance (Depth Fade)."""
-        c = _rgba(col, n)
-        if self.fade > 0:
-            t = np.clip((self.depth(pts) - self.w_lo) / self.w_span, 0, 1)
-            c[:, :3] *= (1.0 - self.fade * t)[:, None]
-        return c
+        return _rgba(col, n)
 
-    def _add(self, pos, col, tri, key):
+    def _add(self, pos, col, tri, key, lift):
+        self.lift.append(lift)
         self.pos.append(pos)
         self.col.append(col)
         self.tri.append(tri + self.n)
@@ -162,7 +163,7 @@ class _Painter:
         self.seq += 1
 
     # ── shapes ──
-    def tubes(self, a, b, ra, rb, col, flat=False, bias=0.0):
+    def tubes(self, a, b, ra, rb, col, la, lb, flat=False, bias=0.0):
         """Edges a→b as camera-facing strips of world half-width ra / rb,
         antialiased (the last pixel on each side fades out), bright along
         the middle and darker at the sides."""
@@ -201,9 +202,10 @@ class _Painter:
             tri.append(q + (j, j + 6, j + 5))
         tri = np.stack(tri, axis=1).reshape(-1, 3)       # 8 per edge
         key = np.repeat(0.5 * (wa + wb) - bias, 8)
-        self._add(pos, col10, tri, key)
+        lift = np.stack((la,) * 5 + (lb,) * 5, axis=1).reshape(-1)
+        self._add(pos, col10, tri, key, lift)
 
-    def discs(self, c, r, col, flat=False, bias=0.0):
+    def discs(self, c, r, col, lc, flat=False, bias=0.0):
         """Round, camera-facing discs of world radius r at points c, with
         an antialiased rim; darker towards the rim (a ball)."""
         n = len(c)
@@ -239,17 +241,34 @@ class _Painter:
             np.stack((k + 1, k2 + 1 + S, k2 + 1), axis=1)))    # (3S, 3)
         base = np.arange(n, dtype=np.int32)[:, None, None] * (2 * S + 1)
         tri = (base + loc[None]).reshape(-1, 3)
-        self._add(pos, colv, tri, np.repeat(w - bias, 3 * S))
+        self._add(pos, colv, tri, np.repeat(w - bias, 3 * S),
+                  np.repeat(lc, 2 * S + 1))
 
     def draw(self, shader):
+        import gpu
         if not self.pos:
             return
         key = np.concatenate(self.key)
         # Far first; at the same depth in the order the layers were added.
         order = np.lexsort((key[:, 1], -key[:, 0]))
-        _draw_tris(shader, np.concatenate(self.pos),
-                   np.concatenate(self.col),
-                   np.concatenate(self.tri)[order])
+        pos, col = np.concatenate(self.pos), np.concatenate(self.col)
+        tri = np.concatenate(self.tri)[order]
+        if self.hidden <= 0:
+            _draw_tris(shader, pos, col, tri)
+            return
+        # 1) everything, ghosted, on top of the scene...
+        ghost = col.copy()
+        ghost[:, :3] *= 1.0 - 0.55 * self.hidden
+        ghost[:, 3] *= 1.0 - 0.5 * self.hidden
+        _draw_tris(shader, pos, ghost, tri)
+        # 2) ...then at full colour where nothing is in front of it.
+        lift = np.concatenate(self.lift)
+        gpu.state.depth_test_set('LESS_EQUAL')
+        try:
+            _draw_tris(shader, pos + self.view.to_eye(pos) * lift[:, None],
+                       col, tri)
+        finally:
+            gpu.state.depth_test_set('NONE')
 
 
 def _dim_viewport(shader, view, amount):
@@ -296,7 +315,18 @@ def _draw_overlay_impl():
                         obj.data.get("arantools_root_auto", -1))
     mw = obj.matrix_world
 
+    # How far a skeleton point sits inside its own wood (radius of the
+    # last bake x Thickness, with room for flare / noise / shape): the
+    # "is it behind something" test looks from that far towards the eye,
+    # so a branch's own bark never counts as "something".
+    lay_r = bm.verts.layers.float.get("radius")
+    k_lift = props.wood_thickness * 2.2 * max(abs(x) for x in mw.to_scale())
+
+    def lift(v):
+        return (v[lay_r] if lay_r is not None else 0.0) * k_lift
+
     e_co, e_col, s_co = [], [], []
+    e_l, s_l, v_l, m_l, r_l, sel_l = [], [], [], [], [], []
     for e in bm.edges:
         if e.hide:
             continue
@@ -308,10 +338,13 @@ def _draw_overlay_impl():
         else:
             d = e[lay_d] if lay_d is not None else 0
             c = _DEPTH_COLORS[max(0, d) % len(_DEPTH_COLORS)]
+        la, lb = lift(e.verts[0]), lift(e.verts[1])
         e_co += (a, b)
         e_col += (c, c)
+        e_l += (la, lb)
         if e.select:
             s_co += (a, b)
+            s_l += (la, lb)
 
     v_co, v_col, m_co, m_col = [], [], [], []
     sel_co, sel_col, r_co = [], [], []
@@ -320,20 +353,26 @@ def _draw_overlay_impl():
         if v.hide:
             continue
         p = (mw @ v.co)[:]
+        lv = lift(v)
         if lay_rm is not None and abs(v[lay_rm]) > 1e-6:
             m_co.append(p)
             m_col.append(_MUL_R)
+            m_l.append(lv)
         elif lay_tm is not None and abs(v[lay_tm]) > 1e-6:
             m_co.append(p)
             m_col.append(_MUL_T)
+            m_l.append(lv)
         if v.select:
             sel_co.append(p)
             sel_col.append(_ACTIVE if v is act else _SEL)
+            sel_l.append(lv)
         elif v.index == root:
             r_co.append(p)
+            r_l.append(lv)
         else:
             v_co.append(p)
             v_col.append(_VERT)
+            v_l.append(lv)
 
     sh = _shader(("SMOOTH_COLOR", "FLAT_COLOR"))
     rv3d = context.region_data
@@ -359,49 +398,60 @@ def _draw_overlay_impl():
     ring = 1.0 + props.skel_view_ring     # white ring around them
 
     wd = np.maximum(allp @ view.persp[3, :3] + view.persp[3, 3], 1e-6)
-    P = _Painter(view, float(np.median(wd)), float(wd.min()),
-                 float(wd.max()), props.skel_view_persp,
-                 props.skel_view_shade, props.skel_view_fade)
+    P = _Painter(view, float(np.median(wd)), props.skel_view_persp,
+                 props.skel_view_shade, props.skel_view_hidden)
     R = P.radius
+
+    def L(lst, pad):
+        return np.asarray(lst, dtype=np.float64) + pad
+
+    el_a, el_b = L(e_l[0::2], tube * 2), L(e_l[1::2], tube * 2)
+    sl_a, sl_b = L(s_l[0::2], tube * 2), L(s_l[1::2], tube * 2)
+    vl, ml, rl, sl = (L(v_l, dot * 2), L(m_l, dot * 2), L(r_l, dot * 2),
+                      L(sel_l, dot * 2))
     # A dot sits just in front of its own joint; highlights just in front
     # of what they highlight.
     db = dot * 3.0
 
     if ol > 0:
         P.tubes(ea, eb, R(ea, tube, 0.6, 1.0, ol), R(eb, tube, 0.6, 1.0, ol),
-                _OUTLINE, flat=True)
-    P.tubes(ea, eb, R(ea, tube, 0.6), R(eb, tube, 0.6), ecol)
+                _OUTLINE, el_a, el_b, flat=True)
+    P.tubes(ea, eb, R(ea, tube, 0.6), R(eb, tube, 0.6), ecol, el_a, el_b)
     # Selected edges: wider, with a bright core.
     if ol > 0:
         P.tubes(sa, sb, R(sa, tube, 1.2, 1.3, ol), R(sb, tube, 1.2, 1.3, ol),
-                _OUTLINE, flat=True, bias=tube)
+                _OUTLINE, sl_a, sl_b, flat=True, bias=tube)
     P.tubes(sa, sb, R(sa, tube, 1.2, 1.3), R(sb, tube, 1.2, 1.3), _SEL,
-            bias=tube)
+            sl_a, sl_b, bias=tube)
     P.tubes(sa, sb, R(sa, tube, 0.6, 0.5), R(sb, tube, 0.6, 0.5),
-            _SEL_CORE, flat=True, bias=tube)
+            _SEL_CORE, sl_a, sl_b, flat=True, bias=tube)
     # Vertices with a multiplier: a coloured halo.
     P.discs(mc, R(mc, dot, 2.5, 2.0, 1.0),
-            np.asarray(m_col, dtype=np.float32).reshape(-1, 4), flat=True,
-            bias=db)
+            np.asarray(m_col, dtype=np.float32).reshape(-1, 4), ml,
+            flat=True, bias=db)
     # Unselected vertices stay small and grey...
     if ol > 0:
-        P.discs(vc, R(vc, dot, 2.2, 1.0, ol), _OUTLINE, flat=True, bias=db)
-    P.discs(vc, R(vc, dot, 2.2), _VERT, bias=db)
+        P.discs(vc, R(vc, dot, 2.2, 1.0, ol), _OUTLINE, vl, flat=True,
+                bias=db)
+    P.discs(vc, R(vc, dot, 2.2), _VERT, vl, bias=db)
     # ...the root a bit bigger...
     if ol > 0:
-        P.discs(rc, R(rc, dot, 3.5, 1.5, ol), _OUTLINE, flat=True, bias=db)
-    P.discs(rc, R(rc, dot, 3.5, 1.5), _ROOT, bias=db)
+        P.discs(rc, R(rc, dot, 3.5, 1.5, ol), _OUTLINE, rl, flat=True,
+                bias=db)
+    P.discs(rc, R(rc, dot, 3.5, 1.5), _ROOT, rl, bias=db)
     # ...and the selection is a bigger dot with a white ring.
     if ring > 1.0:
         if ol > 0:
-            P.discs(sc, R(sc, dot, 3.0, big * ring, ol), _OUTLINE,
+            P.discs(sc, R(sc, dot, 3.0, big * ring, ol), _OUTLINE, sl,
                     flat=True, bias=db)
-        P.discs(sc, R(sc, dot, 3.0, big * ring), _RING, flat=True, bias=db)
-    if ol > 0:
-        P.discs(sc, R(sc, dot, 3.0, big, ol * 0.8), _OUTLINE, flat=True,
+        P.discs(sc, R(sc, dot, 3.0, big * ring), _RING, sl, flat=True,
                 bias=db)
+    if ol > 0:
+        P.discs(sc, R(sc, dot, 3.0, big, ol * 0.8), _OUTLINE, sl,
+                flat=True, bias=db)
     P.discs(sc, R(sc, dot, 3.0, big),
-            np.asarray(sel_col, dtype=np.float32).reshape(-1, 4), bias=db)
+            np.asarray(sel_col, dtype=np.float32).reshape(-1, 4), sl,
+            bias=db)
 
     # Leave the GPU state exactly as we found it: Blender draws the
     # transform gizmo right after this handler.
