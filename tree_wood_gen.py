@@ -623,6 +623,18 @@ def _ring_gap(P, R, j, grow):
     return (L - eat) / L
 
 
+def _nearest_on_path(pts, p):
+    """Nearest point to `p` on the polyline `pts` ((n, 3) array)."""
+    q = np.array(p[:])
+    if len(pts) < 2:
+        return Vector(pts[0]) if len(pts) else p.copy()
+    a, d = pts[:-1], pts[1:] - pts[:-1]
+    l2 = np.maximum(np.einsum('ij,ij->i', d, d), 1e-18)
+    t = np.clip(np.einsum('ij,ij->i', q - a, d) / l2, 0.0, 1.0)
+    c = a + d * t[:, None]
+    return Vector(c[int(np.argmin(np.sum((c - q) ** 2, axis=1)))])
+
+
 def _relax_bends(path, lo, grow=1.0, thin=True, iters=60):
     """Make every pair of neighbouring rings clear each other on the
     inside of bends: points of crowded segments (close points, so the
@@ -651,20 +663,73 @@ def _relax_bends(path, lo, grow=1.0, thin=True, iters=60):
         R = [R[i] for i in keep]
         T_ = [T_[i] for i in keep]
         n = len(P)
+    P, ok = _relax_iter(P, R, lo, grow, iters, 0.2)
+    if not ok and n - lo > 4:
+        P = _relax_coarse(P, R, lo, grow, iters)
+    return [(P[i], R[i], T_[i]) for i in range(n)]
+
+
+def _relax_iter(P, R, lo, grow, iters, thr):
+    """The relaxation itself: points of segments with less than `thr`
+    inner-side room move towards their neighbours' midpoint. Returns
+    (points, every segment fits)."""
+    n = len(P)
     for _ in range(iters):
         bad = set()
         for j in range(n - 1):
-            if _ring_gap(P, R, j, grow) < 0.2:
+            if _ring_gap(P, R, j, grow) < thr:
                 for k in (j - 1, j, j + 1, j + 2):
                     if lo <= k < n - 1:
                         bad.add(k)
         if not bad:
-            break
+            return P, True
         newP = list(P)
         for k in bad:
             newP[k] = P[k].lerp((P[k - 1] + P[k + 1]) * 0.5, 0.5)
         P = newP
-    return [(P[i], R[i], T_[i]) for i in range(n)]
+    return P, False
+
+
+def _relax_coarse(P, R, lo, grow, iters):
+    """Dense rings on a tight bend (a twisted Oval / Lobes or a braid is
+    densified to hundreds of rings; high Smoothness): the point-by-point
+    relaxation crawls — it rounds a corner over k points in ~k² passes —
+    and ran out of passes with the rings still crossing: a fold, which
+    the union turned into a flat broken patch on the bark. So: relax a
+    COARSE copy of the path (points ~3/4 radius apart, which converges
+    in a few passes), put every point back on that rounded path at its
+    own place along the length, and polish."""
+    n = len(P)
+    cum = [0.0]
+    for i in range(1, n):
+        cum.append(cum[-1] + (P[i] - P[i - 1]).length)
+    first = max(lo - 1, 0)
+    keep = list(range(first + 1))
+    for i in range(first + 1, n - 1):
+        h = 0.75 * max(R[i], R[keep[-1]]) * grow
+        if cum[i] - cum[keep[-1]] >= h and cum[-1] - cum[i] >= 0.5 * h:
+            keep.append(i)
+    keep.append(n - 1)
+    if len(keep) - first < 3:
+        return P
+    cP, _ok = _relax_iter([P[i] for i in keep], [R[i] for i in keep],
+                          min(lo, len(keep) - 1), grow, max(iters, 400),
+                          0.3)
+    out = list(P)
+    m = len(keep)
+    for c in range(first, m - 1):
+        i0, i1 = keep[c], keep[c + 1]
+        span = cum[i1] - cum[i0]
+        if span < 1e-12:
+            continue
+        p0 = cP[c - 1] if c > 0 else cP[c] * 2 - cP[c + 1]
+        p3 = cP[c + 2] if c + 2 < m else cP[c + 1] * 2 - cP[c]
+        for i in range(max(i0 + 1, lo), i1):
+            out[i] = _catmull(p0, cP[c], cP[c + 1], p3,
+                              (cum[i] - cum[i0]) / span)
+        if i0 >= lo:
+            out[i0] = cP[c]
+    return _relax_iter(out, R, lo, grow, iters, 0.2)[0]
 
 
 def _knob_tail(path, r_k, seg, cfg, rng, abs_r=0.0, abs_len=0.0):
@@ -1020,6 +1085,7 @@ def generate(skel_obj, root_index, cfg, twigs=None):
     ovals = {}         # id → oval amount (the child clamp needs the parent's)
     rmuls = {}         # id → radius multiplier (same)
     base_parents = {it["parent_id"] for it in items if it.get("at_base")}
+    relaxed = set()    # ids whose path _relax_bends moved (junctions follow)
     shapes = {}        # id → the branch's Oval / Lobes section along its path
 
     ranges = []        # per branch: (id, first vert, end vert, sides)
@@ -1081,6 +1147,21 @@ def generate(skel_obj, root_index, cfg, twigs=None):
             path = [(p + wobble_f(p) * ((1.0 - j / max(m_, 1)) if is_twig
                                         else 1.0), r, t)
                     for j, (p, r, t) in enumerate(path)]
+
+        # The parent's path was moved off its skeleton by _relax_bends
+        # (a tight bend is rounded; the tube can cut the corner by more
+        # than its radius): the junction follows it. Left at the skeleton
+        # vertex the child started OUTSIDE its parent there, and its
+        # capped base showed as a flat patch on the bark.
+        if has_parent and it.get("parent_id") in relaxed:
+            par = uv_track.get(it["parent_id"])
+            if par is not None:
+                if par[2] is None:
+                    par[2] = np.array([p[:] for p in par[0]])
+                q = _nearest_on_path(par[2], path[0][0])
+                if (q - path[0][0]).length > 0.05 * max(
+                        it.get("par_r", 0.0), 1e-6):
+                    path[0] = (q, path[0][1], path[0][2])
 
         # ── Weld: start the tube where the path leaves the parent ─────
         cum = _cum_len(path)
@@ -1247,11 +1328,16 @@ def generate(skel_obj, root_index, cfg, twigs=None):
         # Rings must not cross on the inside of a bend (the tube folds into
         # itself where the bend is tighter than the radius).
         if not is_twig and len(path) >= 3:
+            before = path
             path = _relax_bends(path, 2 if has_parent else 1,
                                 (1.0 + e_ov) * (1.0 + max(0.0, lobe_d))
                                 * (1.0 + (cfg.noise if cfg.noise > 0
                                           else 0.0)),
                                 thin=strands is None and not twisting)
+            if len(path) != len(before) or any(
+                    (a[0] - b[0]).length_squared > (0.05 * a[1]) ** 2
+                    for a, b in zip(before, path)):
+                relaxed.add(it["id"])
             cum = _cum_len(path)
 
         # ── Frames (parallel transport) ───────────────────────────────

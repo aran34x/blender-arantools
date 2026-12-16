@@ -197,7 +197,15 @@ bases, roots too thin to close the trunk base (step + hole under it).
 `_relax_bends` (before the frames, not twigs): rings must clear each
 other on the inside of a bend (`_ring_gap`: segment − r·tan(θ/2) at both
 ends ≥ 20 %); close bent points are dropped (not for twisted shapes),
-then crowded points relax towards their neighbours' midpoint. Shaped rings get normals from
+then crowded points relax towards their neighbours' midpoint. If that
+runs out of passes (dense rings: twisted shapes, braids, high Smoothness
+— it needs ~k² passes to round a corner over k points; the rings stayed
+crossed = a fold), `_relax_coarse` relaxes a coarse copy (points ¾ r
+apart), puts every point back on it (Catmull-Rom, same place along the
+length) and polishes. A relaxed path can leave its skeleton by more than
+a radius, so a child of a `relaxed` parent starts at the nearest point
+of the parent's FINAL path (`_nearest_on_path`), not at the skeleton
+vertex — there its capped base sat outside the bark (flat patch). Shaped rings get normals from
 the ring neighbours (same block as noise).
 
 **Twister** (skeleton edges flagged `arantools_twister` or SHARP, drawn
