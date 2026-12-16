@@ -174,6 +174,13 @@ multiplier × the parent's REAL width across the child at that ring
 worst case (1 − shape amount) only for braids or a child running along
 the parent). Roots at the trunk's first vertex ignore the trunk's shape
 (no bark to stay inside; they close the capped base together).
+**Rooted trunk foot**: a trunk with roots at its first vertex ends in a
+DOME below it (`FOOT_DOME` 0.6 r deep, `FOOT_RINGS`), not a flat cap, and
+those roots get a ROOT FLARE: after the hidden ring (which keeps its
+clamp — at full radius the roots' rims crossed into a crinkled seam)
+they widen towards the trunk's radius, fading over `ROOT_FLARE` (2.5)
+trunk radii. Roots are thinner than the trunk (Branch Start), so the
+flat cap's rim stood out as a collar ring above them (SpringTree).
 Wood Variety / Twist / Twister / Knobs / Noise sliders have SOFT limits
 only (he wants to type any value); the generator keeps it valid instead:
 Oval ≤ 0.95, thickness multiplier ≥ 0.05, lobe factor ≥ 0.05, knob

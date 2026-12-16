@@ -180,6 +180,9 @@ def _smooth(x):
 
 
 BASE_GROW = 0.12     # radius a child may gain per metre from its hidden base
+FOOT_DOME = 0.6      # depth of a rooted trunk's rounded foot, in base radii
+ROOT_FLARE = 2.5     # roots at the trunk base widen to the trunk over this many trunk radii
+FOOT_RINGS = 4       # rings of that dome
 SHAPE_FADE = 3.0     # a child's Oval / Lobes / braid fades in over this many
 #                      base radii: it leaves its parent ROUND (see generate)
 
@@ -1283,6 +1286,39 @@ def generate(skel_obj, root_index, cfg, twigs=None):
                 if path[j][1] <= lim:
                     break          # free from here on
                 path[j] = (path[j][0], lim, path[j][2])
+            if it.get("at_base"):
+                # ROOT FLARE: roots at the trunk's first vertex widen
+                # towards the trunk's own radius next to it, so together
+                # they cover the trunk's foot (thinner roots left its rim
+                # standing out as a collar). The hidden ring keeps its
+                # clamp: at full radius the rims of all the roots crossed
+                # each other and the trunk — a crinkled seam.
+                r_t = it["par_r"] * rmuls.get(pid, 1.0)
+                fl = min(ROOT_FLARE * r_t, cum[-1] * 0.5)
+                if fl > 1e-9:
+                    path = [path[0]] + [
+                        (p, max(r, r_t * (1.0 - _smooth(c / fl)))
+                         if c < fl else r, t)
+                        for (p, r, t), c in zip(path[1:], cum[1:])]
+
+        # A trunk with roots at its first vertex ends in a DOME below it,
+        # not a flat cap: the roots are thinner than the trunk (Branch
+        # Start, the hidden-ring clamp), so the cap's rim overhung them —
+        # a hard collar ring all round where the trunk meets the roots.
+        if (not has_parent and it["id"] in base_parents and len(path) >= 2
+                and path[0][1] > 1e-6):
+            p0, r0, t0 = path[0]
+            d0 = path[1][0] - p0
+            if d0.length_squared > 1e-12:
+                d0.normalize()
+                depth = FOOT_DOME * r0
+                foot = []
+                for k in range(FOOT_RINGS, 0, -1):
+                    a_ = 0.5 * math.pi * k / (FOOT_RINGS + 0.5)
+                    foot.append((p0 - d0 * (depth * math.sin(a_)),
+                                 r0 * math.cos(a_), t0))
+                path = foot + path
+                cum = _cum_len(path)
 
         # ── Knob: the branch ends in a short swollen stub with a cut end
         knob = it.get("knob_r") is not None and not is_twig
