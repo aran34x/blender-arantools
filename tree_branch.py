@@ -845,13 +845,27 @@ class ARANTOOLS_TreeBranch_Props(bpy.types.PropertyGroup):
         name="Virtual per Twig", description="Invisible twigs per real "
         "twig", default=3, min=1, soft_max=10, max=50)
     leaf_virtual_length: bpy.props.FloatProperty(
-        name="Length", description="Virtual twig length, as a share of "
-        "its real twig", default=0.5, min=0.02, soft_max=1.5,
+        name="Length", description="Fan from Tips: virtual twig length, "
+        "as a share of its real twig", default=0.5, min=0.02, soft_max=1.5,
         subtype='FACTOR')
     leaf_virtual_angle: bpy.props.FloatProperty(
-        name="Angle", description="How far virtual twigs lean away from "
-        "their twig: 0 = along it, 90° = straight out to the side",
-        default=1.05, min=0.0, max=3.1416, subtype='ANGLE')
+        name="Angle", description="Fan from Tips: how wide the fan opens "
+        "around the twig's direction",
+        default=0.8, min=0.0, max=3.1416, subtype='ANGLE')
+    leaf_virtual_along: bpy.props.FloatProperty(
+        name="Along", description="Lengthwise spread: how far a virtual "
+        "twig's end runs along its twig, as a share of the twig's length. "
+        "0 = square to the twig, negative = leaning back", default=0.15,
+        soft_min=-1.0, soft_max=1.5)
+    leaf_virtual_out: bpy.props.FloatProperty(
+        name="Out", description="Radius-wise spread: how far a virtual "
+        "twig's end stands out to the side of its twig, as a share of "
+        "the twig's length", default=0.5, min=0.0, soft_max=1.5)
+    leaf_virtual_random: bpy.props.FloatProperty(
+        name="Random", description="Randomness of the virtual twigs: "
+        "where they start, which way round the twig they point, and how "
+        "far Along and Out they reach. 0 = a regular spiral", default=0.5,
+        min=0.0, max=1.0, subtype='FACTOR')
     leaf_spread_radius: bpy.props.FloatProperty(
         name="Radius", description="How far leaves are pushed (for a 10 m "
         "tree)", default=0.3, min=0.0, soft_max=3.0, unit='LENGTH')

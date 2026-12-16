@@ -169,7 +169,10 @@ class LeafSettings:
         "spread_mode": ("leaf_spread", 'TWIGS'),
         "virt_count": ("leaf_virtual_count", 3),
         "virt_length": ("leaf_virtual_length", 0.5),
-        "virt_angle": ("leaf_virtual_angle", 1.05),
+        "virt_angle": ("leaf_virtual_angle", 0.8),
+        "virt_along": ("leaf_virtual_along", 0.15),
+        "virt_out": ("leaf_virtual_out", 0.5),
+        "virt_random": ("leaf_virtual_random", 0.5),
         "spread_radius": ("leaf_spread_radius", 0.3),
         "normal_noise": ("leaf_normal_noise", 0.0),
         "normal_noise_scale": ("leaf_normal_noise_scale", 1.0),
@@ -204,6 +207,7 @@ CARD_ONLY_PROPS = (
     "leaf_hemisphere_cut", "leaf_debug", "leaf_on_branches",
     "leaf_branch_levels", "leaf_spread", "leaf_virtual_count",
     "leaf_virtual_length", "leaf_virtual_angle", "leaf_spread_radius",
+    "leaf_virtual_along", "leaf_virtual_out", "leaf_virtual_random",
     "leaf_normal_noise", "leaf_normal_noise_scale",
     "leaf_normal_spheres", "leaf_normal_seed", "leaf_sphere_blend")
 
@@ -1087,19 +1091,25 @@ def _noise_vec(pts, scale, seed):
 
 def _virtual_twigs(cfg, rng, holders, fan=False):
     """Invisible twigs for the leaves only (never in the wood).
-    VIRTUAL: Count per holder, like side shoots: evenly spaced from Start
-    to the tip, each turned a golden angle further AROUND the holder (so
-    they fill the space around it, not just its length), leaving it at
-    about Angle, shorter towards the tip and bending gently up and
-    forward. FAN: all from the tip, spread in a cone of up to Angle.
-    Length × the holder's length."""
+    VIRTUAL: Count side shoots per holder, evenly spaced from Start to
+    the tip and each turned a golden angle further AROUND the holder. A
+    shoot's end sits `Along` × the holder's length further along the
+    holder and `Out` × that length straight out to the side, so the two
+    are independent (Along 0 = square to the twig). `Random` jitters
+    where it starts, which way round it points and both reaches; the
+    shoots get a little shorter towards the tip and lift slightly.
+    FAN: all from the tip, in a cone of up to Angle, Length × the
+    holder's length."""
     from mathutils import Vector
     ns = len(holders[0]["path"])
     per = max(1, int(cfg.virt_count))
     ang = float(cfg.virt_angle)
     vlen = max(0.02, cfg.virt_length)
+    along = float(cfg.virt_along)
+    reach = max(0.0, float(cfg.virt_out))
+    rnd = max(0.0, min(1.0, float(cfg.virt_random)))
     kk = np.arange(ns) / (ns - 1)
-    lift = np.array((0.0, 0.0, 0.35))
+    up = np.array((0.0, 0.0, 1.0))
     out = []
     for tw in holders:
         P = np.array([tuple(p) for p, _r, _t in tw["path"]], dtype=float)
@@ -1117,12 +1127,14 @@ def _virtual_twigs(cfg, rng, holders, fan=False):
         else:
             s0 = max(0.0, min(0.95, tw.get("start", cfg.twig_start)))
             j = np.arange(per)
-            w = (j + 0.5 + rng.uniform(-0.35, 0.35, per)) / per
+            w = np.clip((j + 0.5 + rng.uniform(-0.5, 0.5, per) * rnd) / per,
+                        0.0, 1.0)
             u = s0 + (1 - s0) * w
             phi = (rng.uniform(0.0, 2 * math.pi) + j * 2.39996
-                   + rng.uniform(-0.4, 0.4, per))
-            a = np.minimum(ang * rng.uniform(0.8, 1.15, per), math.pi)
-            ln = L * vlen * (1 - 0.5 * w) * rng.uniform(0.8, 1.0, per)
+                   + rng.uniform(-math.pi, math.pi, per) * rnd)
+            size = L * (1 - 0.35 * w)
+            fwd = along * size * (1 + rng.uniform(-0.6, 0.6, per) * rnd)
+            sid = reach * size * (1 + rng.uniform(-0.6, 0.6, per) * rnd)
         x = u * (ns - 1)
         i0 = np.minimum(x.astype(np.int64), ns - 2)
         ab = P[i0 + 1] - P[i0]
@@ -1131,19 +1143,17 @@ def _virtual_twigs(cfg, rng, holders, fan=False):
         F = _frames(t)
         side = (F[:, :, 0] * np.cos(phi)[:, None]
                 + F[:, :, 1] * np.sin(phi)[:, None])
-        d = t * np.cos(a)[:, None] + side * np.sin(a)[:, None]
         if fan:
+            d = t * np.cos(a)[:, None] + side * np.sin(a)[:, None]
             pts = q[:, None, :] + d[:, None, :] * (
                 ln[:, None, None] * kk[None, :, None])
         else:
-            # Starts at the angle, then bends towards the light and the
-            # holder's own direction, like a real side shoot.
-            dirs = _norm(d[:, None, :] + (lift[None, None, :] + t[:, None, :]
-                                          * 0.15) * kk[None, :, None])
-            pts = np.empty((per, ns, 3))
-            pts[:, 0] = q
-            pts[:, 1:] = q[:, None, :] + np.cumsum(
-                dirs[:, :-1] * (ln / (ns - 1))[:, None, None], axis=1)
+            end = t * fwd[:, None] + side * sid[:, None]
+            # A slight lift towards the light, growing along the shoot
+            # (k²), so the base still leaves the twig where Out says.
+            lift = up[None, :] * (0.12 * np.linalg.norm(end, axis=1))[:, None]
+            pts = (q[:, None, :] + end[:, None, :] * kk[None, :, None]
+                   + lift[:, None, :] * (kk ** 2)[None, :, None])
         for i in range(per):
             out.append({"path": [(Vector(pts[i, k]), r0 * (1 - kk[k]),
                                   float(kk[k])) for k in range(ns)],
