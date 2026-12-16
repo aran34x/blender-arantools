@@ -405,7 +405,11 @@ rebuilds. Steps in `plan()`:
    - No active object, a non-tree, or NOTHING SELECTED in Object Mode
      (`_nothing_selected`; Blender keeps an active object after a
      deselect): the panel is only the scene's trees (`_draw_tree_list`:
-     name field + select, `arantools.tree_pick`) and **New Tree**
+     name field + eye + select, `arantools.tree_pick`; the eye,
+     `arantools.tree_toggle_tree` → `set_tree_hidden`, flips the tree
+     collection's view-layer eye so parts keep their own hide state, and
+     clears the selection / active object of that tree; state read by
+     `tree_hidden`, nothing stored; Select shows a hidden tree first) and **New Tree**
      (`tree_make(new=True)`, ignores the active object). Exception: a
      HIDDEN active tree part (everything hidden) keeps the tree's panel
      and eye row; `keep_selection` re-selects it once it is shown again.
