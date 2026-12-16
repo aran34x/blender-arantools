@@ -39,6 +39,7 @@ from . import tree_wood_gen as _gen
 from . import tree_leaves_gen as _lg
 from . import tree_sculpt as _sculpt
 from . import tree_normals_gen as _ngen
+from . import tree_leaf_cards as _lc
 
 active_obj = _tb.active_obj
 
@@ -250,6 +251,9 @@ def tree_of(obj):
         sk = obj.get(key)
         if is_tree(sk):
             return sk
+    sk = _lc.tree_of_card(obj)          # a leaf Card Shape of a tree
+    if sk is not None:
+        return sk
     m = find_group_mod(obj, _uv.GEONODE_LEAVES_NAME) \
         if obj.type == 'MESH' else None
     if m is not None:
@@ -402,6 +406,7 @@ def plan_leaves(tree, props, root, depsgraph=None, twigs_from=None, **over):
     if cfg.method == 'TWIGS' and cfg.on_branches:
         cfg.branch_paths = _outer_branch_paths(
             tree, root, props.wood_thickness, props.leaf_branch_levels)
+    cfg.card_templates = _lc.templates(tree)
     return _lg.plan(tree, vol, segs, trunk_r, cfg, dg,
                     guides=guides_of(tree),
                     normals_obj=normals_mesh_of(tree),
@@ -1207,7 +1212,8 @@ def _signature(obj, props):
              else None,
              (nm.name, _volume_geometry_sig(nm),
               tuple(tuple(r) for r in nm.matrix_world))
-             if nm is not None else None)
+             if nm is not None else None,
+             _lc.signature(obj))
     if props.leaf_twig_dir_curves or props.leaf_twig_dir_point:
         leaf = leaf + cards[1:]     # guides / target steer the twigs too
     vol = volume_of(obj)
@@ -1310,6 +1316,11 @@ def _watch():
                       and active == guides_of(tree))
         if guide_edit and active.mode == 'EDIT' and active.type == 'CURVE':
             active.update_from_editmode()     # edit-curve → its data
+        # A leaf Card Shape being edited (mesh or UVs): leaves follow.
+        card_edit = _lc.editing_card(tree, active)
+        if card_edit:
+            active.update_from_editmode()
+            guide_edit = True
         if (not editing and not guide_edit and active is not None
                 and active.mode != 'OBJECT'):
             return 0.25
@@ -2692,6 +2703,13 @@ def _draw_leaves_box(layout, tree, props):
         if b is not None:
             _leaf_cards(b, props)
 
+    def shapes():
+        _h, b = _stack_block(stack, context.window_manager,
+                             "arantools_ui_card_shapes",
+                             "Card Shapes & UVs", 'UV')
+        if b is not None:
+            _lc.draw_block(b, tree, props, context)
+
     def normals():
         _h, b = _stack_block(stack, props, "ui_leaf_shading", "Normals",
                              'NORMALS_VERTEX')
@@ -2705,9 +2723,9 @@ def _draw_leaves_box(layout, tree, props):
             _leaf_guides(b, tree, props)
 
     if first:
-        steps = (cards, direction, normals)
+        steps = (cards, shapes, direction, normals)
     else:
-        steps = (clumps, cards, direction, normals)
+        steps = (clumps, cards, shapes, direction, normals)
         stack.label(text="Twigs: see the Twigs tab.", icon='OUTLINER_OB_CURVES')
     for step in steps:
         step()
@@ -3460,6 +3478,9 @@ def window_cards(context):
                  else "Leaves: Cards", 'MESH_PLANE',
                  lambda layout, tree, props, context:
                  _leaf_cards(layout, props))
+        shapes = ("leaf_card_shapes", "Leaves: Card Shapes & UVs", 'UV',
+                  lambda layout, tree, props, context:
+                  _lc.draw_block(layout, tree, props, context))
         normals = ("leaf_shading", "Leaves: Normals", 'NORMALS_VERTEX',
                    lambda layout, tree, props, context:
                    _leaf_normals(layout, tree, props))
@@ -3474,9 +3495,9 @@ def window_cards(context):
                 _twig_direction(layout, tree, props))
         cards += [twigs, tdir]
         if first:
-            cards += [kards, guides, normals]
+            cards += [kards, shapes, guides, normals]
         else:
-            cards += [clumps, kards, guides, normals]
+            cards += [clumps, kards, shapes, guides, normals]
     cards += [("lods", "LODs", 'MOD_DECIM', _card_lods),
               ("advanced", "Advanced", 'PREFERENCES', _card_advanced)]
     # The main card is pinned: always top left.
@@ -3579,10 +3600,12 @@ def register():
         description="The generated wood mesh of this tree",
         type=bpy.types.Object,
     )
+    _lc.register()
     _start_watcher()
 
 
 def unregister():
+    _lc.unregister()
     for name in ("arantools_knob_size", "arantools_knob_stub"):
         if hasattr(bpy.types.WindowManager, name):
             delattr(bpy.types.WindowManager, name)
