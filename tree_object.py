@@ -2410,8 +2410,34 @@ VIS_PARTS = (('SKELETON', "Skeleton"), ('TRUNK', "Trunk"),
              ('TWIGS', "Twigs"), ('LEAVES', "Leaves"), ('VOLUME', "Volume"))
 
 
+def tree_vert_counts(tree):
+    """(total, wood, leaves) vertex counts of the generated meshes. Read
+    straight from the mesh data (a stored length, no evaluation), so the
+    panel can show it on every redraw and it is never out of date."""
+    n = []
+    for o in (wood_of(tree), leaves_obj_of(tree)):
+        try:
+            n.append(len(o.data.vertices)
+                     if o is not None and o.type == 'MESH' else 0)
+        except ReferenceError:
+            n.append(0)
+    return n[0] + n[1], n[0], n[1]
+
+
+def _vert_count_row(layout, tree):
+    total, wood, leaves = tree_vert_counts(tree)
+    row = layout.row()
+    row.label(text=f"{total:,} verts", icon='VERTEXSEL')
+    sub = row.row()
+    sub.alignment = 'RIGHT'
+    sub.active = False
+    sub.label(text=f"wood {wood:,}  ·  leaves {leaves:,}")
+
+
 def _visibility_row(layout, tree):
-    """One eye button per part, independent (top of the Tree panel)."""
+    """One eye button per part, independent (top of the Tree panel),
+    under the tree's total vertex count."""
+    _vert_count_row(layout, tree)
     row = layout.row(align=True)
     parts = VIS_PARTS
     if normals_mesh_of(tree) is not None:
