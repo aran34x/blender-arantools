@@ -3236,7 +3236,7 @@ def _show_marks(context):
                     sp.overlay.show_edge_sharp = True
 
 
-def _edit_skeleton(context, tree):
+def _edit_skeleton(context, tree, select_mode='EDGE'):
     if tree.mode == 'EDIT':
         return True
     if context.active_object is not tree:
@@ -3247,7 +3247,11 @@ def _edit_skeleton(context, tree):
         tree.select_set(True)
         context.view_layer.objects.active = tree
     bpy.ops.object.mode_set(mode='EDIT')
-    bpy.ops.mesh.select_mode(type='EDGE')
+    if select_mode:
+        # NOT for the plain Edit button: going to edge select drops
+        # every selected vertex that has no selected edge, so a single
+        # picked vertex (and with it the gizmo) was lost on entering.
+        bpy.ops.mesh.select_mode(type=select_mode)
     _show_marks(context)
     return False
 
@@ -3316,8 +3320,10 @@ The skeleton is drawn on top of the wood while you edit it"""
             self.report({'WARNING'}, "Show the skeleton first (eye row).")
             return {'CANCELLED'}
         if tree.mode != 'EDIT':
-            _edit_skeleton(context, tree)
-            bpy.ops.mesh.select_mode(type='VERT')
+            _edit_skeleton(context, tree, select_mode=None)
+            if not context.tool_settings.mesh_select_mode[0]:
+                # edge -> vertex keeps the selection
+                bpy.ops.mesh.select_mode(type='VERT')
         return {'FINISHED'}
 
 
