@@ -169,7 +169,11 @@ one smooth `noise_vector` field evaluated at the ORIGINAL position, so a
 child's first point (= the parent's junction point) moves with the
 parent (twigs fade it out towards their clump end); Oval squashes the
 ring. A child's hidden base ring clamp includes the parent's
-multiplier × (1 − shape amount).
+multiplier × the parent's REAL width across the child at that ring
+(`_parent_room`: its Oval / Lobes section, turned by the twist there;
+worst case (1 − shape amount) only for braids or a child running along
+the parent). Roots at the trunk's first vertex ignore the trunk's shape
+(no bark to stay inside; they close the capped base together).
 Wood Variety / Twist / Twister / Knobs / Noise sliders have SOFT limits
 only (he wants to type any value); the generator keeps it valid instead:
 Oval ≤ 0.95, thickness multiplier ≥ 0.05, lobe factor ≥ 0.05, knob
@@ -182,8 +186,14 @@ exponent), all turned along the branch by `Twist` (deg/m, Random,
 Right/Left/Random); `Twist Noise` rotates the noise sample point,
 `Twist Bark UVs` shifts UVMap U per ring. A twisted shape is densified so a ring turns
 it ≤ 1/8 of its symmetry period (lobes 2π/n, oval π; ≤ ~800 rings) —
-long segments otherwise sheared the faces into folds; a child's hidden
-base ring is also divided by its own max shape factor.
+long segments otherwise sheared the faces into folds.
+**Shape fade** (`SHAPE_FADE` = 3 base radii, per-ring `A.sf`): a child
+leaves its parent ROUND and takes its Oval / Lobes / braid along the
+fade, and a trunk with roots at its first vertex fades the same way at
+its foot. Never shrink a base for its own shape again: dividing the
+hidden ring by the child's max shape factor (and × the parent's thinnest
+side) left a third of the radius, regrown at `BASE_GROW` → pinched
+bases, roots too thin to close the trunk base (step + hole under it).
 `_relax_bends` (before the frames, not twigs): rings must clear each
 other on the inside of a bend (`_ring_gap`: segment − r·tan(θ/2) at both
 ends ≥ 20 %); close bent points are dropped (not for twisted shapes),
