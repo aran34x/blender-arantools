@@ -1072,6 +1072,19 @@ class ARANTOOLS_TreeBranch_Props(bpy.types.PropertyGroup):
         name="Outline", description="Width of the black outline around "
         "tubes and dots, in pixels. 0 = none", default=1.3, min=0.0,
         soft_max=5.0, max=12.0)
+    skel_view_persp: bpy.props.FloatProperty(
+        name="Perspective", description="Exaggerates how much the tubes "
+        "and dots shrink with distance. 0 = true size only, higher = "
+        "near parts much thicker than far ones",
+        default=1.0, min=0.0, soft_max=3.0, max=5.0)
+    skel_view_shade: bpy.props.FloatProperty(
+        name="Roundness", description="Shades the tubes and dots darker "
+        "towards their sides, so they read as round", default=0.4,
+        min=0.0, max=1.0, subtype='FACTOR')
+    skel_view_fade: bpy.props.FloatProperty(
+        name="Depth Fade", description="Darkens the parts of the "
+        "skeleton that are further away", default=0.45, min=0.0,
+        max=0.9, subtype='FACTOR')
     ui_skel_view: bpy.props.BoolProperty(
         name="Sizes", description="Show or hide the size settings of the "
         "skeleton view", default=False)

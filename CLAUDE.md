@@ -560,12 +560,19 @@ POINT.
   vertices with a multiplier get a yellow (radius) / purple (twist)
   halo. Blender's own edit overlay is under the dim, so the handler
   draws the selection itself. **Edit** button = `tree_edit_skeleton`.
-  Everything is camera-facing TRIANGLES in world space (numpy:
-  `_draw_tubes` strips, `_draw_discs` round fans): the half-width is a
-  WORLD size (skeleton bbox diagonal × 0.0012 × Thickness) so edges thin
-  out with distance like tubes, clamped to a minimum in pixels
-  (`_radius`, `_View.px_per_unit`); outlines add pixels. He asked for
-  tubes + round points instead of fixed-pixel lines / square points.
+  Everything is camera-facing TRIANGLES in world space, collected by
+  `_Painter` (numpy: `tubes` strips, `discs` round fans) and drawn in
+  ONE batch sorted far → near (painter's algorithm, key = clip w, then
+  layer order), so near parts overlap far ones while all of it stays on
+  top of the wood. Half-width = WORLD size (skeleton bbox diagonal ×
+  0.0012 × Tube Thickness) × (median depth / depth)^Perspective
+  (`skel_view_persp`, exaggerates the shrink), min size in pixels;
+  outlines add pixels; antialiasing = a 1 px alpha feather in the
+  geometry; `Roundness` darkens tube sides / dot rims, `Depth Fade`
+  darkens far parts. Sizes block: tube, point, selected, ring, outline.
+  The handler restores the GPU state it found and never touches the
+  matrix stacks (the gizmo is drawn right after it). He asked for all of
+  this: tubes not lines, round antialiased points, overlap + 3D shrink.
 - **Push In / Out** (`tree_push_view`): modal, moves the selected verts
   along the view's forward axis; mouse X drag (≈1:1 at the selection's
   depth), Shift slow, Ctrl 0.1 steps, typed value; works from the
