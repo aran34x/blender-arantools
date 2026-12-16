@@ -2847,6 +2847,15 @@ def _draw_leaves_box(layout, tree, props):
             _leaf_flutter(b, tree)
 
 
+def _short_count(n):
+    """12,345 → '12.3k' (the list rows are narrow)."""
+    if n < 1000:
+        return str(n)
+    if n < 1_000_000:
+        return f"{n / 1000:.1f}k"
+    return f"{n / 1_000_000:.2f}M"
+
+
 def _tree_icon(tree):
     """The tree collection's icon, in its outliner colour tag."""
     coll = tree_collection(tree)
@@ -2864,7 +2873,14 @@ def _draw_tree_list(layout, context):
     button that selects it."""
     trees = [o for o in context.scene.objects if is_tree(o)]
     box = layout.box()
-    box.label(text=f"Trees ({len(trees)})", icon='OUTLINER_OB_CURVES')
+    head = box.row()
+    head.label(text=f"Trees ({len(trees)})", icon='OUTLINER_OB_CURVES')
+    if trees:
+        total = sum(tree_vert_counts(t)[0] for t in trees)
+        sub = head.row()
+        sub.alignment = 'RIGHT'
+        sub.active = False
+        sub.label(text=f"{total:,} verts")
     if not trees:
         box.label(text="No trees yet: New Tree below.")
         return
@@ -2875,6 +2891,10 @@ def _draw_tree_list(layout, context):
         name = row.row(align=True)
         name.active = not hidden        # greyed like in the outliner
         name.prop(t, "name", text="", icon=_tree_icon(t))
+        cnt = row.row(align=True)
+        cnt.alignment = 'RIGHT'
+        cnt.active = not hidden
+        cnt.label(text=_short_count(tree_vert_counts(t)[0]))
         row.operator("arantools.tree_toggle_tree", text="",
                      icon='HIDE_ON' if hidden else 'HIDE_OFF',
                      depress=not hidden).tree_name = t.name
