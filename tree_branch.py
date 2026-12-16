@@ -145,6 +145,26 @@ def build_branches(mesh, root_index):
 # Names match Blender's built-in curve attributes where possible — when the
 # skeleton is later converted Mesh→Curve in geonodes, `radius` and `tilt`
 # carry over to the curve's native sockets.
+# Per-vertex multipliers the artist sets on the Skeleton tab (Edit Mode,
+# selected vertices). POINT FLOAT, stored as (multiplier - 1) so a vertex
+# that never got a value (new / extruded from an unset one) reads x1.
+RADIUS_MUL_ATTR = "arantools_radius_mul"
+TWIST_MUL_ATTR = "arantools_twist_mul"
+
+
+def read_vertex_muls(mesh, name):
+    """The per-vertex multiplier `name` (RADIUS_MUL_ATTR / TWIST_MUL_ATTR)
+    as a list, 1.0 where unset."""
+    n = len(mesh.vertices)
+    a = mesh.attributes.get(name)
+    if a is None or a.domain != 'POINT' or a.data_type != 'FLOAT' \
+            or len(a.data) != n:
+        return [1.0] * n
+    out = [0.0] * n
+    a.data.foreach_get("value", out)
+    return [1.0 + v for v in out]
+
+
 _ATTR_SPEC = [
     # branch_id / branch_depth live on EDGE domain — each edge belongs to
     # exactly one branch, so geonodes can group/separate by branch without
@@ -1021,6 +1041,20 @@ class ARANTOOLS_TreeBranch_Props(bpy.types.PropertyGroup):
         # curve and clicking Recalculate would keep the old radii.
         default=False,
     )
+    # ── Skeleton view while editing (tree_skeleton_view overlay) ──
+    skel_view_show: bpy.props.BoolProperty(
+        name="Clear Skeleton View", description="In Edit Mode, draw the "
+        "skeleton on top of everything (the wood can't hide it), thick "
+        "and coloured by branch level: knobs red, twisters cyan, "
+        "selection orange, root green, vertices with a Radius × yellow "
+        "/ Twist × purple halo", default=True)
+    skel_view_dim: bpy.props.FloatProperty(
+        name="Dim Scene", description="Darken the rest of the viewport "
+        "(wood, leaves, background) while the skeleton is edited",
+        default=0.45, min=0.0, max=0.9, subtype='FACTOR')
+    skel_view_width: bpy.props.FloatProperty(
+        name="Line Width", description="Skeleton line thickness in "
+        "pixels", default=3.0, min=1.0, max=10.0)
     preserve_tilt: bpy.props.BoolProperty(
         name="Preserve Manual Tilt",
         description="Keep existing per-vertex tilt values from a previous "
@@ -1223,6 +1257,8 @@ def bake_skeleton(obj, props, root_index):
     n_v = len(bm.verts)
     branch_t       = [0.0]   * n_v
     radius         = [0.0]   * n_v
+    radius_base    = [0.0]   * n_v    # before the per-vertex Radius x
+    r_mul          = read_vertex_muls(obj.data, RADIUS_MUL_ATTR)
     tilt           = [0.0]   * n_v
     is_root        = [False] * n_v
     is_root[root.index] = True
@@ -1285,8 +1321,10 @@ def bake_skeleton(obj, props, root_index):
             start_r = props.base_radius
         else:
             # Inherit from the parent's radius at the junction vertex
-            # — already computed since we iterate parent-first.
-            start_r = radius[b["entry_vert_idx"]] * props.branch_start
+            # — already computed since we iterate parent-first. The
+            # junction's own Radius x is left out: it shapes the parent
+            # there, children keep their size (select them too to scale).
+            start_r = radius_base[b["entry_vert_idx"]] * props.branch_start
 
         # Per-branch pivot: the X/Y/Z of the branch's FIRST vertex
         # (vert_indices[0]). On the skeleton this is the root vertex
@@ -1326,7 +1364,8 @@ def bake_skeleton(obj, props, root_index):
                 curve_label = CURVE_BRANCH
             multiplier = _eval_taper(taper_curves, curve_label, t)
             branch_t[vi]      = t
-            radius[vi]        = start_r * max(0.0, multiplier)
+            radius_base[vi]   = start_r * max(0.0, multiplier)
+            radius[vi]        = radius_base[vi] * max(0.0, r_mul[vi])
             tilt[vi]          = 0.0
             branch_base_x[vi] = base_x
             branch_base_y[vi] = base_y

@@ -400,6 +400,8 @@ def read_skeleton(skel_obj, root_index):
         "co": co,
         "radius": _read_point_attr(mesh, "radius", 0.0),
         "t": _read_point_attr(mesh, "branch_t", 0.0),
+        # Twist x per vertex (Skeleton tab, selected vertices).
+        "twm": _tb.read_vertex_muls(mesh, _tb.TWIST_MUL_ATTR),
         "bx": _read_point_attr(mesh, "branch_base_x", 0.0),
         "by": _read_point_attr(mesh, "branch_base_y", 0.0),
         "bz": _read_point_attr(mesh, "branch_base_z", 0.0),
@@ -409,6 +411,21 @@ def read_skeleton(skel_obj, root_index):
 # ============================================================================
 # Generator
 # ============================================================================
+
+def _twist_profile(b, sk):
+    """(branch_t, Twist x) of the branch's skeleton vertices, or None when
+    they are all x1 (the plain constant twist)."""
+    twm = sk.get("twm")
+    if twm is None:
+        return None
+    vi = b["vert_indices"]
+    m = [twm[i] for i in vi]
+    if all(abs(v - 1.0) < 1e-6 for v in m):
+        return None
+    t = [sk["t"][i] for i in vi]
+    order = sorted(range(len(vi)), key=lambda k: t[k])
+    return ([t[k] for k in order], [m[k] for k in order])
+
 
 def _branch_path(b, sk, cfg):
     """Return [(pos, radius, t)] along the branch, child paths starting
@@ -923,6 +940,7 @@ def generate(skel_obj, root_index, cfg, twigs=None):
                       "knob_seg": ((co[b["vert_indices"][-1]]
                                     - co[b["knob"]]).length
                                    if "knob" in b else 0.0),
+                      "twm": _twist_profile(b, sk),
                       "pivot": (sk["bx"][v0], sk["by"][v0], sk["bz"][v0])})
 
     # ── Twigs from the leaves planner ─────────────────────────────────
@@ -1189,7 +1207,16 @@ def generate(skel_obj, root_index, cfg, twigs=None):
             ring_count = n
         shaped = e_ov > 0 or n_lobes > 0 or strands is not None
         tw_cum = _cum_len(path)
-        tw_ang = [tw_rate * c for c in tw_cum]
+        twm = it.get("twm")
+        if twm is None or not tw_rate:
+            tw_ang = [tw_rate * c for c in tw_cum]
+        else:
+            # Twist x per skeleton vertex: the turning speed follows it
+            # along the branch (by branch_t, which every ring carries).
+            m_ = np.interp([p[2] for p in path], twm[0], twm[1])
+            seg = np.diff(np.asarray(tw_cum)) * 0.5 * (m_[1:] + m_[:-1])
+            tw_ang = (tw_rate * np.concatenate(([0.0], np.cumsum(seg)))
+                      ).tolist()
 
         # Bark UVs: Around tiles around; along per branch circumference
         # (× Along) or per Tile Length metres; offsets + random shift.
