@@ -2557,6 +2557,7 @@ def _twig_count(tb, props):
     r = tb.row(align=True)
     r.prop(props, "leaf_attach_min")
     r.prop(props, "leaf_attach_max")
+    tb.prop(props, "leaf_twig_spread")
     tb.label(text="Branching")
     col = tb.column(align=True)
     col.prop(props, "leaf_twig_levels")

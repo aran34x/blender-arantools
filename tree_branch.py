@@ -1004,6 +1004,12 @@ class ARANTOOLS_TreeBranch_Props(bpy.types.PropertyGroup):
         name="Branch Off From", description="Children start between this "
         "point of their parent and its tip", default=0.3, min=0.0,
         max=0.95, subtype='FACTOR')
+    leaf_twig_spread: bpy.props.FloatProperty(
+        name="Spread Along Branch", description="Slide each twig's start "
+        "back down its branch by up to this share of the twig's length, "
+        "so twigs spread along the branch instead of all leaving from "
+        "the nearest point", default=0.6, min=0.0, soft_max=2.0,
+        subtype='FACTOR')
     leaf_attach_min: bpy.props.FloatProperty(
         name="Attach Min", description="Twigs only start on branch parts "
         "at least this thick (fraction of the trunk radius)",
