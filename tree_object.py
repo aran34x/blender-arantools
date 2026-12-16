@@ -39,6 +39,7 @@ from . import tree_wood_gen as _gen
 from . import tree_leaves_gen as _lg
 from . import tree_sculpt as _sculpt
 from . import tree_normals_gen as _ngen
+from . import tree_skeleton_view as _skv
 
 active_obj = _tb.active_obj
 
@@ -1166,7 +1167,8 @@ def _signature(obj, props):
                  tuple(e.index for e in bm.edges
                        if _mark_flag(e, 'KNOB', kl)),
                  tuple(e.index for e in bm.edges
-                       if _mark_flag(e, 'TWISTER', tl)))
+                       if _mark_flag(e, 'TWISTER', tl)),
+                 _vert_muls_bm(bm))
     else:
         co = [0.0] * (len(mesh.vertices) * 3)
         mesh.vertices.foreach_get("co", co)
@@ -1174,7 +1176,8 @@ def _signature(obj, props):
         mesh.edges.foreach_get("vertices", ed)
         knobs = (_knob_vals_mesh(mesh),
                  tuple(np.nonzero(_knob_mask(mesh))[0].tolist()),
-                 tuple(np.nonzero(_knob_mask(mesh, 'TWISTER'))[0].tolist()))
+                 tuple(np.nonzero(_knob_mask(mesh, 'TWISTER'))[0].tolist()),
+                 _vert_muls_mesh(mesh))
     curves = []
     for label in (_tb.CURVE_TRUNK, _tb.CURVE_BRANCH, _tb.CURVE_ROOT):
         node = _tb.get_taper_curve_node(label)
@@ -2838,6 +2841,8 @@ def draw_tree_panel(layout, context):
         col = layout.column(align=True)
         col.prop(props, "base_radius", text="Trunk Radius")
         col.prop(props, "branch_start")
+        _skeleton_view(layout, tree, props)
+        _skeleton_verts(layout, tree, props)
         _skeleton_knobs(layout, tree)
         _draw_taper(layout, props)
         _draw_advanced(layout, tree, props)
@@ -2975,6 +2980,32 @@ def _wood_twist(box, props):
     box.prop(props, "wood_variety_seed")
 
 
+_MUL_ATTRS = (_tb.RADIUS_MUL_ATTR, _tb.TWIST_MUL_ATTR)
+
+
+def _vert_muls_mesh(me):
+    """Watcher signature part: the per-vertex Radius x / Twist x."""
+    out = []
+    for name in _MUL_ATTRS:
+        a = me.attributes.get(name)
+        if a is not None and a.domain == 'POINT' \
+                and a.data_type == 'FLOAT':
+            v = np.zeros(len(a.data), dtype=np.float32)
+            a.data.foreach_get("value", v)
+            out.append(hash(v.tobytes()))
+    return tuple(out)
+
+
+def _vert_muls_bm(bm):
+    out = []
+    for name in _MUL_ATTRS:
+        lay = bm.verts.layers.float.get(name)
+        if lay is not None:
+            out.append(hash(np.array([v[lay] for v in bm.verts],
+                                     dtype=np.float32).tobytes()))
+    return tuple(out)
+
+
 def _knob_vals_mesh(me):
     out = []
     for name in (_gen.KNOB_SIZE_ATTR, _gen.KNOB_STUB_ATTR):
@@ -3073,6 +3104,55 @@ def _knob_count(tree, kind='KNOB'):
         lay = bm.edges.layers.bool.get(name)
         return sum(1 for e in bm.edges if _mark_flag(e, kind, lay))
     return int(_knob_mask(me, kind).sum())
+
+
+def _skeleton_view(layout, tree, props):
+    """Skeleton tab: how the skeleton is drawn while it's edited."""
+    box = layout.box()
+    row = box.row(align=True)
+    row.prop(props, "skel_view_show", text="Clear Skeleton View",
+             icon='HIDE_OFF' if props.skel_view_show else 'HIDE_ON')
+    if tree.mode != 'EDIT':
+        row.operator("arantools.tree_edit_skeleton", text="Edit",
+                     icon='EDITMODE_HLT')
+    if props.skel_view_show:
+        row = box.row(align=True)
+        row.prop(props, "skel_view_dim", slider=True)
+        row.prop(props, "skel_view_width")
+        if tree.mode != 'EDIT':
+            box.label(text="Shown on top of the wood in Edit Mode.",
+                      icon='INFO')
+
+
+def _skeleton_verts(layout, tree, props):
+    """Skeleton tab (Edit Mode): Push In / Out, Radius x and Twist x of
+    the selected vertices."""
+    if tree.mode != 'EDIT':
+        return
+    box = layout.box()
+    n = _skv.selected_count()
+    box.label(text=f"Selected vertices: {n}" if n
+              else "Select skeleton vertices", icon='VERTEXSEL')
+    col = box.column(align=True)
+    col.enabled = n > 0
+    row = col.row(align=True)
+    row.scale_y = 1.3
+    row.operator("arantools.tree_push_view", text="Push In / Out (View)",
+                 icon='EMPTY_SINGLE_ARROW')
+    wm = bpy.context.window_manager
+    col.separator()
+    for name, prop, which in (
+            (_tb.RADIUS_MUL_ATTR, "arantools_vert_radius_mul", 'RADIUS'),
+            (_tb.TWIST_MUL_ATTR, "arantools_vert_twist_mul", 'TWIST')):
+        row = col.row(align=True)
+        row.prop(wm, prop)
+        row.operator("arantools.tree_vert_mul_reset", text="",
+                     icon='LOOP_BACK').which = which
+        if n > 1 and _skv.muls_differ(name):
+            row.label(text="", icon='ERROR')
+    if props.wood_twist == 0.0 and _skv.mul_get(_tb.TWIST_MUL_ATTR) != 1.0:
+        box.label(text="Twist x scales Wood → Twist (now 0).", icon='INFO')
+    box.operator("arantools.tree_select_multiplied", icon='RESTRICT_SELECT_OFF')
 
 
 def _skeleton_knobs(layout, tree):
@@ -3204,6 +3284,28 @@ Mode on the skeleton if needed"""
             return {'CANCELLED'}
         self.report({'INFO'}, f"{'Cleared' if self.clear else 'Marked'} "
                     f"{n} {self.kind.lower()} edge(s).")
+        return {'FINISHED'}
+
+
+class ARANTOOLS_OT_TreeEditSkeleton(Operator):
+    """Select the tree's skeleton and edit it (Edit Mode, vertex select).
+The skeleton is drawn on top of the wood while you edit it"""
+    bl_idname = "arantools.tree_edit_skeleton"
+    bl_label = "Edit Skeleton"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        return tree_of(active_obj(context)) is not None
+
+    def execute(self, context):
+        tree = tree_of(active_obj(context))
+        if not tree.visible_get():
+            self.report({'WARNING'}, "Show the skeleton first (eye row).")
+            return {'CANCELLED'}
+        if tree.mode != 'EDIT':
+            _edit_skeleton(context, tree)
+            bpy.ops.mesh.select_mode(type='VERT')
         return {'FINISHED'}
 
 
@@ -3508,6 +3610,7 @@ classes = [
     ARANTOOLS_OT_TreeRemove,
     ARANTOOLS_OT_TreeRebuildAllGroups,
     ARANTOOLS_OT_TreeSetRootHere,
+    ARANTOOLS_OT_TreeEditSkeleton,
 ]
 
 
@@ -3527,6 +3630,24 @@ def register():
         min=0.0, soft_max=20.0, subtype='DISTANCE', unit='LENGTH',
         get=lambda self: _knob_get(_gen.KNOB_STUB_ATTR),
         set=lambda self, v: _knob_set(_gen.KNOB_STUB_ATTR, v))
+    bpy.types.WindowManager.arantools_vert_radius_mul = \
+        bpy.props.FloatProperty(
+            name="Radius ×", description="Thickness multiplier of the "
+            "selected skeleton vertices (on top of Trunk Radius, Branch "
+            "Start and the taper curves). Child branches keep their own "
+            "size: select them too to scale them",
+            min=0.0, soft_max=4.0, step=5,
+            get=lambda self: _skv.mul_get(_tb.RADIUS_MUL_ATTR),
+            set=lambda self, v: _skv.mul_set(_tb.RADIUS_MUL_ATTR, v))
+    bpy.types.WindowManager.arantools_vert_twist_mul = \
+        bpy.props.FloatProperty(
+            name="Twist ×", description="Twist speed multiplier at the "
+            "selected skeleton vertices (× Wood → Twist & Shape → Twist; "
+            "blends along the branch). 0 = no twist there, negative turns "
+            "the other way",
+            soft_min=-4.0, soft_max=4.0, step=5,
+            get=lambda self: _skv.mul_get(_tb.TWIST_MUL_ATTR),
+            set=lambda self, v: _skv.mul_set(_tb.TWIST_MUL_ATTR, v))
     bpy.types.Object.arantools_tree_leaves = bpy.props.PointerProperty(
         name="Leaves Object",
         description="The separate mesh your leaves are generated on. It "
@@ -3581,11 +3702,14 @@ def register():
         description="The generated wood mesh of this tree",
         type=bpy.types.Object,
     )
+    _skv.register()
     _start_watcher()
 
 
 def unregister():
-    for name in ("arantools_knob_size", "arantools_knob_stub"):
+    _skv.unregister()
+    for name in ("arantools_knob_size", "arantools_knob_stub",
+                 "arantools_vert_radius_mul", "arantools_vert_twist_mul"):
         if hasattr(bpy.types.WindowManager, name):
             delattr(bpy.types.WindowManager, name)
     _stop_watcher()

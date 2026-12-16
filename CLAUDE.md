@@ -521,6 +521,7 @@ properties (`mod["Socket_N"]` raises). They live at
 | [tree_branch.py](tree_branch.py) | Skeleton authoring + attribute stamping (`bake_skeleton`, Object Mode); the tree PropertyGroup (radius, Branch Start, wood settings), taper curves, root vertex. |
 | [tree_uv_geonode.py](tree_uv_geonode.py) | Leaves UV geonode (used) and the old wood UV geonode (old files only). |
 | [tree_tubes_geonode.py](tree_tubes_geonode.py), [tree_blend_geonode.py](tree_blend_geonode.py) | Old geonode wood pipeline, kept so old files load. Make Tree removes their modifiers. |
+| [tree_skeleton_view.py](tree_skeleton_view.py) | Skeleton Edit Mode overlay (on top of the wood), Push In / Out along the view, Radius × / Twist × helpers for selected vertices. |
 | [tree_inspect.py](tree_inspect.py) | The wood UV validator (`_validate_tree_uvs`, used by Validate Tree). Its JSON-dump Tree Inspector panel section was removed. |
 
 ## Skeleton attribute spec (what Setup writes)
@@ -547,6 +548,32 @@ Each edge unambiguously belongs to ONE branch, so `branch_id` on EDGE has
 no junction-vertex ambiguity. Smoothly-varying attrs (`radius`, `branch_t`,
 the pivots) need to interpolate or survive Mesh→Curve→Mesh, so they go on
 POINT.
+
+## Skeleton editing aids (tree_skeleton_view.py)
+
+- **Clear Skeleton View** (Skeleton tab, `skel_view_show` / `_dim` /
+  `_width`): a POST_VIEW draw handler (key
+  `arantools_skeleton_overlay` in `driver_namespace`) draws the skeleton
+  in Edit Mode with no depth test, after the scene: optional dim quad
+  over the viewport, then thick edges coloured by `branch_depth` (knob
+  red, twister cyan), selection orange, active white, root green,
+  vertices with a multiplier get a yellow (radius) / purple (twist)
+  halo. Blender's own edit overlay is under the dim, so the handler
+  draws the selection itself. **Edit** button = `tree_edit_skeleton`.
+- **Push In / Out** (`tree_push_view`): modal, moves the selected verts
+  along the view's forward axis; mouse X drag (≈1:1 at the selection's
+  depth), Shift slow, Ctrl 0.1 steps, typed value; works from the
+  sidebar (finds the WINDOW region). Redo re-applies `distance` along
+  the stored `direction`.
+- **Radius × / Twist ×** per vertex: POINT FLOAT
+  `arantools_radius_mul` / `arantools_twist_mul`, stored as
+  multiplier − 1 (unset / new verts = ×1). WindowManager get/set props
+  `arantools_vert_radius_mul` / `_twist_mul` read the active vertex and
+  write all selected. `bake_skeleton` multiplies the radius after the
+  taper; children inherit from the radius BEFORE the multiplier (a
+  bulge stays local). The generator interpolates Twist × by `branch_t`
+  along the branch and integrates the twist angle (only when Wood →
+  Twist ≠ 0). Both are in the watcher signature.
 
 ## Root vertex (sticky)
 
