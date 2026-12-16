@@ -32,11 +32,13 @@ _DEPTH_COLORS = (
 )
 _KNOB = (1.0, 0.18, 0.18, 1.0)
 _TWISTER = (0.15, 1.0, 1.0, 1.0)
-_SEL = (1.0, 0.55, 0.05, 1.0)
-_ACTIVE = (1.0, 1.0, 1.0, 1.0)
+_SEL = (1.0, 0.45, 0.0, 1.0)
+_SEL_CORE = (1.0, 0.95, 0.6, 1.0)
+_RING = (1.0, 1.0, 1.0, 1.0)
+_ACTIVE = (1.0, 0.95, 0.2, 1.0)    # active vertex: yellow in the ring
 _ROOT = (0.2, 1.0, 0.35, 1.0)
 _OUTLINE = (0.0, 0.0, 0.0, 0.9)
-_VERT = (0.92, 0.92, 0.92, 1.0)
+_VERT = (0.62, 0.62, 0.62, 1.0)
 _MUL_R = (1.0, 0.85, 0.1, 1.0)     # vertex with a Radius x
 _MUL_T = (0.95, 0.3, 1.0, 1.0)     # vertex with a Twist x
 
@@ -157,7 +159,7 @@ def _draw_overlay_impl():
             s_co += (a, b)
 
     v_co, v_col, m_co, m_col = [], [], [], []
-    sel_co, sel_col = [], []
+    sel_co, sel_col, r_co = [], [], []
     act = bm.select_history.active
     for v in bm.verts:
         if v.hide:
@@ -173,8 +175,7 @@ def _draw_overlay_impl():
             sel_co.append(p)
             sel_col.append(_ACTIVE if v is act else _SEL)
         elif v.index == root:
-            sel_co.append(p)
-            sel_col.append(_ROOT)
+            r_co.append(p)
         else:
             v_co.append(p)
             v_col.append(_VERT)
@@ -195,14 +196,25 @@ def _draw_overlay_impl():
             _dim_viewport(props.skel_view_dim)
         _draw_lines(line, e_co, [_OUTLINE] * len(e_co), w + 2.5, vp)
         _draw_lines(line, e_co, e_col, w, vp)
-        _draw_lines(line, s_co, [_SEL] * len(s_co), w + 1.0, vp)
+        # Selected edges: wider, with a bright core.
+        _draw_lines(line, s_co, [_OUTLINE] * len(s_co), w + 5.5, vp)
+        _draw_lines(line, s_co, [_SEL] * len(s_co), w + 3.0, vp)
+        _draw_lines(line, s_co, [_SEL_CORE] * len(s_co),
+                    max(1.0, w * 0.45), vp)
         ps = w * 2.0 + 3.0
         _draw_points(pts, m_co, m_col, ps + 7.0)
-        _draw_points(pts, v_co + sel_co, [_OUTLINE] * (len(v_co)
-                                                      + len(sel_co)),
-                     ps + 2.5)
-        _draw_points(pts, v_co, v_col, ps)
-        _draw_points(pts, sel_co, sel_col, ps + 1.5)
+        # Unselected vertices stay small and grey...
+        _draw_points(pts, v_co, [_OUTLINE] * len(v_co), ps + 1.5)
+        _draw_points(pts, v_co, v_col, ps - 1.0)
+        # ...the root a bit bigger...
+        _draw_points(pts, r_co, [_OUTLINE] * len(r_co), ps + 5.0)
+        _draw_points(pts, r_co, [_ROOT] * len(r_co), ps + 2.5)
+        # ...and the selection is a big dot with a white ring, drawn last.
+        big = ps * props.skel_view_sel_size
+        _draw_points(pts, sel_co, [_OUTLINE] * len(sel_co), big + 7.5)
+        _draw_points(pts, sel_co, [_RING] * len(sel_co), big + 5.0)
+        _draw_points(pts, sel_co, [_OUTLINE] * len(sel_co), big + 1.5)
+        _draw_points(pts, sel_co, sel_col, big)
     finally:
         gpu.state.point_size_set(1.0)
         gpu.state.blend_set('NONE')

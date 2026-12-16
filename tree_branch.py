@@ -1055,6 +1055,10 @@ class ARANTOOLS_TreeBranch_Props(bpy.types.PropertyGroup):
     skel_view_width: bpy.props.FloatProperty(
         name="Line Width", description="Skeleton line thickness in "
         "pixels", default=3.0, min=1.0, max=10.0)
+    skel_view_sel_size: bpy.props.FloatProperty(
+        name="Selection Size", description="How big the selected "
+        "vertices are drawn, compared to the others", default=1.6,
+        min=1.0, max=4.0)
     preserve_tilt: bpy.props.BoolProperty(
         name="Preserve Manual Tilt",
         description="Keep existing per-vertex tilt values from a previous "

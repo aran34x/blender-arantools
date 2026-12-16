@@ -3119,6 +3119,7 @@ def _skeleton_view(layout, tree, props):
         row = box.row(align=True)
         row.prop(props, "skel_view_dim", slider=True)
         row.prop(props, "skel_view_width")
+        box.prop(props, "skel_view_sel_size", slider=True)
         if tree.mode != 'EDIT':
             box.label(text="Shown on top of the wood in Edit Mode.",
                       icon='INFO')
