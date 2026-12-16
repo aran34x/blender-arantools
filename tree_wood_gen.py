@@ -459,15 +459,48 @@ def _cum_len(path):
     return cum
 
 
-def skeleton_segments(skel_obj, root_index, thickness=1.0):
+def root_branch_ids(sk, root_index):
+    """Ids of the skeleton branches that are ROOTS (never hold twigs or
+    leaves), and everything growing from one. A root: starts below the
+    trunk base, mostly lies below it, ends at / below it (it leaves the
+    trunk a little above the ground and runs down into it), or leaves
+    the trunk's very first vertex without rising (flat on the ground)."""
+    co = sk["co"]
+    br = sk["branches"]
+    root_z = co[root_index].z
+    zall = [v.z for v in co]
+    eps = 0.01 * max(1e-6, max(zall) - min(zall))
+    roots = set()
+    for b in br:                       # parent-first (DFS order)
+        if b["parent_id"] < 0:
+            continue
+        idx = list(b["vert_indices"])
+        if not idx:
+            continue
+        zs = [co[v].z for v in idx]
+        is_root = (b["parent_id"] in roots or zs[0] < root_z
+                   or sum(z < root_z for z in zs) * 2 > len(zs)
+                   or zs[-1] <= root_z + eps)
+        if not is_root and b["entry_vert_idx"] == root_index:
+            a, e = co[root_index], co[idx[-1]]
+            run = (e - a).length
+            is_root = run > 0 and (e.z - a.z) < 0.35 * run   # < ~20° up
+        if is_root:
+            roots.add(b["id"])
+    return roots
+
+
+def skeleton_segments(skel_obj, root_index, thickness=1.0, roots=True):
     """[(branch_id, depth, a, b, radius_a, radius_b)] for every edge of
     every branch (incl. the bridge edge from the parent junction). Used
-    by the leaves planner to grow twigs off the nearest branch."""
+    by the leaves planner to grow twigs off the nearest branch.
+    roots=False leaves out the roots (`root_branch_ids`)."""
     sk = read_skeleton(skel_obj, root_index)
     co, rad = sk["co"], sk["radius"]
     out = []
+    skip = () if roots else root_branch_ids(sk, root_index)
     for b in sk["branches"]:
-        if b.get("cut") or b.get("is_knob"):
+        if b.get("cut") or b.get("is_knob") or b["id"] in skip:
             continue
         idx = list(b["vert_indices"])
         if b["entry_vert_idx"] >= 0:
