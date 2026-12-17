@@ -41,6 +41,7 @@ from . import tree_blend_geonode
 from . import tree_object
 from . import tree_wood_gen
 from . import tree_lod
+from . import tree_sculpt
 from . import tree_rings
 from . import tree_retopo
 from . import primitive_buildings
@@ -2556,6 +2557,7 @@ def register():
     tree_blend_geonode.register()
     tree_object.register()
     tree_lod.register()
+    tree_sculpt.register()
     tree_rings.register()
     primitive_buildings.register()
     data_bake.register()
@@ -2665,6 +2667,7 @@ def unregister():
         primitive_buildings,
         tree_rings,
         tree_lod,
+        tree_sculpt,
         tree_object,
         tree_blend_geonode,
         tree_tubes_geonode,

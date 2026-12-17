@@ -43,11 +43,16 @@ from . import tree_uv_geonode as _uv
 
 class ARANTOOLS_PG_TreeLODLevel(PropertyGroup):
     wood_sides: bpy.props.IntProperty(
-        name="Sides", default=6, min=3, max=32,
+        name="Sides", default=6, min=3, soft_max=32,
         description="Sides around each branch at this LOD")
     wood_subdiv: bpy.props.IntProperty(
-        name="Smoothness", default=0, min=0, max=6,
+        name="Smoothness", default=0, min=0, soft_max=6,
         description="Extra rings between skeleton vertices at this LOD")
+    wood_res_mul: bpy.props.FloatProperty(
+        name="Ring Spacing ×", default=2.0, min=1.0, soft_max=8.0,
+        description="Multiplies the tree's Resolution (distance between "
+                    "rings) at this LOD. Used when the tree's Wood tab has "
+                    "a Trunk / Branch Resolution")
     prune: bpy.props.FloatProperty(
         name="Prune", default=0.0, min=0.0, max=1.0, subtype='FACTOR',
         description="Remove branches thinner (at their base) than this "
@@ -244,12 +249,14 @@ along the chosen axis"""
 
     @classmethod
     def poll(cls, context):
-        t = _to.tree_of(context.active_object)
+        t = _to.tree_of(_to.active_obj(context))
         return (t is not None and _to.wood_of(t) is not None
                 and context.mode == 'OBJECT')
 
     def execute(self, context):
-        tree = _to.tree_of(context.active_object)
+        tree = _to.tree_of(_to.active_obj(context))
+        _to._finish_preview(context.scene)
+        _to._ts.sync(context.scene, tree)
         props = context.scene.arantools_tree_branch
         lod = context.scene.arantools_tree_lod
         wood = _to.wood_of(tree)
@@ -260,11 +267,14 @@ along the chosen axis"""
             return {'CANCELLED'}
 
         res, _lc = _to.plan_leaves(tree, props, root)
+        # Older saves have a canopy but no parent IDs. Refresh once from
+        # the same plan used for the LOD wood before reducing the cards.
+        if (tree.arantools_autumn and res and leaves is not None
+                and leaves == _to._generated_leaves(tree)
+                and (not leaves.data.uv_layers.get("UVMap5") or
+                      not leaves.data.attributes.get("LeafBranch"))):
+            _to._write_leaf_outputs(tree, leaves, res, _lc)
         twigs = res["twigs"] if res else None
-        if props.leaf_debug != 'FINAL' and res is not None:
-            self.report({'ERROR'}, "Leaves are in a debug view: set "
-                        "Leaves → Show to 'Final Cards' first.")
-            return {'CANCELLED'}
         coll = _lod_collection(tree)
         leaves_mod = (_to.find_group_mod(leaves, _uv.GEONODE_LEAVES_NAME)
                       if leaves else None)
@@ -286,6 +296,11 @@ along the chosen axis"""
                 else:
                     cfg = _gen.GenSettings(props, sides=lv.wood_sides,
                                            subdiv=lv.wood_subdiv,
+                                           resample=(props.wood_resample
+                                                     * lv.wood_res_mul),
+                                           resample_branch=(
+                                               props.wood_resample_branch
+                                               * lv.wood_res_mul),
                                            prune=lv.prune)
                 wmesh = bpy.data.meshes.new(name)
                 _gen.write_mesh(wmesh, _gen.generate(tree, root, cfg,
@@ -341,6 +356,7 @@ along the chosen axis"""
                             selected_editable_objects=[lod_obj, tmp]):
                         bpy.ops.object.join()
 
+                _to._autumn.export_settings(tree, lod_obj)
                 made.append(lod_obj)
                 report.append(f"LOD{i}: {n_wood + n_leaf} faces"
                               f" (wood {n_wood}, leaves {n_leaf}){leaf_note}")
@@ -408,7 +424,10 @@ def draw_lod_box(layout, tree, context, collapsible=True):
         c = b.column(align=True)
         c.label(text="Wood")
         c.prop(lv, "wood_sides")
-        c.prop(lv, "wood_subdiv")
+        if props.wood_resample > 0 or props.wood_resample_branch > 0:
+            c.prop(lv, "wood_res_mul")
+        if props.wood_resample <= 0 or props.wood_resample_branch <= 0:
+            c.prop(lv, "wood_subdiv")
         c.prop(lv, "prune")
         c = b.column(align=True)
         c.prop(lv, "leaves_mode")
