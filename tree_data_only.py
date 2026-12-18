@@ -8,13 +8,15 @@ survives renames); the trunk carries arantools_data_trunk + its settings
 
 The wind data is written IN TOOL, on the evaluated meshes, when the tree is
 exported (and read the same way by the Debug tab) - like the generated trees:
-    pivot      = trunk origin XY + Pivot Offset, trunk's lowest Z  (trunk space)
+    trunk pivot = trunk origin XY + Pivot Offset, trunk's lowest Z  (trunk space)
+    crown pivot = centre of the trunk vertices above Tip Height (the trunk top):
+                  leaves + crown-ring hair bend there; trunk-side scatter
+                  hair (hair_kind 2) takes the trunk pivot
     UVMap1 = (pivot_x, pivot_y + 1)   UVMap2 = (pivot_z, tree max Z)
     UVMap3 = (0, 1)
     Attribute  trunk  (0.0001, 0, 0, 1)
                leaves (0.001, 0.001, random(face)^2, 1), seed per leaf object
-Tree max Z = Tree Height, or 0 = the top of the trunk.
-(A single trunk has one pivot, so every leaf bends around the trunk base.)
+Tree max Z = Tree Height, or 0 = the top of the whole tree (trunk + leaves).
 """
 import bpy
 import numpy as np
@@ -135,15 +137,24 @@ def _eval_mesh(o, dg, inv):
 
 
 def _write(me, pivot, tmz, color_fn):
+    """pivot: (x, y, z) for the whole part, or a per-VERTEX (n, 3) array."""
     nl = len(me.loops)
     for n in ('UVMap1', 'UVMap2', 'UVMap3'):
         if n in me.uv_layers:
             me.uv_layers.remove(me.uv_layers[n])
-    vals = {'UVMap1': (pivot[0], pivot[1] + 1.0), 'UVMap2': (pivot[2], tmz),
-            'UVMap3': (0.0, 1.0)}
+    pv = np.asarray(pivot, np.float32)
+    if pv.ndim == 2:
+        cv = np.empty(nl, np.int32)
+        me.loops.foreach_get("vertex_index", cv)
+        pv = pv[cv]
+    else:
+        pv = np.tile(pv, (nl, 1))
+    vals = {'UVMap1': np.column_stack((pv[:, 0], pv[:, 1] + 1.0)),
+            'UVMap2': np.column_stack((pv[:, 2], np.full(nl, tmz, np.float32))),
+            'UVMap3': np.tile(np.array((0.0, 1.0), np.float32), (nl, 1))}
     for n, v in vals.items():
         lay = me.uv_layers.new(name=n, do_init=False)
-        lay.data.foreach_set("uv", np.tile(np.array(v, np.float32), nl))
+        lay.data.foreach_set("uv", np.ascontiguousarray(v, np.float32).ravel())
     ca = me.color_attributes.get("Attribute")
     if ca is not None:
         me.color_attributes.remove(ca)
@@ -164,13 +175,23 @@ def data_meshes(trunk, depsgraph=None):
     z = co[2::3] if co.size else np.zeros(1, np.float32)
     off = trunk.arantools_tree_pivot_offset
     pivot = (off[0], off[1], float(z.min()) + off[2])
-    tmz = trunk.arantools_tree_height if trunk.arantools_tree_height > 0 else float(z.max())
+    # crown = centre of the trunk's top (vertices above Tip Height)
+    pts = co.reshape(-1, 3) if co.size else np.zeros((1, 3), np.float32)
+    zt = z.min() + (z.max() - z.min()) * trunk.arantools_tree_tip_height
+    crown = tuple(float(v) for v in pts[z >= zt].mean(0))
     nl = len(tm.loops)
+    leaf_meshes = [(o, _eval_mesh(o, dg, inv)) for o in leaves_of(trunk)]
+    top = float(z.max())                   # tree max Z = top of the WHOLE tree
+    for _, me in leaf_meshes:
+        if len(me.vertices):
+            lz = np.empty(len(me.vertices) * 3, np.float32)
+            me.vertices.foreach_get("co", lz)
+            top = max(top, float(lz[2::3].max()))
+    tmz = trunk.arantools_tree_height if trunk.arantools_tree_height > 0 else top
     _write(tm, pivot, tmz, lambda me: np.tile(np.array(TRUNK_COLOR, np.float32), (nl, 1)))
     out = [("Trunk", trunk, tm)]
     hair = hair_of(trunk)
-    for i, o in enumerate(leaves_of(trunk)):
-        me = _eval_mesh(o, dg, inv)
+    for i, (o, me) in enumerate(leaf_meshes):
 
         def leaf_col(me, seed=i):
             lt = np.empty(len(me.loops), np.int32)
@@ -184,7 +205,16 @@ def data_meshes(trunk, depsgraph=None):
             c[:, 2] = fr[lt] if len(me.polygons) else 0.0
             c[:, 3] = 1.0
             return c
-        _write(me, pivot, tmz, leaf_col)
+        piv = crown
+        if o == hair and "hair_kind" in me.attributes:
+            # crown-ring hair bends with the crown; the scatter tufts on the
+            # trunk side (kind 2) ride the trunk, like a generated tree's
+            # leaves that hang on the trunk: trunk pivot
+            k = np.empty(len(me.vertices), np.int32)
+            me.attributes["hair_kind"].data.foreach_get("value", k)
+            piv = np.tile(np.array(crown, np.float32), (len(k), 1))
+            piv[k == 2] = pivot
+        _write(me, piv, tmz, leaf_col)
         out.append(("Hair" if o == hair else "Leaves", o, me))
     return out
 
@@ -244,6 +274,13 @@ class ARANTOOLS_PG_TreeDataOnly(PropertyGroup):
     tab: bpy.props.EnumProperty(
         name="Manual-mesh Tree Section",
         items=[(k, n, "", i, x) for x, (k, n, i) in enumerate(_TABS)], default='TRUNK')
+    debug_view: bpy.props.EnumProperty(
+        name="Data View",
+        description="Draw the trees' wind data on them in the viewport",
+        items=lambda self, ctx: __import__(__package__ + ".tree_debug",
+                                           fromlist=["VIEWS"]).VIEWS,
+        update=lambda self, ctx: __import__(__package__ + ".tree_debug",
+                                            fromlist=["set_view"]).set_view(ctx))
     show_debug: bpy.props.BoolProperty(
         name="Debug", description="Show every tree's wind data under the list", default=False)
 
@@ -429,9 +466,11 @@ def draw_ready_tree(layout, context, trunk):
         r = box.row()
         r.operator("arantools.tree_debug_select", text=f"Select {trunk.name}",
                    icon='RESTRICT_SELECT_OFF').name = trunk.name
-        box.label(text="Pivot: the trunk mesh's base (origin XY, lowest Z)", icon='EMPTY_AXIS')
+        box.label(text="Trunk pivot: its base (origin XY, lowest Z)", icon='EMPTY_AXIS')
+        box.label(text="Leaves pivot: the crown (top of the trunk)", icon='EMPTY_AXIS')
         col = box.column(align=True)
         col.prop(trunk, "arantools_tree_pivot_offset")
+        col.prop(trunk, "arantools_tree_tip_height", text="Crown From (height)")
         col.prop(trunk, "arantools_tree_height")
     else:
         lv = leaves_of(trunk)
@@ -483,10 +522,11 @@ def register():
         description="Moves the pivot from (trunk origin XY, lowest Z), trunk space")
     O.arantools_tree_tip_height = FloatProperty(
         name="Tip Height", default=0.95, min=0.0, soft_max=1.0,
-        description="Fraction of the trunk height counted as its tip")
+        description="The crown pivot (leaves + crown hair) is the centre of the "
+                    "trunk vertices above this fraction of its height")
     O.arantools_tree_height = FloatProperty(
         name="Tree Height", default=0.0, min=0.0,
-        description="Tree max Z written to UVMap2.V (trunk space). 0 = top of the trunk")
+        description="Tree max Z written to UVMap2.V (trunk space). 0 = top of the whole tree")
     if _on_load not in bpy.app.handlers.load_post:
         bpy.app.handlers.load_post.append(_on_load)
 

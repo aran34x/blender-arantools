@@ -53,7 +53,46 @@ def _rng(a):
     return (float(a.min()), float(a.max())) if a.size else (0.0, 0.0)
 
 
-def _part_stats(obj, space, dg, me=None):
+def _view_arrays(me, mw, space, uv, col):
+    """Per-triangle-corner arrays for the viewport views, in WORLD space:
+    pos (pushed 1 cm out along the normal so it sits on the surface),
+    pivot (world), bend weight 0..1 (height above the pivot / up to tree
+    max Z, in the pivot's space), and the 'Attribute' colour."""
+    me.calc_loop_triangles()
+    nt = len(me.loop_triangles)
+    if nt == 0:
+        return None
+    tl = np.empty(nt * 3, np.int32)
+    me.loop_triangles.foreach_get("loops", tl)
+    cv = np.empty(len(me.loops), np.int32)
+    me.loops.foreach_get("vertex_index", cv)
+    co = np.empty(len(me.vertices) * 3, np.float32)
+    me.vertices.foreach_get("co", co)
+    co = co.reshape(-1, 3)[cv[tl]]
+    try:
+        cn = np.empty(len(me.loops) * 3, np.float32)
+        me.corner_normals.foreach_get("vector", cn)
+        co = co + cn.reshape(-1, 3)[tl] * 0.01
+    except Exception:
+        pass
+    m = np.array(mw, np.float32)
+    pos = co @ m[:3, :3].T + m[:3, 3]
+    out = {"pos": pos}
+    if col is not None:
+        out["col"] = col[tl]
+    if "UVMap1" in uv and "UVMap2" in uv:
+        u1, u2 = uv["UVMap1"][tl], uv["UVMap2"][tl]
+        pv = np.column_stack((u1[:, 0], u1[:, 1] - 1.0, u2[:, 0]))
+        sm = np.array(space.matrix_world, np.float32)
+        out["piv"] = pv @ sm[:3, :3].T + sm[:3, 3]
+        # height in the pivot's (space) frame
+        inv = np.linalg.inv(sm)
+        zs = (pos @ inv[:3, :3].T + inv[:3, 3])[:, 2]
+        out["bend"] = np.clip((zs - u2[:, 0]) / np.maximum(u2[:, 1] - u2[:, 0], 1e-3), 0.0, 1.0)
+    return out
+
+
+def _part_stats(obj, space, dg, me=None, mw=None):
     if me is None:
         ev = obj.evaluated_get(dg)
         try:
@@ -109,8 +148,14 @@ def _part_stats(obj, space, dg, me=None):
         ca.data.foreach_get("color", c)
         c = c.reshape(-1, 4)
         st["col"] = [_rng(c[:, k]) for k in range(4)]
+        st["_col"] = c
         if me.color_attributes.active_color is None or me.color_attributes.active_color.name != "Attribute":
             st["note"].append("'Attribute' not the active colour: the export sets it")
+    try:
+        st["_view"] = _view_arrays(me, mw if mw is not None else obj.matrix_world, space,
+                                   uv, st.pop("_col", None))
+    except Exception as e:
+        st["note"].append(f"view: {e}")
     bpy.data.meshes.remove(me)
     return st
 
@@ -122,8 +167,8 @@ def collect(context):
     for tree, kind, parts in _trees(context):
         if kind == "Manual meshes":
             try:      # the data the tool writes on export
-                ps = [(role, _part_stats(o, tree, dg, me)) for role, o, me in
-                      _do.data_meshes(tree, dg)]
+                ps = [(role, _part_stats(o, tree, dg, me, tree.matrix_world))
+                      for role, o, me in _do.data_meshes(tree, dg)]
             except Exception as e:
                 ps = [("Trunk", {"name": tree.name, "error": str(e)})]
         else:
@@ -138,7 +183,109 @@ def collect(context):
                     "parts": ps, "warn": warn})
     _CACHE["trees"] = res
     _CACHE["time"] = time.time()
+    _CACHE["batch"] = None
     return res
+
+
+# ============================================================================
+# Views: the wind data drawn ON the trees in the viewport
+# ============================================================================
+
+VIEWS = (('OFF', "Off", "No data view", 'HIDE_ON', 0),
+         ('PARTS', "Parts", "Colour R/G: trunk red, branches orange, leaves green; "
+          "wood brightness = branch_t (Alpha)", 'MESH_DATA', 1),
+         ('PIVOTS', "Pivot Groups", "One colour per pivot: everything that bends "
+          "around the same point has the same colour", 'EMPTY_AXIS', 2),
+         ('BEND', "Bend Weight", "How far above its pivot, up to tree max Z "
+          "(UVMap2): black = rigid, white = bends most", 'MOD_SIMPLEDEFORM', 3),
+         ('FLUTTER', "Flutter", "Colour B: the per-leaf flutter value", 'FORCE_TURBULENCE', 4))
+
+
+def _hue(h):
+    h = (h % 1.0) * 6.0
+    i = np.floor(h).astype(int) % 6
+    f = h - np.floor(h)
+    q, t = 1 - f, f
+    r = np.choose(i, [1, q, 0, 0, t, 1]); g = np.choose(i, [t, 1, 1, q, 0, 0])
+    b = np.choose(i, [0, 0, t, 1, 1, q])
+    return np.column_stack((r, g, b)).astype(np.float32)
+
+
+def _view_colours(v, mode):
+    n = len(v["pos"])
+    c = np.ones((n, 4), np.float32)
+    if mode == 'PARTS' and "col" in v:
+        a = v["col"]
+        leaf = a[:, 1] > 0.0005
+        trunk = (a[:, 0] < 0.0005) & ~leaf
+        c[:, :3] = (0.95, 0.55, 0.1)
+        c[trunk, :3] = (0.9, 0.12, 0.08)
+        c[leaf, :3] = (0.2, 0.85, 0.25)
+        k = ~leaf
+        c[k, :3] *= (0.35 + 0.65 * np.clip(a[k, 3], 0, 1))[:, None]
+    elif mode == 'PIVOTS' and "piv" in v:
+        key = np.round(v["piv"], 1)
+        h = np.mod(key[:, 0] * 0.1031 + key[:, 1] * 0.1137 + key[:, 2] * 0.1093, 1.0)
+        h = np.mod(np.sin(h * 437.585) * 0.5 + 0.5 + key[:, 2] * 0.013, 1.0)
+        c[:, :3] = _hue(h)
+    elif mode == 'BEND' and "bend" in v:
+        c[:, :3] = v["bend"][:, None]
+    elif mode == 'FLUTTER' and "col" in v:
+        b = np.clip(v["col"][:, 2], 0, 1)
+        c[:, :3] = np.column_stack((b, b, b * 0.6 + 0.4))
+    else:
+        c[:, :3] = 0.3
+    return c
+
+
+def _build_batch(mode):
+    import gpu
+    from gpu_extras.batch import batch_for_shader
+    pos, col = [], []
+    for t in _CACHE["trees"]:
+        for _, st in t["parts"]:
+            v = st.get("_view")
+            if v:
+                pos.append(v["pos"]); col.append(_view_colours(v, mode))
+    if not pos:
+        return None
+    sh = gpu.shader.from_builtin('SMOOTH_COLOR')
+    return sh, batch_for_shader(sh, 'TRIS', {"pos": np.concatenate(pos),
+                                             "color": np.concatenate(col)})
+
+
+def _draw_view():
+    import gpu
+    mode = bpy.context.scene.arantools_tree_data.debug_view
+    if mode == 'OFF':
+        return
+    b = _CACHE.get("batch")
+    if b is None or _CACHE.get("batch_mode") != mode:
+        b = _build_batch(mode)
+        _CACHE["batch"], _CACHE["batch_mode"] = b, mode
+    if b is None:
+        return
+    gpu.state.depth_test_set('LESS_EQUAL')
+    gpu.state.depth_mask_set(True)
+    b[0].bind()
+    b[1].draw(b[0])
+    gpu.state.depth_test_set('NONE')
+
+
+def set_view(context):
+    mode = context.scene.arantools_tree_data.debug_view
+    if mode != 'OFF':
+        if not _CACHE["trees"]:
+            collect(context)
+        if _DRAW.get("view") is None:
+            _DRAW["view"] = bpy.types.SpaceView3D.draw_handler_add(
+                _draw_view, (), 'WINDOW', 'POST_VIEW')
+    elif _DRAW.get("view") is not None:
+        bpy.types.SpaceView3D.draw_handler_remove(_DRAW["view"], 'WINDOW')
+        _DRAW["view"] = None
+    _CACHE["batch"] = None
+    for a in context.screen.areas:
+        a.tag_redraw()
 
 
 # ============================================================================
@@ -268,6 +415,8 @@ def draw(layout, context, only=None):
     row.operator("arantools.tree_debug_pivots", icon='EMPTY_AXIS', depress=pivots_shown(),
                  text="Hide Pivots" if pivots_shown() else "Show Pivots")
     row.operator("arantools.tree_debug_colour", icon='VPAINT_HLT', text="Wind Colour")
+    vr = layout.row(align=True)
+    vr.prop(context.scene.arantools_tree_data, "debug_view", expand=True)
     trees = _CACHE["trees"]
     if not trees:
         layout.label(text="Refresh to read every tree's data.", icon='INFO')
@@ -330,6 +479,9 @@ def register():
 
 
 def unregister():
+    if _DRAW.get("view") is not None:
+        bpy.types.SpaceView3D.draw_handler_remove(_DRAW["view"], 'WINDOW')
+        _DRAW["view"] = None
     if _DRAW["handle"] is not None:
         bpy.types.SpaceView3D.draw_handler_remove(_DRAW["handle"], 'WINDOW')
         _DRAW["handle"] = None
