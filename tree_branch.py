@@ -598,6 +598,12 @@ class ARANTOOLS_TreeBranch_Props(bpy.types.PropertyGroup):
         default=2.5, min=0.1, soft_max=10.0)
     wood_noise_seed: bpy.props.IntProperty(
         name="Seed", description="Noise variation", default=0, min=0)
+    # Where the noise fields (bark Noise, Gnarl, leaf Normal Noise) have
+    # their zero, in the skeleton's space. Move Tree shifts it with the
+    # tree (and Rescale scales it) so a moved tree keeps its exact look.
+    noise_origin: bpy.props.FloatVectorProperty(
+        name="Noise Origin", size=3, default=(0.0, 0.0, 0.0),
+        options={'HIDDEN'})
     # ── Sculpt → normal map (tree_sculpt.py) ──
     sculpt_method: bpy.props.EnumProperty(
         name="Sculpt Mesh", description="What Start Sculpt gives you to "

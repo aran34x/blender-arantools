@@ -537,6 +537,74 @@ temporarily pointed at that LOD's wood (restored after), reduced, then
 joined into the wood object (wood active → UV order UVMap, UVMap1-3).
 LOD0 = current settings, leaves unreduced.
 
+## Rescale Tree (tree_rescale.py)
+
+**Rescale** button next to Recalculate (`arantools.tree_rescale`): a
+modal mode, pivot = WORLD ORIGIN. While it runs the tree's root objects
+only get `Scale(f) @ matrix_world` (instant; the watcher is paused with
+`tree_object.watch_paused`), factor = mouse distance from the origin on
+screen ÷ the distance at the start (sideways drag when the origin is off
+screen), typed digits, Ctrl = 0.1 steps, navigation passes through and
+re-bases the drag. Enter / click → `rescale_tree(context, tree, s)`,
+Esc restores `matrix_basis`. Outside a 3D viewport it asks for the factor
+in a dialog; F9 redo has Factor and Generate LODs Again.
+
+`rescale_tree` leaves NO object scale: skeleton verts, stored `radius`
+and the per-knob metre attributes × s; leaf volume / guides / normals
+mesh / the artist's own leaves: data × s (object scale instead when they
+have modifiers of their own, children then follow; the generated Normals
+Mesh gets its Noise / Noise Size inputs × s); positions × s; the Toward
+Point target is moved unless another tree shares it; unknown children of
+the parts get an object scale. A Multires sculpt is reshaped onto its own
+top-level surface × s (plain data scale leaves the displacements
+unscaled, Blender's Apply Scale spikes a few hundred of them); the baked
+normal map stays valid (tangent space), `arantools_sculpt_baked_sig` is
+carried over when it was up to date. Then the settings, a full rebuild,
+`remember`, and Generate LODs again when the tree has LODs.
+
+**Settings in scene units are listed in tree_rescale.py** (`LENGTH_PROPS`
+× s: Trunk Radius, Resolution, Tile Length, Gnarl Size, Noise Size;
+`PER_LENGTH_PROPS` ÷ s: Twist, Braid Twist (deg/m); `LOD_LENGTH_PROPS`:
+spacing; with Fit to Tree Size OFF also `LEAF_LENGTH_PROPS` × s and
+`LEAF_PER_AREA_PROPS` ÷ s²; with it on the leaf sizes follow the bounding
+box by themselves). Everything else is a ratio. **A new setting or
+attribute measured in metres must be added to those lists**, otherwise a
+rescaled tree changes its look. Check: build a tree, rescale, compare
+wood / leaves verts with the old ones × s (they match to ~1e-5 of the
+tree height; a union seam vertex or a leaf sitting exactly on the volume
+surface can differ, and Follow Sculpt Shape amplifies seam differences
+on ~1 % of the verts).
+
+## Move Tree (tree_move.py)
+
+**Move** button next to Rescale (`arantools.tree_move_start`) starts a
+MODE, not a modal operator: module state `tree_move._state` (tree name,
+the root objects' start matrices, gizmo pivot = trunk base), the watcher
+paused, and while it is on the Tree panel is only the move box
+(`draw_active`: Offset fields, **Apply**, **Cancel**). Gizmo group
+`ARANTOOLS_GGT_tree_move` (poll = mode on): three `GIZMO_GT_arrow_3d`
+bound to `WindowManager.arantools_tree_move_offset[i]`; the property's
+update (`_preview`) sets `Translation(offset) @ start matrix` on the
+root objects (parts, target, LOD objects). Each arrow adds its own axis'
+offset itself, so `_place` gives it pivot + the offset on the other two
+axes. Loading a file ends the mode (`load_post`).
+
+Apply → `translate_tree(context, tree, d)`: restores the matrices, then
+shifts the DATA of skeleton / volume / guides / normals mesh by d in
+each object's space (origins stay: the UV pivots are measured from the
+origin, this is how a tree is re-centred). Moved as an OBJECT instead:
+a part with its own modifiers, and a volume that feeds a generated
+Normals Mesh (its remesh grid / noise would change with a data move).
+A Multires sculpt goes through `tree_rescale.apply_sculpt_matrix`
+(reshape; a plain data move disturbed its displacements). The Toward
+Point target moves unless shared. `props.noise_origin` (hidden, per
+tree, skeleton space) += the offset: bark Noise, Gnarl and leaf Normal
+Noise sample `position − noise_origin`, so the moved tree is the same
+tree (Rescale scales it). **A new noise / field sampled at a position
+must subtract `noise_origin`.** Then full rebuild, `remember`, LODs
+again. Check: wood / leaves verts = old + d (leaves ~1e-4 m; wood seam
+verts and Follow Sculpt Shape differ like in Rescale).
+
 **Blender 5.x modifier inputs**: geonode modifier inputs are no longer ID
 properties (`mod["Socket_N"]` raises). They live at
 `mod.properties.inputs.Socket_N.value`. Use `tree_object.get_mod_input` /
@@ -553,6 +621,8 @@ properties (`mod["Socket_N"]` raises). They live at
 | [tree_sculpt.py](tree_sculpt.py) | Start Sculpt (voxel copy of the wood) and Bake Sculpt → normal map on UVMap4, preview wiring, stale check. |
 | [tree_settings.py](tree_settings.py) | Per-tree settings: snapshot on each skeleton, swapped into the scene groups when the worked-on tree changes; defaults for a new tree. |
 | [tree_lod.py](tree_lod.py) | LOD levels + Generate LODs (staggered on X/Y/Z, wood+leaves joined). |
+| [tree_rescale.py](tree_rescale.py) | Rescale Tree: interactive whole-tree scale about the world origin that keeps the look (data scaled, scene-unit settings scaled, rebuilt). |
+| [tree_move.py](tree_move.py) | Move Tree: gizmo arrows + Offset fields move the whole tree as a preview, Apply bakes the offset into the data and rebuilds, Cancel restores. |
 | [tree_branch.py](tree_branch.py) | Skeleton authoring + attribute stamping (`bake_skeleton`, Object Mode); the tree PropertyGroup (radius, Branch Start, wood settings), taper curves, root vertex. |
 | [tree_uv_geonode.py](tree_uv_geonode.py) | Leaves UV geonode (used) and the old wood UV geonode (old files only). |
 | [tree_tubes_geonode.py](tree_tubes_geonode.py), [tree_blend_geonode.py](tree_blend_geonode.py) | Old geonode wood pipeline, kept so old files load. Make Tree removes their modifiers. |

@@ -40,6 +40,8 @@ from . import tree_leaves_gen as _lg
 from . import tree_sculpt as _sculpt
 from . import tree_normals_gen as _ngen
 from . import tree_settings as _ts
+from . import tree_rescale as _rs
+from . import tree_move as _mv
 
 active_obj = _tb.active_obj
 
@@ -1339,8 +1341,15 @@ def remember(obj, props):
     _last_sig[obj.session_uid] = _signature(obj, props)
 
 
+# Set while Rescale Tree drags the tree about (tree_rescale.py): the
+# watcher must not rebuild a tree that is only being previewed.
+watch_paused = [False]
+
+
 def _watch():
     global _last_active
+    if watch_paused[0]:
+        return 0.25
     try:
         ctx = bpy.context
         if getattr(ctx, "scene", None) is not None:
@@ -2999,6 +3008,8 @@ def _nothing_selected(context, obj):
 
 def draw_tree_panel(layout, context):
     from . import tree_lod as _lod
+    if _mv.draw_active(layout, context):
+        return                  # a tree is being moved: Apply / Cancel
     obj = active_obj(context)
     props = context.scene.arantools_tree_branch
 
@@ -3063,6 +3074,9 @@ def draw_tree_panel(layout, context):
             row = layout.row(align=True)
             row.operator("arantools.tree_make", text="Recalculate",
                          icon='FILE_REFRESH')
+            row.operator("arantools.tree_rescale", text="Rescale",
+                         icon='FULLSCREEN_ENTER')
+            _mv.draw_button(row)
         if tree.mode == 'EDIT':
             layout.label(text="Quick preview until you leave Edit Mode.",
                          icon='INFO')
@@ -3580,6 +3594,8 @@ def _draw_missing(layout, tree):
 
 
 def _card_main(layout, tree, props, context):
+    if _mv.draw_active(layout, context):
+        return
     _visibility_row(layout, tree)
     _draw_tabs(layout, props)
     missing = _draw_missing(layout, tree)
@@ -3588,6 +3604,9 @@ def _card_main(layout, tree, props, context):
         row.scale_y = 1.4
         row.operator("arantools.tree_make", text="Recalculate",
                      icon='FILE_REFRESH')
+        row.operator("arantools.tree_rescale", text="Rescale",
+                     icon='FULLSCREEN_ENTER')
+        _mv.draw_button(row)
     if tree.mode == 'EDIT':
         layout.label(text="Quick preview until you leave Edit Mode.",
                      icon='INFO')
@@ -3757,6 +3776,8 @@ def register():
     for cls in classes:
         bpy.utils.register_class(cls)
     _ts.register()
+    _rs.register()
+    _mv.register()
     bpy.types.WindowManager.arantools_knob_size = bpy.props.FloatProperty(
         name="Knob Radius", description="Radius of the selected knob(s) "
         "at their widest, in scene units. Shows the automatic size until "
@@ -3841,6 +3862,8 @@ def unregister():
                  "arantools_mat_leaves"):
         delattr(bpy.types.Object, attr)
     del bpy.types.Object.arantools_tree_leaves
+    _mv.unregister()
+    _rs.unregister()
     _ts.unregister()
     for cls in reversed(classes):
         bpy.utils.unregister_class(cls)
