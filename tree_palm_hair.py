@@ -44,6 +44,8 @@ _INPUTS = (
     ("Crown Droop", 'NodeSocketFloat', 0.5, "How much the tuft bends down along its length (x length)"),
     ("Crown Spread", 'NodeSocketFloat', 0.35, "Random sideways turn of each tuft (radians)"),
     ("Scatter Density", 'NodeSocketFloat', 0.012, "Side tufts per square unit of trunk surface"),
+    ("Scatter On Seams", 'NodeSocketBool', True, "Side tufts start only on the lines where a bark shell's lip dives into the trunk (the trunk marks its shells with palm_shell / palm_seam); off = anywhere in the band"),
+    ("Scatter Seam Width", 'NodeSocketFloat', 0.3, "How close to that line a side tuft may start (distance to the trunk core)"),
     ("Scatter Bottom", 'NodeSocketFloat', 0.12, "Lowest side tuft, fraction of the trunk height"),
     ("Scatter Top", 'NodeSocketFloat', 0.85, "Highest side tuft, fraction of the trunk height"),
     ("Scatter Length", 'NodeSocketFloat', 5.0, "Side tuft length"),
@@ -83,7 +85,7 @@ PANELS = (
                            "Ring Top", "Ring Band",
                            "Crown Lift", "Crown Spread", "Crown Roll Random", "Crown Tilt Random",
                            "Crown Droop", "Crown Droop Start", "Crown Droop Shape")),
-    ("Trunk Scatter", False, ("Scatter Density", "Scatter Length", "Scatter Width",
+    ("Trunk Scatter", False, ("Scatter Density", "Scatter On Seams", "Scatter Seam Width", "Scatter Length", "Scatter Width",
                               "Scatter Length Bottom", "Scatter Width Bottom",
                               "Scatter Shrink Curve", "Scatter Bottom", "Scatter Top",
                               "Scatter Lift", "Scatter Spread", "Scatter Roll Random",
@@ -100,6 +102,7 @@ LABELS = {
     "Crown Lift": "Lift", "Crown Droop": "Droop", "Crown Spread": "Spread",
     "Scatter Density": "Density", "Scatter Length": "Card Length", "Scatter Width": "Card Width",
     "Scatter Bottom": "Bottom", "Scatter Top": "Top",
+    "Scatter On Seams": "Start on Bark Lines", "Scatter Seam Width": "Line Width",
     "Scatter Lift": "Lift", "Scatter Droop": "Droop", "Scatter Spread": "Spread",
     "Tip Width": "Card Tip Width",
     "Crown Length Bottom": "Length at Bottom", "Crown Width Bottom": "Width at Bottom",
@@ -251,6 +254,36 @@ def ensure_group(rebuild=False):
     ring_lo = math('SUBTRACT', ring_hi, G['Ring Band'], -2000, 100)
     sel_crown = band(ring_lo, ring_hi, -1800, 100)
     sel_scat = band(G['Scatter Bottom'], G['Scatter Top'], -1800, -300)
+    def on_bark_lines(points, y):
+        """Keep the side tufts that sit where a bark shell's lip dives back
+        into the trunk core: the lines where the trunk's shells cross it.
+        The trunk's shells store palm_shell = 1 and palm_seam = band phase
+        (lip at every 4); the core has neither."""
+        def nattr(nm, x, yy):
+            a_ = mk('GeometryNodeInputNamedAttribute', x, yy, data_type='FLOAT')
+            a_.inputs['Name'].default_value = nm
+            return a_
+        shell, seam = nattr('palm_shell', -1500, y - 1500), nattr('palm_seam', -1500, y - 1650)
+        core = mk('GeometryNodeSeparateGeometry', -1300, y - 1400, domain='POINT')
+        L(oi, 'Geometry', core, 'Geometry')
+        nt.links.new(math('LESS_THAN', shell.outputs['Attribute'], 0.5, -1450, y - 1350), core.inputs['Selection'])
+        prox = mk('GeometryNodeProximity', -1100, y - 1400, target_element='FACES')
+        L(core, 'Selection', prox, 'Geometry')
+        near = math('LESS_THAN', prox.outputs['Distance'], G['Scatter Seam Width'], -950, y - 1400)
+        lip = math('GREATER_THAN', math('FLOORED_MODULO', seam.outputs['Attribute'], 4.0, -1300, y - 1650),
+                   2.999, -1150, y - 1650)
+        is_shell = math('GREATER_THAN', shell.outputs['Attribute'], 0.5, -1300, y - 1550)
+        keep = math('MULTIPLY', math('MULTIPLY', near, lip, -800, y - 1500), is_shell, -650, y - 1500)
+        use = mk('FunctionNodeBooleanMath', -800, y - 1300, operation='AND')
+        nt.links.new(G['Scatter On Seams'], use.inputs[0])
+        L(shell, 'Exists', use, 1)
+        drop = mk('FunctionNodeBooleanMath', -500, y - 1400, operation='AND')
+        L(use, 'Boolean', drop, 0)
+        nt.links.new(math('LESS_THAN', keep, 0.5, -500, y - 1550), drop.inputs[1])
+        dg_ = mk('GeometryNodeDeleteGeometry', -350, y - 1300, domain='POINT')
+        nt.links.new(points, dg_.inputs['Geometry'])
+        L(drop, 'Boolean', dg_, 'Selection')
+        return dg_.outputs['Geometry']
     bands = {"Crown": (ring_lo, ring_hi), "Scatter": (G['Scatter Bottom'], G['Scatter Top'])}
 
     # ── one family of tufts → points carrying hair_* attributes ─────
@@ -321,6 +354,8 @@ def ensure_group(rebuild=False):
         root = vmath('ADD', mk('GeometryNodeInputPosition', -900, y + 150).outputs[0],
                      vmath('SCALE', nrm, None, -700, y + 100, scale=G['Surface Offset']), -500, y + 150)
         cur = dist.outputs['Points']
+        if pre == "Scatter":
+            cur = on_bark_lines(cur, y)
         x = -400
         for nm, dt, val in (('hair_root', 'FLOAT_VECTOR', root), ('hair_dir', 'FLOAT_VECTOR', hdir),
                             ('hair_len', 'FLOAT', hlen), ('hair_w', 'FLOAT', width),
