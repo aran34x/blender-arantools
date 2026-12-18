@@ -1404,6 +1404,10 @@ def _refresh_cards(tree, src, props, sig):
 _last_sig = {}   # skeleton session_uid → signature of the last build
 _pending = {}    # skeleton session_uid → time of the last preview build
 _SETTLE = 0.24   # s without changes before the full (connected) build
+# Idle look interval of the watcher: an idle look costs well under a
+# millisecond, so it looks often (the first update of a drag used to wait
+# up to a quarter second).
+_IDLE = 0.1
 _DIRTY = "dirty"  # _last_sig value forcing a rebuild (left Edit Mode)
 _last_active = None   # for syncing the tab with viewport selection
 
@@ -1502,14 +1506,51 @@ def _signature(obj, props, range_keys=None):
             hash(cards))
 
 
-_scene_stamp = [0]     # bumped by every depsgraph update / frame change
-_vol_sig_cache = {}    # volume session_uid → (stamp, geometry signature)
+_scene_stamp = [0]     # bumped by every frame change / unclear update
+_id_stamp = {}         # session_uid → stamp of the last depsgraph update
+#                        that re-evaluated that object / datablock
+_vol_sig_cache = {}    # volume session_uid → (stamps, geometry signature)
 _STAMP_KEY = "arantools_tree_scene_stamp"
 
 
 @bpy.app.handlers.persistent
-def _bump_scene_stamp(*_args):
+def _bump_scene_stamp(_scene=None, depsgraph=None, *_args):
+    """Note what changed. A depsgraph update lists the datablocks it
+    re-evaluated — an object whose modifiers read ANOTHER changed object
+    is listed too — so only those are marked: the tree's own rebuilds
+    (the Wood and the Leaves change on every drag update) no longer make
+    the watcher evaluate and hash the whole leaf volume again each time.
+    A frame change, or an update that lists nothing, marks everything."""
     _scene_stamp[0] += 1
+    stamp = _scene_stamp[0]
+    ids = None
+    try:
+        if depsgraph is not None:
+            ids = [u.id.original.session_uid for u in depsgraph.updates]
+    except Exception:
+        ids = None
+    if not ids:
+        _id_stamp.clear()
+        _id_stamp[None] = stamp        # "everything, as of this stamp"
+        return
+    if len(_id_stamp) > 4096:
+        _id_stamp.clear()
+        _id_stamp[None] = stamp
+    for uid in ids:
+        _id_stamp[uid] = stamp
+
+
+@bpy.app.handlers.persistent
+def _bump_frame_stamp(*_args):
+    _bump_scene_stamp()
+
+
+def _changed_stamp(obj):
+    """Stamp of the last change that could have touched obj's evaluated
+    geometry."""
+    data = getattr(obj, "data", None)
+    return max(_id_stamp.get(None, 0), _id_stamp.get(obj.session_uid, 0),
+               _id_stamp.get(data.session_uid, 0) if data is not None else 0)
 
 
 def _volume_geometry_sig(vol):
@@ -1527,7 +1568,13 @@ def _volume_geometry_sig(vol):
         return b""
     # (No handler — e.g. unregistered — means no stamps: always look.)
     watching = _bump_scene_stamp in bpy.app.handlers.depsgraph_update_post
-    stamp = _scene_stamp[0]
+    try:
+        tracked = vol.evaluated_get(dg).is_evaluated
+    except Exception:
+        tracked = False
+    # (A volume the depsgraph doesn't hold — excluded collection, disabled
+    # in viewports — is never listed in an update: any change counts.)
+    stamp = _changed_stamp(vol) if tracked else _scene_stamp[0]
     hit = _vol_sig_cache.get(vol.session_uid)
     if watching and hit is not None and hit[0] == stamp:
         return hit[1]
@@ -1726,7 +1773,7 @@ def _watch():
             _redraw(ctx)
         editing = tree.mode == 'EDIT'
         if editing and active != tree:
-            return 0.25
+            return _IDLE
         guide_edit = (active is not None and active.mode != 'OBJECT'
                       and active == guides_of(tree))
         if guide_edit and active.mode == 'EDIT' and active.type == 'CURVE':
@@ -1738,7 +1785,7 @@ def _watch():
             guide_edit = True
         if (not editing and not guide_edit and active is not None
                 and active.mode != 'OBJECT'):
-            return 0.25
+            return _IDLE
         props = ctx.scene.arantools_tree_branch
         # Branch Tiers sliders: redraw the generated branches first, the
         # changed skeleton is then picked up like any edit.
@@ -1814,7 +1861,7 @@ def _watch():
         return 0.05
     except Exception as e:  # never let the timer die
         print("arantools tree watcher:", e)
-    return 0.25
+    return _IDLE
 
 
 def _redraw(ctx):
@@ -1837,7 +1884,7 @@ def _start_watcher():
     _remove_stamp_handlers()
     ns[_STAMP_KEY] = _bump_scene_stamp
     bpy.app.handlers.depsgraph_update_post.append(_bump_scene_stamp)
-    bpy.app.handlers.frame_change_post.append(_bump_scene_stamp)
+    bpy.app.handlers.frame_change_post.append(_bump_frame_stamp)
     bpy.app.handlers.save_pre.append(_finish_preview)
 
 
@@ -1850,9 +1897,11 @@ def _remove_stamp_handlers():
     for lst in (bpy.app.handlers.depsgraph_update_post,
                 bpy.app.handlers.frame_change_post):
         for fn in [f for f in lst if f is old
-                   or getattr(f, "__name__", "") == "_bump_scene_stamp"]:
+                   or getattr(f, "__name__", "") in ("_bump_scene_stamp",
+                                                     "_bump_frame_stamp")]:
             lst.remove(fn)
     _vol_sig_cache.clear()
+    _id_stamp.clear()
 
 
 def _stop_watcher():

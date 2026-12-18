@@ -731,6 +731,10 @@ def _noise_fn(cfg):
     return f
 
 
+_WOBBLE_X = Vector((9.321, -1.531, -7.951))
+_WOBBLE_Z = Vector((6.327, 0.1671, -2.672))
+
+
 def _wobble_fn(cfg, trunk_r):
     """f(pos) → offset: a smooth 3D noise field that bends whole
     branches (gnarl), Wobble × trunk radius strong. None when off."""
@@ -744,9 +748,17 @@ def _wobble_fn(cfg, trunk_r):
     k = amt * trunk_r * 1.6
     org = Vector(getattr(cfg, "noise_origin", (0, 0, 0)))
 
+    _n = mnoise.noise
+
+    def vec(q):
+        # (Not mnoise.noise_vector: its result depends on mathutils'
+        # noise seed, which Blender sets from the clock at start-up, so
+        # every Blender session bent the branches a different way.)
+        return Vector((_n(q + _WOBBLE_X), _n(q), _n(q + _WOBBLE_Z)))
+
     def f(p):
         q = (p - org) / size + off
-        v = mnoise.noise_vector(q) + mnoise.noise_vector(q * 2.0) * 0.5
+        v = vec(q) + vec(q * 2.0) * 0.5
         return v * (k / 1.5)
     return f
 
@@ -1929,6 +1941,10 @@ def _vec_array(vs):
                        count=len(vs) * 3).reshape(-1, 3)
 
 
+# Bark noise of the last build: [noise settings, {ring → its factors}].
+_NOISE_RINGS = [None, {}]
+
+
 def _assemble(A, cfg, a_scale, noise_f):
     """Rings → vertices, normals, faces, bark UVs and sculpt-atlas UVs for
     every branch at once. Returns the geometry part of generate()'s
@@ -2013,6 +2029,11 @@ def _assemble(A, cfg, a_scale, noise_f):
             strand_rows[row0 + j] = (strands, s_cum[j] / r_base)
     sides = sorted(set(A.b_S))
     groups = []
+    noise_key = tuple(getattr(cfg, k, None) for k in (
+        "noise", "noise_scale", "noise_detail", "noise_stretch",
+        "noise_seed"))
+    noise_key += (tuple(getattr(cfg, "noise_origin", (0, 0, 0))),)
+    noise_rings = {}
     for S in sides:
         sel = np.nonzero(ring_S == S)[0]
         kk = np.arange(S)
@@ -2065,17 +2086,31 @@ def _assemble(A, cfg, a_scale, noise_f):
         if len(bsel) and noise_f is not None:
             # Bark noise: mathutils noise has no array form, so this is
             # the one per-vertex Python loop left (only with Noise on).
-            so_all = (off[bsel] * rr[bsel][:, :, None]).tolist()
+            # A ring that is exactly where it was in the last build (a
+            # twig / UV / seed slider, the branches a moved vertex doesn't
+            # touch) takes its values from that build (_NOISE_RINGS).
+            so_arr = off[bsel] * rr[bsel][:, :, None]
+            so_all = None
+            old = _NOISE_RINGS[1] if _NOISE_RINGS[0] == noise_key else {}
             fac = []
-            for j, so_ring in zip(sel[bsel].tolist(), so_all):
+            for i_, j in enumerate(sel[bsel].tolist()):
                 p_, t_ = A.pos[j], A.T[j]
-                if twn[j] and tw[j] is not None:
-                    q_ = Quaternion(t_, -tw[j])
-                    fac.append([noise_f(p_ + q_ @ Vector(s_), t_)
-                                for s_ in so_ring])
-                else:
-                    fac.append([noise_f(p_ + Vector(s_), t_)
-                                for s_ in so_ring])
+                turn = tw[j] if twn[j] and tw[j] is not None else None
+                rk = (so_arr[i_].tobytes(), p_[:], t_[:], turn)
+                row = old.get(rk)
+                if row is None:
+                    if so_all is None:
+                        so_all = so_arr.tolist()
+                    so_ring = so_all[i_]
+                    if turn is not None:
+                        q_ = Quaternion(t_, -turn)
+                        row = [noise_f(p_ + q_ @ Vector(s_), t_)
+                               for s_ in so_ring]
+                    else:
+                        row = [noise_f(p_ + Vector(s_), t_)
+                               for s_ in so_ring]
+                noise_rings[rk] = row
+                fac.append(row)
             rr[bsel] *= np.asarray(fac)
         idx = ring_v[sel][:, None] + kk[None, :]
         offsets = off * rr[:, :, None]
@@ -2086,6 +2121,9 @@ def _assemble(A, cfg, a_scale, noise_f):
         NRM[idx] = off
         p_r[idx] = rad[sel][:, None]
         p_t[idx] = rt[sel][:, None]
+
+    if noise_f is not None:
+        _NOISE_RINGS[:] = [noise_key, noise_rings]
 
     for vi, p_, r_, t_, n_ in A.extra:           # tip points
         V[vi] = p_

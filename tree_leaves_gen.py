@@ -243,8 +243,115 @@ CARD_ONLY_PROPS = (
 
 
 # ============================================================================
+# Remembered between rebuilds (see CLAUDE.md "How it stays fast")
+# ============================================================================
+# One entry per slot, keyed by the CONTENT of what went in, so nothing
+# can go stale: a slider drag rebuilds the same tree over and over and
+# most steps get the very same input again.
+_MEMO = {}
+
+
+def _memo(slot, key, make):
+    hit = _MEMO.get(slot)
+    if hit is not None and hit[0] == key:
+        return hit[1]
+    val = make()
+    _MEMO[slot] = (key, val)
+    return val
+
+
+def _digest_into(h, x):
+    """Feed x (settings, arrays, Vectors, nested lists / dicts) to the
+    hasher h. Raises TypeError for anything it doesn't know."""
+    if x is None or isinstance(x, (bool, int, float, str)):
+        h.update(repr(x).encode())
+    elif isinstance(x, np.ndarray):
+        h.update(str((x.shape, x.dtype.str)).encode())
+        h.update(np.ascontiguousarray(x).tobytes())
+    elif isinstance(x, (np.floating, np.integer, np.bool_)):
+        h.update(repr(x.item()).encode())
+    elif isinstance(x, (list, tuple)):
+        h.update(b"[%d" % len(x))
+        for y in x:
+            _digest_into(h, y)
+    elif isinstance(x, dict):
+        h.update(b"{%d" % len(x))
+        for k in sorted(x, key=str):
+            if str(k).startswith("_"):      # caches riding along
+                continue
+            h.update(str(k).encode())
+            _digest_into(h, x[k])
+    elif hasattr(x, "to_tuple") or hasattr(x, "to_3d"):   # mathutils
+        h.update(repr(tuple(x)).encode())
+    else:
+        raise TypeError(type(x))
+    h.update(b";")
+
+
+def _path_points(tw):
+    return [tuple(p) for p, _r, _t in tw["path"]]
+
+
+def _cards_key(cfg, unit, vol, clumps, gsegs, twigs, segs, nvol):
+    """Digest of everything _plan_cards reads, or None when something in
+    there can't be hashed (then nothing is remembered). Of the twigs,
+    the skeleton segments and the Leaves on Branches paths the cards
+    only use the POSITIONS (never a radius), so a Thickness / Trunk
+    Radius drag keeps its leaves."""
+    import hashlib
+    h = hashlib.blake2b(digest_size=16)
+    try:
+        c = dict(vars(cfg))
+        bp = c.pop("branch_paths", None)
+        _digest_into(h, c)
+        h.update(repr(None if bp is None else
+                      [[tuple(p) for p, _r in path] for path in bp]).encode())
+        _digest_into(h, float(unit))
+        _digest_into(h, vol)
+        _digest_into(h, clumps)
+        _digest_into(h, gsegs)
+        # (one repr for the lot: thousands of small tuples)
+        h.update(repr([(_path_points(tw), bool(tw.get("leaf", True)),
+                        tw.get("start"), bool(tw.get("virtual", False)))
+                       for tw in (twigs or ())]).encode())
+        h.update(repr([(tuple(sg[2]), tuple(sg[3]))
+                       for sg in (segs or ())]).encode())
+        _digest_into(h, nvol)
+    except Exception:
+        return None
+    return h.digest()
+
+
+def _volume_bvh(meshd):
+    """BVH of a _volume_tris dict; the tree of the last volume is kept
+    (the dict itself is made anew by every plan)."""
+    from mathutils.bvhtree import BVHTree
+    bvh = meshd.get("_bvh")
+    if bvh is None:
+        key = (meshd["co"].tobytes(), meshd["tri"].tobytes())
+        bvh = _memo("bvh", key, lambda: BVHTree.FromPolygons(
+            meshd["co"].tolist(), meshd["tri"].tolist()))
+        meshd["_bvh"] = bvh
+        meshd["_bvh_key"] = key
+    return bvh
+
+
+# ============================================================================
 # Vector helpers (numpy, row vectors)
 # ============================================================================
+
+def _dist2(P, Q):
+    """Squared distances (len(P), len(Q)); the same sums as
+    np.sum((P[:, None] - Q[None]) ** 2, axis=2), a few times faster
+    (no reduction over a 3-long last axis)."""
+    d = P[:, None, 0] - Q[None, :, 0]
+    out = d * d
+    for a in (1, 2):
+        d = P[:, None, a] - Q[None, :, a]
+        d *= d
+        out += d
+    return out
+
 
 def _norm(v):
     ln = np.linalg.norm(v, axis=-1, keepdims=True)
@@ -420,7 +527,7 @@ def _sample_inside(rng, n, vol):
     from mathutils import Vector
     from mathutils.bvhtree import BVHTree
     co = vol["co"]
-    bvh = BVHTree.FromPolygons([tuple(v) for v in co], vol["tri"].tolist())
+    bvh = _volume_bvh(vol)
     lo, hi = co.min(0), co.max(0)
     pts, nrm = [], []
     tries = 0
@@ -869,8 +976,18 @@ def plan(tree, volume, segs, trunk_r, cfg, depsgraph, guides=None,
             nvol = _volume_tris(tree, normals_obj, depsgraph)
         except Exception as e:     # a broken normals mesh never stops a build
             print("arantools leaves: normals mesh skipped:", e)
-    out["cards"] = _plan_cards(cfg, unit, vol, vtotal, clumps, gsegs, twigs,
-                               segs, nvol)
+    # The same input as the last time (a Wood slider that doesn't move
+    # the twigs, the full build after a preview): the same cards.
+    ckey = _cards_key(cfg, unit, vol, clumps, gsegs, twigs, segs, nvol)
+    hit = _MEMO.get("cards") if ckey is not None else None
+    if hit is not None and hit[0] == ckey:
+        out["cards"] = hit[1]
+    else:
+        out["cards"] = _plan_cards(cfg, unit, vol, vtotal, clumps, gsegs,
+                                   twigs, segs, nvol)
+        out["cards"]["key"] = ckey
+        if ckey is not None:
+            _MEMO["cards"] = (ckey, out["cards"])
     out["n_cards"] = out["cards"]["n"]
 
     # ── Debug geometry ────────────────────────────────────────────────
@@ -1330,13 +1447,19 @@ def _blob_normals(verts, pos, spheres, blend, k_near=8):
         return _norm(verts - cen[0])
     k = max(1e-6, float(blend) * float(np.median(rad)))
     m = min(k_near, len(cen))
-    from mathutils.kdtree import KDTree
-    kd = KDTree(len(cen))
-    for i, p in enumerate(cen):
-        kd.insert(p, i)
-    kd.balance()
-    idx = np.array([[j for _c, j, _d in kd.find_n(p, m)] for p in pos.tolist()],
-                   dtype=np.int64)                          # (n, m)
+
+    def nearest():
+        from mathutils.kdtree import KDTree
+        kd = KDTree(len(cen))
+        for i, p in enumerate(cen):
+            kd.insert(p, i)
+        kd.balance()
+        find_n = kd.find_n
+        return np.array([[h[1] for h in find_n(p, m)]
+                         for p in pos.tolist()], dtype=np.int64)
+    # (n, m); the same leaves and spheres again (a size / normal slider):
+    # the same neighbours.
+    idx = _memo("blob", (pos.tobytes(), cen.tobytes(), m), nearest)
     sh = verts.shape
     v = verts.reshape(sh[0], -1, 3)                         # (n, V, 3)
     d = v[:, :, None, :] - cen[idx][:, None, :, :]          # (n, V, m, 3)
@@ -1371,18 +1494,24 @@ def _surface_normals(meshd, pts):
     from mathutils.bvhtree import BVHTree
     if meshd is None or not len(pts):
         return _norm(pts)
-    bvh = meshd.get("_bvh")
-    if bvh is None:
-        bvh = BVHTree.FromPolygons([tuple(v) for v in meshd["co"]],
-                                   meshd["tri"].tolist())
-        meshd["_bvh"] = bvh
-    idx = np.zeros(len(pts), dtype=np.int64)
-    loc = np.array(pts, dtype=float)
-    for i, p in enumerate(pts):
-        l_, _n, k, _d = bvh.find_nearest(Vector(p))
-        if k is not None:
-            idx[i] = k
-            loc[i] = l_
+    bvh = _volume_bvh(meshd)
+    pts = np.ascontiguousarray(pts, dtype=float)
+
+    def nearest():
+        idx = np.zeros(len(pts), dtype=np.int64)
+        loc = pts.copy()
+        hit = []
+        find = bvh.find_nearest
+        for i, p in enumerate(pts.tolist()):
+            l_, _n, k, _d = find(p)
+            if k is not None:
+                idx[i] = k
+                hit.append(i)
+                hit.append(l_[:])
+        if hit:
+            loc[hit[0::2]] = hit[1::2]
+        return idx, loc
+    idx, loc = _memo("surface", (meshd["_bvh_key"], pts.tobytes()), nearest)
     a, b, c = meshd["a"][idx], meshd["b"][idx], meshd["c"][idx]
     v0, v1, v2 = b - a, c - a, loc - a
     d00 = np.sum(v0 * v0, 1)
