@@ -165,7 +165,10 @@ bumpy rings (radial normals would shade the bumps flat).
 **Variety** (`wood_radius_random`, `wood_wobble*` "Gnarl", `wood_oval*`,
 `wood_variety_seed`; per-branch `random.Random(seed, id)`): Thickness
 Random scales a branch's path radii; Gnarl displaces every path point by
-one smooth `noise_vector` field evaluated at the ORIGINAL position, so a
+one smooth vector field (three `mnoise.noise` samples; NOT
+`mnoise.noise_vector`, whose result depends on mathutils' clock-seeded
+noise seed: every Blender session bent the branches differently)
+evaluated at the ORIGINAL position, so a
 child's first point (= the parent's junction point) moves with the
 parent (twigs fade it out towards their clump end); Oval squashes the
 ring. A child's hidden base ring clamp includes the parent's
@@ -515,13 +518,44 @@ dragging ~0.09 s, full build ~0.3 s (MANIFOLD union ~0.15, generate
   salted per Blender session).
 - Twig paths (`_grow_twigs`) are built for all twigs of a call at once;
   the random draws keep their order, so old seeds keep their twigs.
+- Second speed pass (Dec 2026; every change checked bit-identical on the
+  four ExampleTrees, mesh arrays compared against the old code):
+  - `tree_leaves_gen._MEMO` (one entry per slot, keyed by content):
+    `cards` = the whole `_plan_cards` result under `_cards_key` (a digest
+    of everything it reads; of twigs / segments / branch paths only the
+    POSITIONS, so a Thickness drag keeps its leaves), `bvh` (the
+    volume's BVH), `blob` (nearest spheres per leaf), `surface`
+    (nearest volume point per card vertex). **A new input
+    of `_plan_cards` must be reachable from `_cards_key`** (anything on
+    `cfg` is; a new argument is not).
+  - `write_leaves` stamps the mesh with the cards digest
+    (`mesh["arantools_cards_written"]`) and returns at once when the
+    same cards are already in it (full build after a preview, Wood
+    sliders). The stamp is on the mesh so undo can't fool it.
+  - `_relax_iter` keeps segment lengths and per-point bend terms between
+    passes and only recomputes around moved points (was `_ring_gap` on
+    every segment, every pass: the top cost of `generate`).
+  - Bark Noise: `_NOISE_RINGS` keeps the factors of every ring of the
+    last build; a ring with the same points gets them back.
+  - `_dist2` / m-first `_blob_normals`: never reduce over a 3-long last
+    axis (`np.sum(x ** 2, axis=-1)` is several times slower than adding
+    the three components); keep the SAME order of operations when
+    rewriting numpy, so results stay bit-identical.
+  - Watcher timer: `_IDLE` 0.1 s between looks, `_BUSY` 0.02 s after an
+    update (were 0.25 / 0.05: up to a quarter second before a drag's
+    first update).
 
 **Watcher volume check**: `_volume_geometry_sig` hashes the evaluated
-volume only when `_scene_stamp` moved — a persistent
-`depsgraph_update_post` / `frame_change_post` handler
-(`_bump_scene_stamp`, added in `_start_watcher`) bumps it on any scene
-change. An idle tick is a dict lookup (~0.1 ms) instead of `to_mesh()` +
-hash of the whole volume; without the handler it hashes every tick.
+volume only when that volume changed. The persistent
+`depsgraph_update_post` handler (`_bump_scene_stamp`, added in
+`_start_watcher`) notes which datablocks each update re-evaluated
+(`_id_stamp`; an object whose modifiers read another changed object is
+listed by Blender too), `_changed_stamp(vol)` is the last one that
+touched the volume or its mesh. A frame change or an update that lists
+nothing marks everything. So the tree's own rebuilds (Wood / Leaves
+change on every drag update) no longer re-hash the volume, and an idle
+tick is a dict lookup instead of `to_mesh()` + hash; without the handler
+it hashes every tick.
 
 ## LODs (tree_lod.py)
 
