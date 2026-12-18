@@ -5,6 +5,8 @@ trunk) and small tufts scattered along the trunk sides.
 One node group, AranTools_PalmHair, on its own object ('<Trunk>_Hair'), reading
 the Trunk object (RELATIVE). Never touches the trunk. Every tunable is a
 modifier input, none capped:
+  (code keys below; on the modifier each panel shows Density, Card Length,
+   Card Width, ... - see LABELS)
   Crown ring : Crown Density, Ring Top, Ring Band, Crown Length, Crown Width,
                Crown Lift, Crown Droop, Crown Spread
   Scatter    : Scatter Density, Scatter Bottom, Scatter Top, Scatter Length,
@@ -78,11 +80,37 @@ PANELS = (
 )
 
 
+# key (used by the code) -> name shown on the modifier, inside its panel
+LABELS = {
+    "Crown Density": "Density", "Crown Length": "Card Length", "Crown Width": "Card Width",
+    "Crown Lift": "Lift", "Crown Droop": "Droop", "Crown Spread": "Spread",
+    "Scatter Density": "Density", "Scatter Length": "Card Length", "Scatter Width": "Card Width",
+    "Scatter Bottom": "Bottom", "Scatter Top": "Top",
+    "Scatter Lift": "Lift", "Scatter Droop": "Droop", "Scatter Spread": "Spread",
+    "Tip Width": "Card Tip Width", "Card Segments": "Segments",
+}
+
+
+def socket_keys(ng):
+    """{key: interface socket} - names on the modifier can repeat across
+    panels ('Card Width'), so the code finds sockets by key, stored once
+    per group as key -> identifier."""
+    itf = ng.interface
+    by_id = {it.identifier: it for it in itf.items_tree
+             if getattr(it, "item_type", "") == 'SOCKET' and it.in_out == 'INPUT'}
+    stored = dict(ng.get("arantools_keys", {}))
+    for it in by_id.values():                 # sockets still named by their key
+        if it.name in {k for k, *_ in _INPUTS} and it.name not in stored:
+            stored[it.name] = it.identifier
+    stored = {k: v for k, v in stored.items() if v in by_id}
+    ng["arantools_keys"] = stored
+    return {k: by_id[v] for k, v in stored.items()}
+
+
 def _organize(ng):
     """Sockets into PANELS (existing groups too: values are kept)."""
     itf = ng.interface
-    items = {it.name: it for it in itf.items_tree
-             if getattr(it, "item_type", "") == 'SOCKET' and it.in_out == 'INPUT'}
+    items = socket_keys(ng)
     panels = {it.name: it for it in itf.items_tree if getattr(it, "item_type", "") == 'PANEL'}
     for name, closed, socks in PANELS:
         pn = panels.get(name) or itf.new_panel(name, default_closed=closed)
@@ -90,6 +118,8 @@ def _organize(ng):
         for i, sn in enumerate(socks):
             if sn in items:
                 itf.move_to_parent(items[sn], pn, i)
+    for k, it in socket_keys(ng).items():
+        it.name = LABELS.get(k, k)
 
 
 def ensure_group(rebuild=False):
@@ -102,6 +132,7 @@ def ensure_group(rebuild=False):
         ng.nodes.clear()          # keep the interface: modifier values survive a rebuild
     itf = ng.interface
     have = {(it.name, it.in_out) for it in itf.items_tree if hasattr(it, "in_out")}
+    have |= {(k, 'INPUT') for k in socket_keys(ng)}
     if ("Geometry", 'INPUT') not in have:
         itf.new_socket("Geometry", in_out='INPUT', socket_type='NodeSocketGeometry')
     for name, typ, dflt, desc in _INPUTS:
@@ -116,6 +147,7 @@ def ensure_group(rebuild=False):
     if ("Geometry", 'OUTPUT') not in have:
         itf.new_socket("Geometry", in_out='OUTPUT', socket_type='NodeSocketGeometry')
     _organize(ng)
+    keys = {k: it.identifier for k, it in socket_keys(ng).items()}
 
     nt = ng
 
@@ -157,7 +189,7 @@ def ensure_group(rebuild=False):
         return n.outputs['Value'] if op in ('DOT_PRODUCT', 'LENGTH', 'DISTANCE') else n.outputs['Vector']
 
     gi = mk('NodeGroupInput', -3000, 0)
-    G = gi.outputs
+    G = {k: next(o for o in gi.outputs if o.identifier == i) for k, i in keys.items()}
     go = mk('NodeGroupOutput', 3200, 0)
 
     # ── trunk + height fraction ──────────────────────────────────────
@@ -293,7 +325,8 @@ def ensure_group(rebuild=False):
     mixw.node.inputs[2].default_value = 1.0
     rad = mk('GeometryNodeSetCurveRadius', 1600, 0)
     L(setp, 'Geometry', rad, 'Curve')
-    nt.links.new(math('MULTIPLY', attr('hair_w', 'FLOAT', 1800, -1150), mixw, 2000, -1050), rad.inputs['Radius'])
+    width_f = math('MULTIPLY', attr('hair_w', 'FLOAT', 1800, -1150), mixw, 2000, -1050)
+    nt.links.new(width_f, rad.inputs['Radius'])
 
     # card faces outward from the trunk
     sn = mk('GeometryNodeSetCurveNormal', 1800, 0)
@@ -325,6 +358,8 @@ def ensure_group(rebuild=False):
     c2m = mk('GeometryNodeCurveToMesh', 2200, 0)
     L(s_t, 'Geometry', c2m, 'Curve')
     L(s_u, 'Geometry', c2m, 'Profile Curve')
+    if 'Scale' in c2m.inputs:              # Blender 4.2+: the card width goes here
+        nt.links.new(width_f, c2m.inputs['Scale'])
 
     # UV = atlas rect of hair_kind; u across the card, v root (max) -> tip (min)
     def rect(names, x, y):
@@ -365,8 +400,10 @@ def ensure_group(rebuild=False):
 
 
 def _set_input(mod, name, value):
-    for it in mod.node_group.interface.items_tree:
-        if getattr(it, "in_out", "") == "INPUT" and it.name == name:
+    """name = the socket's key (see LABELS)."""
+    keyed = socket_keys(mod.node_group)
+    for it in ([keyed[name]] if name in keyed else mod.node_group.interface.items_tree):
+        if getattr(it, "in_out", "") == "INPUT" and (name in keyed or it.name == name):
             ins = getattr(mod, "properties", None)
             if ins is not None and hasattr(ins, "inputs"):
                 getattr(ins.inputs, it.identifier).value = value
