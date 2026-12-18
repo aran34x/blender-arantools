@@ -180,6 +180,8 @@ class LeafSettings:
 
     def __init__(self, props, **over):
         self.target = None        # Toward Point target (tree space)
+        # Zero of the Normal Noise field (Move Tree shifts it).
+        self.noise_origin = tuple(getattr(props, "noise_origin", (0, 0, 0)))
         self.branch_paths = None  # Leaves on Branches: [[(Vector, r)]]
         for attr, (prop, default) in self._MAP.items():
             setattr(self, attr, getattr(props, prop, default))
@@ -949,7 +951,8 @@ def _plan_cards(cfg, unit, vol, vtotal, clumps, gsegs=None, twigs=None,
         else:
             sn = np.broadcast_to(soft_n[:, None, None, :], verts.shape)
     if cfg.normal_noise > 0:
-        sn = _norm(sn + _noise_vec(verts, cfg.normal_noise_scale * unit,
+        sn = _norm(sn + _noise_vec(verts - np.asarray(cfg.noise_origin),
+                                   cfg.normal_noise_scale * unit,
                                    int(cfg.normal_seed))
                    * float(cfg.normal_noise))
     t = float(cfg.smooth)

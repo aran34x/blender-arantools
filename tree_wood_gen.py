@@ -120,6 +120,8 @@ class GenSettings:
         self.noise_detail = getattr(p, "wood_noise_detail", 3)
         self.noise_stretch = getattr(p, "wood_noise_stretch", 2.0)
         self.noise_seed = getattr(p, "wood_noise_seed", 0)
+        # Zero of the noise fields (Move Tree shifts it with the tree).
+        self.noise_origin = tuple(getattr(p, "noise_origin", (0, 0, 0)))
         self.prune = 0.0          # fraction of trunk radius (LODs)
         for k, v in over.items():
             setattr(self, k, v)
@@ -497,8 +499,10 @@ def _noise_fn(cfg):
                        rnd.uniform(-500, 500)))
     norm = sum(0.5 ** o for o in range(octaves))
     _n = mnoise.noise
+    org = Vector(getattr(cfg, "noise_origin", (0, 0, 0)))
 
     def f(pos, tan):
+        pos = pos - org
         q = pos + tan * (tan.dot(pos) * k_along)
         q = q / scale + seed_off
         v, amp = 0.0, 1.0
@@ -522,9 +526,10 @@ def _wobble_fn(cfg, trunk_r):
     off = Vector((rnd.uniform(-500, 500), rnd.uniform(-500, 500),
                   rnd.uniform(-500, 500)))
     k = amt * trunk_r * 1.6
+    org = Vector(getattr(cfg, "noise_origin", (0, 0, 0)))
 
     def f(p):
-        q = p / size + off
+        q = (p - org) / size + off
         v = mnoise.noise_vector(q) + mnoise.noise_vector(q * 2.0) * 0.5
         return v * (k / 1.5)
     return f

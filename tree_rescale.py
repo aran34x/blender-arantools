@@ -241,18 +241,33 @@ def _scale_float_attr(mesh, name, s):
 
 
 def _apply_sculpt_scale(context, obj, s, done):
-    """The sculpt: s into its data. A Multires sculpt keeps its detail as
-    displacements that a plain data scale leaves at their old size, and
-    Blender's Apply Scale gets a few hundred of them wrong (spikes). So:
-    take the sculpted surface at the top level × s as the target, scale
-    the base mesh, and Reshape the Multires onto the target (exact).
-    Returns False when the factor had to stay an object scale."""
-    mr = next((m for m in obj.modifiers if m.type == 'MULTIRES'), None)
+    """The sculpt: s into its data (see apply_sculpt_matrix)."""
+    ok = apply_sculpt_matrix(context, obj, Matrix.Scale(s, 4), done)
+    if not ok:
+        obj.scale = obj.scale * s
+    return ok
+
+
+def apply_sculpt_matrix(context, obj, m, done):
+    """The sculpt: the matrix m (object space) into its data. A Multires
+    sculpt keeps its detail as displacements that a plain data scale
+    leaves at their old size, and Blender's Apply Scale gets a few
+    hundred of them wrong (spikes). So: take the sculpted surface at the
+    top level × m as the target, transform the base mesh, and Reshape the
+    Multires onto the target (exact).
+    (A plain data move also disturbs them.) Returns False, with the data
+    untouched, when it could not be done."""
+    mr = next((md for md in obj.modifiers if md.type == 'MULTIRES'), None)
     if mr is None or mr.total_levels == 0:
-        return _scale_data(obj, s, done)
+        if obj.data is None or obj.type != 'MESH':
+            return False
+        if obj.data.name_full not in done:
+            obj.data.transform(m, shape_keys=True)
+            obj.data.update()
+            done.add(obj.data.name_full)
+        return True
     if obj.data.users > 1 or obj.data.name_full in done:
         return False
-    m = Matrix.Scale(s, 4)
     level, shown = mr.levels, mr.show_viewport
     hid = (obj.hide_viewport, obj.hide_get())
     target = cp = None
@@ -282,11 +297,10 @@ def _apply_sculpt_scale(context, obj, s, done):
         done.add(obj.data.name_full)
         return True
     except Exception as e:
-        print("arantools rescale: sculpt kept as object scale:", e)
+        print("arantools rescale: sculpt data not changed:", e)
         if scaled:
-            obj.data.transform(Matrix.Scale(1.0 / s, 4))
+            obj.data.transform(m.inverted())
             obj.data.update()
-        obj.scale = obj.scale * s
         return False
     finally:
         if cp is not None:
@@ -334,6 +348,9 @@ def scale_settings(scene, s, clamped=None):
             _set_scaled(props, n, s, clamped)
         for n in LEAF_PER_AREA_PROPS:
             _set_scaled(props, n, 1.0 / (s * s), clamped)
+    if hasattr(props, "noise_origin"):
+        # (a position in the skeleton's space: where the noise is zero)
+        props.noise_origin = [v * s for v in props.noise_origin]
     lod = getattr(scene, "arantools_tree_lod", None)
     if lod is not None:
         for n in LOD_LENGTH_PROPS:

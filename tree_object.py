@@ -41,6 +41,7 @@ from . import tree_sculpt as _sculpt
 from . import tree_normals_gen as _ngen
 from . import tree_settings as _ts
 from . import tree_rescale as _rs
+from . import tree_move as _mv
 
 active_obj = _tb.active_obj
 
@@ -3007,6 +3008,8 @@ def _nothing_selected(context, obj):
 
 def draw_tree_panel(layout, context):
     from . import tree_lod as _lod
+    if _mv.draw_active(layout, context):
+        return                  # a tree is being moved: Apply / Cancel
     obj = active_obj(context)
     props = context.scene.arantools_tree_branch
 
@@ -3073,6 +3076,7 @@ def draw_tree_panel(layout, context):
                          icon='FILE_REFRESH')
             row.operator("arantools.tree_rescale", text="Rescale",
                          icon='FULLSCREEN_ENTER')
+            _mv.draw_button(row)
         if tree.mode == 'EDIT':
             layout.label(text="Quick preview until you leave Edit Mode.",
                          icon='INFO')
@@ -3590,6 +3594,8 @@ def _draw_missing(layout, tree):
 
 
 def _card_main(layout, tree, props, context):
+    if _mv.draw_active(layout, context):
+        return
     _visibility_row(layout, tree)
     _draw_tabs(layout, props)
     missing = _draw_missing(layout, tree)
@@ -3600,6 +3606,7 @@ def _card_main(layout, tree, props, context):
                      icon='FILE_REFRESH')
         row.operator("arantools.tree_rescale", text="Rescale",
                      icon='FULLSCREEN_ENTER')
+        _mv.draw_button(row)
     if tree.mode == 'EDIT':
         layout.label(text="Quick preview until you leave Edit Mode.",
                      icon='INFO')
@@ -3770,6 +3777,7 @@ def register():
         bpy.utils.register_class(cls)
     _ts.register()
     _rs.register()
+    _mv.register()
     bpy.types.WindowManager.arantools_knob_size = bpy.props.FloatProperty(
         name="Knob Radius", description="Radius of the selected knob(s) "
         "at their widest, in scene units. Shows the automatic size until "
@@ -3854,6 +3862,7 @@ def unregister():
                  "arantools_mat_leaves"):
         delattr(bpy.types.Object, attr)
     del bpy.types.Object.arantools_tree_leaves
+    _mv.unregister()
     _rs.unregister()
     _ts.unregister()
     for cls in reversed(classes):

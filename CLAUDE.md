@@ -575,6 +575,36 @@ tree height; a union seam vertex or a leaf sitting exactly on the volume
 surface can differ, and Follow Sculpt Shape amplifies seam differences
 on ~1 % of the verts).
 
+## Move Tree (tree_move.py)
+
+**Move** button next to Rescale (`arantools.tree_move_start`) starts a
+MODE, not a modal operator: module state `tree_move._state` (tree name,
+the root objects' start matrices, gizmo pivot = trunk base), the watcher
+paused, and while it is on the Tree panel is only the move box
+(`draw_active`: Offset fields, **Apply**, **Cancel**). Gizmo group
+`ARANTOOLS_GGT_tree_move` (poll = mode on): three `GIZMO_GT_arrow_3d`
+bound to `WindowManager.arantools_tree_move_offset[i]`; the property's
+update (`_preview`) sets `Translation(offset) @ start matrix` on the
+root objects (parts, target, LOD objects). Each arrow adds its own axis'
+offset itself, so `_place` gives it pivot + the offset on the other two
+axes. Loading a file ends the mode (`load_post`).
+
+Apply → `translate_tree(context, tree, d)`: restores the matrices, then
+shifts the DATA of skeleton / volume / guides / normals mesh by d in
+each object's space (origins stay: the UV pivots are measured from the
+origin, this is how a tree is re-centred). Moved as an OBJECT instead:
+a part with its own modifiers, and a volume that feeds a generated
+Normals Mesh (its remesh grid / noise would change with a data move).
+A Multires sculpt goes through `tree_rescale.apply_sculpt_matrix`
+(reshape; a plain data move disturbed its displacements). The Toward
+Point target moves unless shared. `props.noise_origin` (hidden, per
+tree, skeleton space) += the offset: bark Noise, Gnarl and leaf Normal
+Noise sample `position − noise_origin`, so the moved tree is the same
+tree (Rescale scales it). **A new noise / field sampled at a position
+must subtract `noise_origin`.** Then full rebuild, `remember`, LODs
+again. Check: wood / leaves verts = old + d (leaves ~1e-4 m; wood seam
+verts and Follow Sculpt Shape differ like in Rescale).
+
 **Blender 5.x modifier inputs**: geonode modifier inputs are no longer ID
 properties (`mod["Socket_N"]` raises). They live at
 `mod.properties.inputs.Socket_N.value`. Use `tree_object.get_mod_input` /
@@ -592,6 +622,7 @@ properties (`mod["Socket_N"]` raises). They live at
 | [tree_settings.py](tree_settings.py) | Per-tree settings: snapshot on each skeleton, swapped into the scene groups when the worked-on tree changes; defaults for a new tree. |
 | [tree_lod.py](tree_lod.py) | LOD levels + Generate LODs (staggered on X/Y/Z, wood+leaves joined). |
 | [tree_rescale.py](tree_rescale.py) | Rescale Tree: interactive whole-tree scale about the world origin that keeps the look (data scaled, scene-unit settings scaled, rebuilt). |
+| [tree_move.py](tree_move.py) | Move Tree: gizmo arrows + Offset fields move the whole tree as a preview, Apply bakes the offset into the data and rebuilds, Cancel restores. |
 | [tree_branch.py](tree_branch.py) | Skeleton authoring + attribute stamping (`bake_skeleton`, Object Mode); the tree PropertyGroup (radius, Branch Start, wood settings), taper curves, root vertex. |
 | [tree_uv_geonode.py](tree_uv_geonode.py) | Leaves UV geonode (used) and the old wood UV geonode (old files only). |
 | [tree_tubes_geonode.py](tree_tubes_geonode.py), [tree_blend_geonode.py](tree_blend_geonode.py) | Old geonode wood pipeline, kept so old files load. Make Tree removes their modifiers. |
