@@ -51,6 +51,20 @@ _INPUTS = (
     ("Scatter Lift", 'NodeSocketFloat', 0.0, "Side tuft start direction: + up, - down"),
     ("Scatter Droop", 'NodeSocketFloat', 0.6, "Side tuft bend down along its length (x length)"),
     ("Scatter Spread", 'NodeSocketFloat', 0.6, "Random sideways turn of each side tuft (radians)"),
+    ("Crown Length Bottom", 'NodeSocketFloat', 1.0, "Card length at the bottom of the ring, x Card Length (1 = same as the top)"),
+    ("Crown Width Bottom", 'NodeSocketFloat', 1.0, "Card width at the bottom of the ring, x Card Width"),
+    ("Crown Shrink Curve", 'NodeSocketFloat', 1.0, "How the size goes from top to bottom: 1 = even, >1 = stays big longer, <1 = shrinks early"),
+    ("Crown Droop Start", 'NodeSocketFloat', 0.0, "Where along the card the droop begins: 0 = at the root, 0.5 = halfway"),
+    ("Crown Droop Shape", 'NodeSocketFloat', 2.0, "Droop curve: 1 = straight slope, 2 = soft arc, higher = drops late and hard"),
+    ("Crown Roll Random", 'NodeSocketFloat', 0.0, "Random roll of each card around its own direction (radians)"),
+    ("Crown Tilt Random", 'NodeSocketFloat', 0.0, "Random up / down tilt of each card"),
+    ("Scatter Length Bottom", 'NodeSocketFloat', 0.4, "Card length at the bottom of the trunk band, x Card Length"),
+    ("Scatter Width Bottom", 'NodeSocketFloat', 0.5, "Card width at the bottom of the trunk band, x Card Width"),
+    ("Scatter Shrink Curve", 'NodeSocketFloat', 1.0, "How the size goes from top to bottom: 1 = even, >1 = stays big longer, <1 = shrinks early"),
+    ("Scatter Droop Start", 'NodeSocketFloat', 0.0, "Where along the card the droop begins: 0 = at the root, 0.5 = halfway"),
+    ("Scatter Droop Shape", 'NodeSocketFloat', 2.0, "Droop curve: 1 = straight slope, 2 = soft arc, higher = drops late and hard"),
+    ("Scatter Roll Random", 'NodeSocketFloat', 0.8, "Random roll of each card around its own direction (radians)"),
+    ("Scatter Tilt Random", 'NodeSocketFloat', 0.4, "Random up / down tilt of each card"),
     ("Length Random", 'NodeSocketFloat', 0.3, "Random length variation (+-, fraction)"),
     ("Tip Width", 'NodeSocketFloat', 0.6, "Card width at the tip, x root width"),
     ("Surface Offset", 'NodeSocketFloat', 0.05, "Roots pushed out of the trunk surface"),
@@ -65,11 +79,16 @@ _INPUTS = (
 PANELS = (
     ("Hair", False, ("Trunk", "Material", "Seed")),
     ("Crown Ring", False, ("Crown Density", "Crown Length", "Crown Width",
+                           "Crown Length Bottom", "Crown Width Bottom", "Crown Shrink Curve",
                            "Ring Top", "Ring Band",
-                           "Crown Lift", "Crown Droop", "Crown Spread")),
+                           "Crown Lift", "Crown Spread", "Crown Roll Random", "Crown Tilt Random",
+                           "Crown Droop", "Crown Droop Start", "Crown Droop Shape")),
     ("Trunk Scatter", False, ("Scatter Density", "Scatter Length", "Scatter Width",
-                              "Scatter Bottom", "Scatter Top",
-                              "Scatter Lift", "Scatter Droop", "Scatter Spread")),
+                              "Scatter Length Bottom", "Scatter Width Bottom",
+                              "Scatter Shrink Curve", "Scatter Bottom", "Scatter Top",
+                              "Scatter Lift", "Scatter Spread", "Scatter Roll Random",
+                              "Scatter Tilt Random",
+                              "Scatter Droop", "Scatter Droop Start", "Scatter Droop Shape")),
     ("Cards", False, ("Crown Card A", "Crown Card B", "Scatter Card",
                       "Tip Width", "Length Random", "Surface Offset")),
 )
@@ -83,6 +102,14 @@ LABELS = {
     "Scatter Bottom": "Bottom", "Scatter Top": "Top",
     "Scatter Lift": "Lift", "Scatter Droop": "Droop", "Scatter Spread": "Spread",
     "Tip Width": "Card Tip Width",
+    "Crown Length Bottom": "Length at Bottom", "Crown Width Bottom": "Width at Bottom",
+    "Crown Shrink Curve": "Shrink Curve", "Crown Droop Start": "Droop Start",
+    "Crown Droop Shape": "Droop Shape", "Crown Roll Random": "Roll Random",
+    "Crown Tilt Random": "Tilt Random",
+    "Scatter Length Bottom": "Length at Bottom", "Scatter Width Bottom": "Width at Bottom",
+    "Scatter Shrink Curve": "Shrink Curve", "Scatter Droop Start": "Droop Start",
+    "Scatter Droop Shape": "Droop Shape", "Scatter Roll Random": "Roll Random",
+    "Scatter Tilt Random": "Tilt Random",
 }
 
 
@@ -134,9 +161,11 @@ def ensure_group(rebuild=False):
     have |= {(k, 'INPUT') for k in socket_keys(ng)}
     if ("Geometry", 'INPUT') not in have:
         itf.new_socket("Geometry", in_out='INPUT', socket_type='NodeSocketGeometry')
+    added = []
     for name, typ, dflt, desc in _INPUTS:
         if (name, 'INPUT') in have:
             continue
+        added.append(name)
         s = itf.new_socket(name, in_out='INPUT', socket_type=typ)
         s.description = desc
         if dflt is not None:
@@ -222,9 +251,34 @@ def ensure_group(rebuild=False):
     ring_lo = math('SUBTRACT', ring_hi, G['Ring Band'], -2000, 100)
     sel_crown = band(ring_lo, ring_hi, -1800, 100)
     sel_scat = band(G['Scatter Bottom'], G['Scatter Top'], -1800, -300)
+    bands = {"Crown": (ring_lo, ring_hi), "Scatter": (G['Scatter Bottom'], G['Scatter Top'])}
 
     # ── one family of tufts → points carrying hair_* attributes ─────
-    def family(sel, density, seed_add, length, width, lift, droop, spread, kind, y):
+    def family(sel, density, seed_add, length, width, lift, droop, spread, kind, y, pre):
+        # where on its band the tuft grows: 0 = bottom, 1 = top -> size
+        lo, hi = bands[pre]
+        bpos = math('DIVIDE', math('SUBTRACT', h, lo, -1700, y + 400),
+                    math('SUBTRACT', hi, lo, -1700, y + 300), -1550, y + 350)
+        bpos.node.use_clamp = True
+        bcur = math('POWER', bpos, G[pre + ' Shrink Curve'], -1400, y + 350)
+
+        def lerp1(bottom, x, yy):          # bottom -> 1 along the band
+            m_ = math('MULTIPLY_ADD', bcur, math('SUBTRACT', 1.0, bottom, x - 150, yy), x, yy)
+            nt.links.new(bottom, m_.node.inputs[2])
+            return m_
+        length = math('MULTIPLY', length, lerp1(G[pre + ' Length Bottom'], -1250, y + 450), -1100, y + 450)
+        width = math('MULTIPLY', width, lerp1(G[pre + ' Width Bottom'], -1250, y + 550), -1100, y + 550)
+        rt = mk('FunctionNodeRandomValue', -1500, y - 1000, data_type='FLOAT')
+        rt.inputs['Min'].default_value = -1.0
+        rt.inputs['Max'].default_value = 1.0
+        nt.links.new(math('ADD', G['Seed'], float(seed_add + 53), -1650, y - 1050), rt.inputs['Seed'])
+        lift = math('MULTIPLY_ADD', rt.outputs['Value'], G[pre + ' Tilt Random'], -1350, y - 1000)
+        nt.links.new(G[pre + ' Lift'], lift.node.inputs[2])
+        rr = mk('FunctionNodeRandomValue', -1500, y - 1200, data_type='FLOAT')
+        rr.inputs['Min'].default_value = -1.0
+        rr.inputs['Max'].default_value = 1.0
+        nt.links.new(math('ADD', G['Seed'], float(seed_add + 71), -1650, y - 1250), rr.inputs['Seed'])
+        roll = math('MULTIPLY', rr.outputs['Value'], G[pre + ' Roll Random'], -1350, y - 1200)
         dist = mk('GeometryNodeDistributePointsOnFaces', -1500, y, distribute_method='RANDOM')
         L(oi, 'Geometry', dist, 'Mesh')
         nt.links.new(sel, dist.inputs['Selection'])
@@ -270,7 +324,10 @@ def ensure_group(rebuild=False):
         x = -400
         for nm, dt, val in (('hair_root', 'FLOAT_VECTOR', root), ('hair_dir', 'FLOAT_VECTOR', hdir),
                             ('hair_len', 'FLOAT', hlen), ('hair_w', 'FLOAT', width),
-                            ('hair_droop', 'FLOAT', droop), ('hair_kind', 'INT', kind_sock)):
+                            ('hair_droop', 'FLOAT', droop), ('hair_kind', 'INT', kind_sock),
+                            ('hair_roll', 'FLOAT', roll),
+                            ('hair_dstart', 'FLOAT', G[pre + ' Droop Start']),
+                            ('hair_dshape', 'FLOAT', G[pre + ' Droop Shape'])):
             s = mk('GeometryNodeStoreNamedAttribute', x, y, data_type=dt, domain='POINT')
             s.inputs['Name'].default_value = nm
             nt.links.new(cur, s.inputs['Geometry'])
@@ -282,9 +339,9 @@ def ensure_group(rebuild=False):
         return cur
 
     pts_c = family(sel_crown, G['Crown Density'], 0, G['Crown Length'], G['Crown Width'],
-                   G['Crown Lift'], G['Crown Droop'], G['Crown Spread'], None, 800)
+                   G['Crown Lift'], G['Crown Droop'], G['Crown Spread'], None, 800, "Crown")
     pts_s = family(sel_scat, G['Scatter Density'], 101, G['Scatter Length'], G['Scatter Width'],
-                   G['Scatter Lift'], G['Scatter Droop'], G['Scatter Spread'], 2, -900)
+                   G['Scatter Lift'], G['Scatter Droop'], G['Scatter Spread'], 2, -900, "Scatter")
     join = mk('GeometryNodeJoinGeometry', 800, 0)
     nt.links.new(pts_s, join.inputs[0])
     nt.links.new(pts_c, join.inputs[0])
@@ -342,12 +399,21 @@ def ensure_group(rebuild=False):
     hl = attr('hair_len', 'FLOAT', 1800, -450)
     hdir = attr('hair_dir', 'FLOAT_VECTOR', 1800, -600)
     along = vmath('SCALE', hdir, None, 2200, -500, scale=math('MULTIPLY', hl, t, 2100, -350))
+    ds = attr('hair_dstart', 'FLOAT', 1600, -100)
+    dt_ = math('DIVIDE', math('MAXIMUM', math('SUBTRACT', t, ds, 1700, 0), 0.0, 1850, 0),
+               math('MAXIMUM', math('SUBTRACT', 1.0, ds, 1700, 100), 0.0001, 1850, 100), 2000, 50)
+    dcurve = math('POWER', dt_, attr('hair_dshape', 'FLOAT', 1900, 200), 2100, 100)
     drop = math('MULTIPLY', math('MULTIPLY', attr('hair_droop', 'FLOAT', 1800, -250), hl, 2000, -250),
-                math('MULTIPLY', t, t, 2000, -150), 2200, -200)
+                dcurve, 2200, -200)
     dropv = mk('ShaderNodeCombineXYZ', 2400, -200)
     nt.links.new(math('MULTIPLY', drop, -1.0, 2300, -150), dropv.inputs['Z'])
     # across: sideways around the trunk, card width tapering to Tip Width
-    side = vmath('NORMALIZE', vmath('CROSS_PRODUCT', (0.0, 0.0, 1.0), hdir, 2200, -1300), None, 2400, -1300)
+    side0 = vmath('NORMALIZE', vmath('CROSS_PRODUCT', (0.0, 0.0, 1.0), hdir, 2200, -1300), None, 2300, -1300)
+    rot_ = mk('ShaderNodeVectorRotate', 2400, -1300, rotation_type='AXIS_ANGLE')
+    nt.links.new(side0, rot_.inputs['Vector'])
+    nt.links.new(hdir, rot_.inputs['Axis'])
+    nt.links.new(attr('hair_roll', 'FLOAT', 2200, -1450), rot_.inputs['Angle'])
+    side = rot_.outputs['Vector']
     taper = math('MULTIPLY_ADD', t, math('SUBTRACT', G['Tip Width'], 1.0, 2200, -1500), 2400, -1500)
     taper.node.inputs[2].default_value = 1.0
     wide = math('MULTIPLY', math('MULTIPLY', sx, attr('hair_w', 'FLOAT', 2300, -1650), 2500, -1600),
@@ -367,6 +433,11 @@ def ensure_group(rebuild=False):
     L(s_t, 'Geometry', smat, 'Geometry')
     nt.links.new(G['Material'], smat.inputs['Material'])
     L(smat, 'Geometry', go, 'Geometry')
+    if added:
+        for o in bpy.data.objects:
+            for md in o.modifiers:
+                if md.type == 'NODES' and md.node_group == ng:
+                    reset_inputs(md, only_new=True, new_names=added)
     return ng
 
 
