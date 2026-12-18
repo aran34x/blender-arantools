@@ -9,13 +9,16 @@ survives renames); the trunk carries arantools_data_trunk + its settings
 The wind data is written IN TOOL, on the evaluated meshes, when the tree is
 exported (and read the same way by the Debug tab) - like the generated trees:
     trunk pivot = trunk origin XY + Pivot Offset, trunk's lowest Z  (trunk space)
-    crown pivot = centre of the trunk vertices above Tip Height (the trunk top):
-                  leaves + crown-ring hair bend there; trunk-side scatter
-                  hair (hair_kind 2) takes the trunk pivot
+    crown       = centre of the trunk vertices above 'Crown From'
+    leaf pivot  = each leaf object (frond) is ONE leaf: pivot at its vertex
+                  nearest the crown (where it attaches), one flutter value
+                  for the whole frond x (1 - Leaf Weight)
+    hair pivot  = each strand is its own leaf: pivot at its root
+                  (hair_root), one flutter value per strand
     UVMap1 = (pivot_x, pivot_y + 1)   UVMap2 = (pivot_z, tree max Z)
     UVMap3 = (0, 1)
     Attribute  trunk  (0.0001, 0, 0, 1)
-               leaves (0.001, 0.001, random(face)^2, 1), seed per leaf object
+               leaves (0.001, 0.001, flutter, 1)
 Tree max Z = Tree Height, or 0 = the top of the whole tree (trunk + leaves).
 """
 import bpy
@@ -191,29 +194,44 @@ def data_meshes(trunk, depsgraph=None):
     _write(tm, pivot, tmz, lambda me: np.tile(np.array(TRUNK_COLOR, np.float32), (nl, 1)))
     out = [("Trunk", trunk, tm)]
     hair = hair_of(trunk)
+    weight = min(max(trunk.arantools_tree_leaf_weight, 0.0), 1.0)
     for i, (o, me) in enumerate(leaf_meshes):
+        nl_ = len(me.loops)
+        cv = np.empty(nl_, np.int32)
+        me.loops.foreach_get("vertex_index", cv)
+        vco = np.empty(len(me.vertices) * 3, np.float32)
+        me.vertices.foreach_get("co", vco)
+        vco = vco.reshape(-1, 3)
+        rng = np.random.default_rng(i + 1)
+        if o == hair and "hair_root" in me.attributes:
+            # every strand is its own leaf: pivot at its root, one flutter
+            # value per strand (hair is light: no weight)
+            r = np.empty(len(me.vertices) * 3, np.float32)
+            me.attributes["hair_root"].data.foreach_get("vector", r)
+            m = np.array(inv @ o.matrix_world, np.float32)
+            r = r.reshape(-1, 3) @ m[:3, :3].T + m[:3, 3]      # hair space -> trunk
+            piv = r
+            key = np.round(r, 2)
+            h = np.mod(np.abs(np.sin(key @ np.array([12.9898, 78.233, 37.719], np.float32))
+                              * 43758.5453), 1.0)
+            flutter_v = (h ** 2).astype(np.float32)
+        else:
+            # a frond is one leaf: pivot where it attaches (its vertex nearest
+            # the crown), one flutter value for the whole frond, damped by
+            # Leaf Weight (heavy palm fronds flutter less)
+            near = int(np.argmin(np.linalg.norm(vco - np.array(crown, np.float32), axis=1))) \
+                if len(vco) else 0
+            piv = tuple(float(v) for v in vco[near]) if len(vco) else crown
+            flutter_v = np.full(len(me.vertices), (rng.random() ** 2) * (1.0 - weight),
+                                np.float32)
 
-        def leaf_col(me, seed=i):
-            lt = np.empty(len(me.loops), np.int32)
-            fi = np.repeat(np.arange(len(me.polygons)), [p.loop_total for p in me.polygons])
-            lt[:] = fi if fi.size == len(me.loops) else 0
-            rng = np.random.default_rng(seed + 1)
-            fr = rng.random(max(len(me.polygons), 1)).astype(np.float32) ** 2
+        def leaf_col(me, fv=flutter_v, cv=cv):
             c = np.empty((len(me.loops), 4), np.float32)
             c[:, 0] = 0.001
             c[:, 1] = 0.001
-            c[:, 2] = fr[lt] if len(me.polygons) else 0.0
+            c[:, 2] = fv[cv] if len(fv) else 0.0
             c[:, 3] = 1.0
             return c
-        piv = crown
-        if o == hair and "hair_kind" in me.attributes:
-            # crown-ring hair bends with the crown; the scatter tufts on the
-            # trunk side (kind 2) ride the trunk, like a generated tree's
-            # leaves that hang on the trunk: trunk pivot
-            k = np.empty(len(me.vertices), np.int32)
-            me.attributes["hair_kind"].data.foreach_get("value", k)
-            piv = np.tile(np.array(crown, np.float32), (len(k), 1))
-            piv[k == 2] = pivot
         _write(me, piv, tmz, leaf_col)
         out.append(("Hair" if o == hair else "Leaves", o, me))
     return out
@@ -358,28 +376,66 @@ class ARANTOOLS_OT_TreeDataRemove(Operator):
         return {'FINISHED'}
 
 
-class ARANTOOLS_OT_TreeDataExportMesh(Operator):
-    """Bake the tree (trunk + leaves, modifiers evaluated, wind data
-written) into ONE mesh '<Trunk>_Export' in the trunk's space with the
-canonical UV order, ready for the FBX export. The sources are not changed"""
-    bl_idname = "arantools.tree_data_export_mesh"
-    bl_label = "Make Export Mesh"
-    bl_options = {'REGISTER', 'UNDO'}
+def export_folder():
+    """Same place as the other trees' FBX: <blend folder>/<blend name>/
+    ExportedAssets/StaticMesh."""
+    import os
+    path = bpy.data.filepath
+    base = os.path.splitext(os.path.basename(path))[0] if path else "Untitled"
+    return os.path.join(os.path.dirname(path) if path else bpy.app.tempdir, base,
+                        "ExportedAssets", "StaticMesh")
+
+
+def export_name(trunk):
+    return trunk.arantools_tree_export_name.strip() or f"SM_{trunk.name}"
+
+
+class ARANTOOLS_OT_TreeDataExportFBX(Operator):
+    """Export this tree straight to its FBX: trunk + leaves joined in the
+trunk's space, canonical UVs, wind data written. Everything is built in
+memory and thrown away: no extra object ever appears in the scene"""
+    bl_idname = "arantools.tree_data_export_fbx"
+    bl_label = "Export FBX"
+    bl_options = {'REGISTER'}
 
     def execute(self, context):
+        import os
+        from mathutils import Vector
         trunk = data_trunk_of(context.active_object)
         if trunk is None:
             return {'CANCELLED'}
-        res = build_export_mesh(trunk)
-        coll_name = f"{trunk.name}_Export"
-        coll = bpy.data.collections.get(coll_name)
-        if coll is None:
-            coll = bpy.data.collections.new(coll_name)
-            (trunk.users_collection[0] if trunk.users_collection
-             else context.scene.collection).children.link(coll)
+        folder = export_folder()
+        os.makedirs(folder, exist_ok=True)
+        path = os.path.join(folder, export_name(trunk) + ".fbx")
+        sel = list(context.selected_objects)
+        act = context.view_layer.objects.active
+        res = build_export_mesh(trunk, name="__arantools_export_tmp")
+        me = res.data
+        coll = context.scene.collection
         coll.objects.link(res)
-        self.report({'INFO'}, f"'{res.name}': {len(res.data.vertices)} verts, "
-                    f"UVs {[u.name for u in res.data.uv_layers]}")
+        try:
+            res.matrix_world.translation = Vector((0, 0, 0))
+            for o in sel:
+                o.select_set(False)
+            res.select_set(True)
+            context.view_layer.objects.active = res
+            res.name = export_name(trunk)       # FBX object name = asset name
+            bpy.ops.export_scene.fbx(
+                filepath=path, use_selection=True, object_types={'MESH'},
+                apply_unit_scale=True, apply_scale_options='FBX_SCALE_NONE',
+                mesh_smooth_type='FACE', use_tspace=False, use_mesh_modifiers=True,
+                colors_type='SRGB', prioritize_active_color=True, add_leaf_bones=False,
+                bake_anim=False, use_custom_props=True, axis_forward='-Y', axis_up='Z')
+            n = len(me.vertices)
+        finally:
+            bpy.data.objects.remove(res)
+            if me.users == 0:
+                bpy.data.meshes.remove(me)
+            for o in sel:
+                if o.name in context.view_layer.objects:
+                    o.select_set(True)
+            context.view_layer.objects.active = act
+        self.report({'INFO'}, f"Exported {os.path.basename(path)} ({n:,} verts)")
         return {'FINISHED'}
 
 
@@ -388,18 +444,37 @@ canonical UV order, ready for the FBX export. The sources are not changed"""
 # ============================================================================
 
 def _mod_inputs(layout, mod, skip=("Trunk",)):
+    """The modifier's inputs, grouped by its node-group panels (collapsible,
+    open state kept per panel)."""
     if mod is None or mod.node_group is None:
         return
     ins = getattr(mod, "properties", None)
-    col = layout.column(align=True)
-    for it in mod.node_group.interface.items_tree:
-        if getattr(it, "in_out", "") != "INPUT" or it.socket_type == 'NodeSocketGeometry' \
-                or it.name in skip:
-            continue
+
+    def prop(col, it):
         if ins is not None and hasattr(ins, "inputs"):
             col.prop(getattr(ins.inputs, it.identifier), "value", text=it.name)
         else:
             col.prop(mod, f'["{it.identifier}"]', text=it.name)
+
+    def ok(it):
+        return getattr(it, "item_type", "") == 'SOCKET' and it.in_out == 'INPUT' \
+            and it.socket_type != 'NodeSocketGeometry' and it.name not in skip
+
+    loose = layout.column(align=True)
+    for it in mod.node_group.interface.items_tree:
+        if getattr(it, "item_type", "") == 'PANEL':
+            kids = [c for c in it.interface_items if ok(c)]
+            if not kids:
+                continue
+            head, body = layout.panel(f"arantools_{mod.node_group.name}_{it.name}",
+                                      default_closed=it.default_closed)
+            head.label(text=it.name)
+            if body:
+                col = body.column(align=True)
+                for c in kids:
+                    prop(col, c)
+        elif ok(it) and it.parent.parent is None:
+            prop(loose, it)
 
 
 def _find_mod(o, group_name):
@@ -447,10 +522,18 @@ def draw_ready_tree(layout, context, trunk):
     _to.draw_mode_row(layout, props)
 
     if props.tree_mode == 'EXPORT':
+        import os
+        col = layout.column(align=True)
+        col.prop(trunk, "arantools_tree_export_name", text="Name",
+                 placeholder=f"SM_{trunk.name}")
         r = layout.row()
-        r.scale_y = 1.4
-        r.operator("arantools.tree_data_export_mesh", icon='EXPORT')
-        layout.label(text="One mesh in trunk space, canonical UVs, for the FBX.", icon='INFO')
+        r.scale_y = 1.5
+        r.operator("arantools.tree_data_export_fbx", icon='EXPORT',
+                   text=f"Export {export_name(trunk)}.fbx")
+        sub = layout.row()
+        sub.active = False
+        sub.label(text=os.path.relpath(export_folder(), os.path.dirname(bpy.data.filepath))
+                  if bpy.data.filepath else export_folder(), icon='FILE_FOLDER')
         return
     if props.tree_mode == 'DEBUG':
         _dbg.draw(layout, context, only=trunk.name)
@@ -467,22 +550,41 @@ def draw_ready_tree(layout, context, trunk):
         r.operator("arantools.tree_debug_select", text=f"Select {trunk.name}",
                    icon='RESTRICT_SELECT_OFF').name = trunk.name
         box.label(text="Trunk pivot: its base (origin XY, lowest Z)", icon='EMPTY_AXIS')
-        box.label(text="Leaves pivot: the crown (top of the trunk)", icon='EMPTY_AXIS')
+        box.label(text="Each frond / hair strand: its own pivot where it attaches",
+                  icon='EMPTY_AXIS')
         col = box.column(align=True)
         col.prop(trunk, "arantools_tree_pivot_offset")
         col.prop(trunk, "arantools_tree_tip_height", text="Crown From (height)")
         col.prop(trunk, "arantools_tree_height")
+        col.prop(trunk, "arantools_tree_leaf_weight")
     else:
-        lv = leaves_of(trunk)
-        _source_row(box, f"{len(lv)} objects")
-        col = box.column(align=True)
-        for o in lv:
-            r = col.row(align=True)
-            r.operator("arantools.tree_debug_select", text=o.name, icon='RESTRICT_SELECT_OFF',
-                       emboss=False).name = o.name
-            r.operator("arantools.tree_ready_remove_leaf", text="", icon='X').name = o.name
-        box.operator("arantools.tree_ready_add_leaves", icon='ADD')
+        import re
         hair = hair_of(trunk)
+        lv = [o for o in leaves_of(trunk) if o != hair]
+        _source_row(box, f"{len(lv)} leaves")
+        groups = {}
+        for o in lv:
+            groups.setdefault(re.sub(r"[ ._-]?\d+$", "", o.name), []).append(o)
+        for base, objs in groups.items():
+            if len(objs) == 1:
+                r = box.row(align=True)
+                r.operator("arantools.tree_debug_select", text=objs[0].name,
+                           icon='RESTRICT_SELECT_OFF').name = objs[0].name
+                r.operator("arantools.tree_ready_remove_leaf", text="",
+                           icon='X').name = objs[0].name
+                continue
+            head, body = box.panel(f"arantools_leafgroup_{trunk.name}_{base}",
+                                   default_closed=True)
+            head.label(text=f"{base}  x{len(objs)}", icon='OUTLINER_OB_MESH')
+            if body:
+                col = body.column(align=True)
+                for o in objs:
+                    r = col.row(align=True)
+                    r.operator("arantools.tree_debug_select", text=o.name,
+                               icon='RESTRICT_SELECT_OFF', emboss=False).name = o.name
+                    r.operator("arantools.tree_ready_remove_leaf", text="",
+                               icon='X').name = o.name
+        box.operator("arantools.tree_ready_add_leaves", icon='ADD')
         hb = layout.box()
         hb.label(text="Palm Hair", icon='CURVES')
         if hair is None:
@@ -506,7 +608,7 @@ def draw_box(layout, context):          # kept for older callers
 
 _classes = (ARANTOOLS_PG_TreeDataOnly, ARANTOOLS_OT_TreeMakeReady,
             ARANTOOLS_OT_TreeReadyAddLeaves, ARANTOOLS_OT_TreeReadyRemoveLeaf,
-            ARANTOOLS_OT_TreeDataRemove, ARANTOOLS_OT_TreeDataExportMesh)
+            ARANTOOLS_OT_TreeDataRemove, ARANTOOLS_OT_TreeDataExportFBX)
 
 
 def register():
@@ -524,6 +626,12 @@ def register():
         name="Tip Height", default=0.95, min=0.0, soft_max=1.0,
         description="The crown pivot (leaves + crown hair) is the centre of the "
                     "trunk vertices above this fraction of its height")
+    O.arantools_tree_leaf_weight = FloatProperty(
+        name="Leaf Weight", default=0.6, min=0.0, max=1.0, subtype='FACTOR',
+        description="How heavy each leaf (frond) is: damps its flutter (Colour B). "
+                    "0 = a light leaf, 1 = no flutter")
+    O.arantools_tree_export_name = bpy.props.StringProperty(
+        name="FBX Name", description="Exported file name (without .fbx); empty = SM_<Tree>")
     O.arantools_tree_height = FloatProperty(
         name="Tree Height", default=0.0, min=0.0,
         description="Tree max Z written to UVMap2.V (trunk space). 0 = top of the whole tree")
@@ -536,6 +644,7 @@ def unregister():
         bpy.app.handlers.load_post.remove(_on_load)
     O = bpy.types.Object
     for k in ("arantools_tree_trunk", "arantools_tree_pivot_offset",
+              "arantools_tree_leaf_weight", "arantools_tree_export_name",
               "arantools_tree_tip_height", "arantools_tree_height"):
         delattr(O, k)
     del bpy.types.Scene.arantools_tree_data

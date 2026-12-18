@@ -62,6 +62,36 @@ _INPUTS = (
 )
 
 
+# modifier panels, in the order they read: the everyday knobs first
+# (density, size, width), the shape knobs next, atlas UVs last and closed
+PANELS = (
+    ("Hair", False, ("Trunk", "Material", "Seed", "Show Curves")),
+    ("Crown Ring", False, ("Crown Density", "Crown Length", "Crown Width",
+                           "Ring Top", "Ring Band",
+                           "Crown Lift", "Crown Droop", "Crown Spread")),
+    ("Trunk Scatter", False, ("Scatter Density", "Scatter Length", "Scatter Width",
+                              "Scatter Bottom", "Scatter Top",
+                              "Scatter Lift", "Scatter Droop", "Scatter Spread")),
+    ("Cards", True, ("Tip Width", "Length Random", "Card Segments", "Surface Offset")),
+    ("Atlas UVs", True, ("Crown UV A Min", "Crown UV A Max", "Crown UV B Min",
+                         "Crown UV B Max", "Scatter UV Min", "Scatter UV Max")),
+)
+
+
+def _organize(ng):
+    """Sockets into PANELS (existing groups too: values are kept)."""
+    itf = ng.interface
+    items = {it.name: it for it in itf.items_tree
+             if getattr(it, "item_type", "") == 'SOCKET' and it.in_out == 'INPUT'}
+    panels = {it.name: it for it in itf.items_tree if getattr(it, "item_type", "") == 'PANEL'}
+    for name, closed, socks in PANELS:
+        pn = panels.get(name) or itf.new_panel(name, default_closed=closed)
+        itf.move(pn, len(itf.items_tree))          # to the end, in PANELS order
+        for i, sn in enumerate(socks):
+            if sn in items:
+                itf.move_to_parent(items[sn], pn, i)
+
+
 def ensure_group(rebuild=False):
     ng = bpy.data.node_groups.get(GROUP)
     if ng is not None and not rebuild:
@@ -85,6 +115,7 @@ def ensure_group(rebuild=False):
             s.min_value = 1
     if ("Geometry", 'OUTPUT') not in have:
         itf.new_socket("Geometry", in_out='OUTPUT', socket_type='NodeSocketGeometry')
+    _organize(ng)
 
     nt = ng
 
@@ -375,6 +406,7 @@ def add_palm_hair(trunk, material=None):
          else bpy.context.scene.collection).objects.link(obj)
     obj.matrix_world = trunk.matrix_world.copy()
     ng = ensure_group()
+    _organize(ng)
     mod = next((m for m in obj.modifiers if m.type == 'NODES' and m.node_group == ng), None)
     if mod is None:
         mod = obj.modifiers.new(MOD, 'NODES')

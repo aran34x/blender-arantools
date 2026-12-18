@@ -743,6 +743,8 @@ class ARANTOOLS_TreeBranch_Props(bpy.types.PropertyGroup):
                ('DEBUG', "Debug", "The wind data (UVs, vertex colour, pivots) "
                 "of every tree", 'VIEWZOOM', 2)),
         default='EDIT',
+        update=lambda self, ctx: self.tree_mode != 'DEBUG' and __import__(
+            __package__ + ".tree_debug", fromlist=["leave_debug"]).leave_debug(ctx),
     )
     # ── UI only: open / closed stack blocks (never in the signatures) ──
     ui_leaf_volume: bpy.props.BoolProperty(

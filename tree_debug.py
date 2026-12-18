@@ -80,6 +80,9 @@ def _view_arrays(me, mw, space, uv, col):
     out = {"pos": pos}
     if col is not None:
         out["col"] = col[tl]
+    for n, k in (("UVMap1", "uv1"), ("UVMap2", "uv2"), ("UVMap3", "uv3")):
+        if n in uv:
+            out[k] = uv[n][tl]
     if "UVMap1" in uv and "UVMap2" in uv:
         u1, u2 = uv["UVMap1"][tl], uv["UVMap2"][tl]
         pv = np.column_stack((u1[:, 0], u1[:, 1] - 1.0, u2[:, 0]))
@@ -130,6 +133,7 @@ def _part_stats(obj, space, dg, me=None, mw=None):
         m = np.array(space.matrix_world)
         w = piv @ m[:3, :3].T + m[:3, 3]
         st["_pivots_world"] = w[:2000].tolist()
+        st["_pivots_val"] = piv[:2000].tolist()
         st["_top_world"] = None
     # TexCoord order: artist UV first, then UVMap1..3
     names = st["uvs"]
@@ -188,65 +192,118 @@ def collect(context):
 
 
 # ============================================================================
-# Views: the wind data drawn ON the trees in the viewport
+# Channel views: one data channel painted on the mesh, flat and unlit
 # ============================================================================
 
-VIEWS = (('OFF', "Off", "No data view", 'HIDE_ON', 0),
-         ('PARTS', "Parts", "Colour R/G: trunk red, branches orange, leaves green; "
-          "wood brightness = branch_t (Alpha)", 'MESH_DATA', 1),
-         ('PIVOTS', "Pivot Groups", "One colour per pivot: everything that bends "
-          "around the same point has the same colour", 'EMPTY_AXIS', 2),
-         ('BEND', "Bend Weight", "How far above its pivot, up to tree max Z "
-          "(UVMap2): black = rigid, white = bends most", 'MOD_SIMPLEDEFORM', 3),
-         ('FLUTTER', "Flutter", "Colour B: the per-leaf flutter value", 'FORCE_TURBULENCE', 4))
+# key, label, what it means in the wind shader, ramp ('heat' = false colour
+# for positions / heights, 'grey' = black -> white)
+CHANNELS = (
+    ('UV1_U', "U", "UV1 U = pivot X (where the part bends)", 'heat'),
+    ('UV1_V', "V", "UV1 V = pivot Y + 1", 'heat'),
+    ('UV2_U', "U", "UV2 U = pivot Z (height of the pivot)", 'heat'),
+    ('UV2_V', "V", "UV2 V = tree max Z (whole-tree height)", 'heat'),
+    ('UV3_U', "U", "UV3 U = 0 (wind data flag)", 'grey'),
+    ('UV3_V', "V", "UV3 V = 1 (wind data flag)", 'grey'),
+    ('COL_R', "R", "Colour R = part: 0.0001 trunk, 0.001 branch / leaf", 'grey'),
+    ('COL_G', "G", "Colour G = 0.001 on leaves, 0 on wood", 'grey'),
+    ('COL_B', "B", "Colour B = flutter, one value per leaf", 'grey'),
+    ('COL_A', "A", "Colour A = wood: base 0 -> tip 1; leaves 1", 'grey'),
+    ('COL_RGB', "RGB", "Colour R G B, each stretched to its range", 'grey'),
+)
+_CH = {c[0]: c for c in CHANNELS}
+VIEWS = tuple([('OFF', "Off", "", 'HIDE_ON', 0)]
+              + [(c[0], c[0].replace("_", " "), c[2], 'NONE', i + 1)
+                 for i, c in enumerate(CHANNELS)])
 
 
-def _hue(h):
-    h = (h % 1.0) * 6.0
-    i = np.floor(h).astype(int) % 6
-    f = h - np.floor(h)
-    q, t = 1 - f, f
-    r = np.choose(i, [1, q, 0, 0, t, 1]); g = np.choose(i, [t, 1, 1, q, 0, 0])
-    b = np.choose(i, [0, 0, t, 1, 1, q])
+def _values(v, ch):
+    src, k = {'UV1': ("uv1", None), 'UV2': ("uv2", None), 'UV3': ("uv3", None),
+              'COL': ("col", None)}[ch.split("_")[0]]
+    a = v.get(src)
+    if a is None:
+        return None
+    comp = ch.split("_")[1]
+    idx = {'U': 0, 'V': 1, 'R': 0, 'G': 1, 'B': 2, 'A': 3}.get(comp)
+    return a[:, :3] if comp == 'RGB' else a[:, idx]
+
+
+def channel_range(tree, ch):
+    vals = [_values(st["_view"], ch) for _, st in tree["parts"] if st.get("_view")]
+    vals = [x for x in vals if x is not None and len(x)]
+    if not vals:
+        return None
+    a = np.concatenate(vals)
+    if a.ndim == 2:
+        return [(float(a[:, k].min()), float(a[:, k].max())) for k in range(3)]
+    return (float(a.min()), float(a.max()))
+
+
+def _heat(t):
+    # blue -> cyan -> green -> yellow -> red
+    t = np.clip(t, 0, 1)
+    r = np.clip(1.5 - np.abs(4 * t - 3), 0, 1)
+    g = np.clip(1.5 - np.abs(4 * t - 2), 0, 1)
+    b = np.clip(1.5 - np.abs(4 * t - 1), 0, 1)
     return np.column_stack((r, g, b)).astype(np.float32)
 
 
-def _view_colours(v, mode):
-    n = len(v["pos"])
-    c = np.ones((n, 4), np.float32)
-    if mode == 'PARTS' and "col" in v:
-        a = v["col"]
-        leaf = a[:, 1] > 0.0005
-        trunk = (a[:, 0] < 0.0005) & ~leaf
-        c[:, :3] = (0.95, 0.55, 0.1)
-        c[trunk, :3] = (0.9, 0.12, 0.08)
-        c[leaf, :3] = (0.2, 0.85, 0.25)
-        k = ~leaf
-        c[k, :3] *= (0.35 + 0.65 * np.clip(a[k, 3], 0, 1))[:, None]
-    elif mode == 'PIVOTS' and "piv" in v:
-        key = np.round(v["piv"], 1)
-        h = np.mod(key[:, 0] * 0.1031 + key[:, 1] * 0.1137 + key[:, 2] * 0.1093, 1.0)
-        h = np.mod(np.sin(h * 437.585) * 0.5 + 0.5 + key[:, 2] * 0.013, 1.0)
-        c[:, :3] = _hue(h)
-    elif mode == 'BEND' and "bend" in v:
-        c[:, :3] = v["bend"][:, None]
-    elif mode == 'FLUTTER' and "col" in v:
-        b = np.clip(v["col"][:, 2], 0, 1)
-        c[:, :3] = np.column_stack((b, b, b * 0.6 + 0.4))
-    else:
-        c[:, :3] = 0.3
-    return c
+def _norm(a, r):
+    lo, hi = r
+    return np.full(a.shape, 0.5, np.float32) if hi - lo < 1e-9 else (a - lo) / (hi - lo)
 
 
-def _build_batch(mode):
+def _tree_view(context):
+    """The tree the panel shows (its data is painted), or None = all."""
+    from . import tree_object as _to
+    from . import tree_data_only as _do
+    o = context.active_object
+    t = _do.data_trunk_of(o)
+    if t is None and o is not None:
+        try:
+            t = _to.tree_of(o)
+        except Exception:
+            t = None
+    return t.name if t is not None else None
+
+
+def _shown_trees():
+    return list(_CACHE["trees"])          # the view paints EVERY tree
+
+
+def all_range(ch):
+    """One range across all trees: the same colour = the same value."""
+    rs = [channel_range(t, ch) for t in _CACHE["trees"]]
+    rs = [r for r in rs if r is not None]
+    if not rs:
+        return None
+    if ch == 'COL_RGB':
+        return [(min(r[k][0] for r in rs), max(r[k][1] for r in rs)) for k in range(3)]
+    return (min(r[0] for r in rs), max(r[1] for r in rs))
+
+
+def _build_batch(ch):
     import gpu
     from gpu_extras.batch import batch_for_shader
+    kind = _CH[ch][3]
     pos, col = [], []
-    for t in _CACHE["trees"]:
+    r = all_range(ch)
+    if r is None:
+        return None
+    for t in _shown_trees():
         for _, st in t["parts"]:
             v = st.get("_view")
-            if v:
-                pos.append(v["pos"]); col.append(_view_colours(v, mode))
+            a = _values(v, ch) if v else None
+            if a is None:
+                continue
+            c = np.ones((len(a), 4), np.float32)
+            if ch == 'COL_RGB':
+                for k in range(3):
+                    c[:, k] = _norm(a[:, k], r[k])
+            elif kind == 'heat':
+                c[:, :3] = _heat(_norm(a, r))
+            else:
+                c[:, :3] = _norm(a, r)[:, None]
+            pos.append(v["pos"]); col.append(c)
     if not pos:
         return None
     sh = gpu.shader.from_builtin('SMOOTH_COLOR')
@@ -256,15 +313,19 @@ def _build_batch(mode):
 
 def _draw_view():
     import gpu
-    mode = bpy.context.scene.arantools_tree_data.debug_view
-    if mode == 'OFF':
+    ch = bpy.context.scene.arantools_tree_data.debug_view
+    if ch == 'OFF':
         return
     b = _CACHE.get("batch")
-    if b is None or _CACHE.get("batch_mode") != mode:
-        b = _build_batch(mode)
-        _CACHE["batch"], _CACHE["batch_mode"] = b, mode
+    if b is None or _CACHE.get("batch_mode") != ch:
+        b = _build_batch(ch)
+        _CACHE["batch"], _CACHE["batch_mode"] = b, ch
     if b is None:
         return
+    # its own depth: the painted tree fully covers the real mesh (no
+    # z-fighting with the surface it sits on)
+    fb = gpu.state.active_framebuffer_get()
+    fb.clear(depth=1.0)
     gpu.state.depth_test_set('LESS_EQUAL')
     gpu.state.depth_mask_set(True)
     b[0].bind()
@@ -272,20 +333,121 @@ def _draw_view():
     gpu.state.depth_test_set('NONE')
 
 
+def _fmt(v):
+    return f"{v:.4g}" if v != 0 and abs(v) < 0.01 else f"{v:.2f}"
+
+
+def _draw_labels():
+    """Numbers ON the mesh: each pivot's value for the UV channel shown,
+    plus the channel legend (name, meaning, min / max) top-left."""
+    import blf
+    import gpu
+    from bpy_extras.view3d_utils import location_3d_to_region_2d
+    ctx = bpy.context
+    ch = ctx.scene.arantools_tree_data.debug_view
+    if ch == 'OFF':
+        return
+    region, rv3d = ctx.region, ctx.region_data
+    fid = 0
+    blf.size(fid, 13)
+    trees = _shown_trees()
+    k = {'UV1_U': 0, 'UV1_V': 1, 'UV2_U': 2}.get(ch)
+    if k is not None or ch == 'UV2_V':
+        n = 0
+        placed = []
+        for t in trees:
+            for role, st in t["parts"]:
+                if role == "Hair":
+                    continue            # one root per strand: thousands
+                for w, val in zip(st.get("_pivots_world", []), st.get("_pivots_val", [])):
+                    if n >= 60:
+                        break
+                    p = location_3d_to_region_2d(region, rv3d, w)
+                    if p is None or any((p.x - q.x) ** 2 + (p.y - q.y) ** 2 < 45 ** 2
+                                        for q in placed):
+                        continue
+                    placed.append(p)
+                    if ch == 'UV2_V':
+                        txt = "max Z " + " ".join(_fmt(z) for z in st.get("max_z", [])[:1])
+                    else:
+                        txt = ("X ", "Y ", "Z ")[k] + _fmt(val[k] + (1.0 if ch == 'UV1_V' else 0.0))
+                    blf.color(fid, 0, 0, 0, 0.8)
+                    blf.position(fid, p.x + 7, p.y - 1, 0)
+                    blf.draw(fid, txt)
+                    blf.color(fid, 1, 1, 1, 1)
+                    blf.position(fid, p.x + 6, p.y, 0)
+                    blf.draw(fid, txt)
+                    n += 1
+                if ch == 'UV2_V':
+                    break          # one max Z label per tree
+    # legend
+    c = _CH[ch]
+    rng = [channel_range(t, ch) for t in trees]
+    rng = [r for r in rng if r is not None]
+    x, y = 70, 90                         # bottom-left, clear of the toolbars
+    blf.size(fid, 15)
+    blf.color(fid, 1, 1, 1, 1)
+    blf.position(fid, x, y, 0)
+    blf.draw(fid, c[2])
+    if rng and ch != 'COL_RGB':
+        lo, hi = min(r[0] for r in rng), max(r[1] for r in rng)
+        from gpu_extras.batch import batch_for_shader
+        sh = gpu.shader.from_builtin('SMOOTH_COLOR')
+        steps = 32
+        ts = np.linspace(0, 1, steps + 1)
+        cols = _heat(ts) if c[3] == 'heat' else np.repeat(ts[:, None], 3, 1).astype(np.float32)
+        verts, vc = [], []
+        for i in range(steps):
+            x0 = x + 60 + i * 6
+            for (px, py), cc in (((x0, y - 26), cols[i]), ((x0 + 6, y - 26), cols[i + 1]),
+                                 ((x0 + 6, y - 12), cols[i + 1]), ((x0, y - 26), cols[i]),
+                                 ((x0 + 6, y - 12), cols[i + 1]), ((x0, y - 12), cols[i])):
+                verts.append((px, py)); vc.append((*cc, 1.0))
+        batch_for_shader(sh, 'TRIS', {"pos": verts, "color": vc}).draw(sh)
+        blf.size(fid, 13)
+        blf.position(fid, x, y - 24, 0)
+        blf.draw(fid, _fmt(lo))
+        blf.position(fid, x + 60 + steps * 6 + 8, y - 24, 0)
+        blf.draw(fid, _fmt(hi))
+
+
 def set_view(context):
-    mode = context.scene.arantools_tree_data.debug_view
-    if mode != 'OFF':
+    ch = context.scene.arantools_tree_data.debug_view
+    _CACHE["view_tree"] = _tree_view(context)
+    if ch != 'OFF':
         if not _CACHE["trees"]:
             collect(context)
         if _DRAW.get("view") is None:
             _DRAW["view"] = bpy.types.SpaceView3D.draw_handler_add(
                 _draw_view, (), 'WINDOW', 'POST_VIEW')
-    elif _DRAW.get("view") is not None:
-        bpy.types.SpaceView3D.draw_handler_remove(_DRAW["view"], 'WINDOW')
-        _DRAW["view"] = None
+            _DRAW["labels"] = bpy.types.SpaceView3D.draw_handler_add(
+                _draw_labels, (), 'WINDOW', 'POST_PIXEL')
+    else:
+        for k in ("view", "labels"):
+            if _DRAW.get(k) is not None:
+                bpy.types.SpaceView3D.draw_handler_remove(_DRAW[k], 'WINDOW')
+                _DRAW[k] = None
     _CACHE["batch"] = None
     for a in context.screen.areas:
         a.tag_redraw()
+
+
+class ARANTOOLS_OT_TreeDebugChannel(Operator):
+    """Paint this data channel on the tree (click again to turn it off)"""
+    bl_idname = "arantools.tree_debug_channel"
+    bl_label = "Show Channel"
+    bl_options = {'REGISTER'}
+
+    channel: bpy.props.StringProperty()
+
+    @classmethod
+    def description(cls, context, props):
+        return _CH[props.channel][2] if props.channel in _CH else "Off"
+
+    def execute(self, context):
+        s = context.scene.arantools_tree_data
+        s.debug_view = 'OFF' if s.debug_view == self.channel else self.channel
+        return {'FINISHED'}
 
 
 # ============================================================================
@@ -323,6 +485,7 @@ pivots) from the evaluated meshes"""
 
     def execute(self, context):
         collect(context)
+        _CACHE["view_tree"] = _tree_view(context)
         for a in context.screen.areas:
             a.tag_redraw()
         return {'FINISHED'}
@@ -407,69 +570,68 @@ def _f(r):
     return _n(r[0]) if abs(r[1] - r[0]) < 1e-6 else f"{_n(r[0])} .. {_n(r[1])}"
 
 
+def _group(parts):
+    """[(label, role, count, verts, warnings)]: leaves that are copies of one
+    another (Palm_Frond_01..16) become one row."""
+    import re
+    rows = {}
+    for role, st in parts:
+        base = re.sub(r"[ ._-]?\d+$", "", st.get("name", "?"))
+        r = rows.setdefault((role, base), [0, 0, set()])
+        r[0] += 1
+        r[1] += st.get("verts", 0)
+        r[2].update(st.get("warn", []))
+        if "error" in st:
+            r[2].add(st["error"])
+    return [(b, role, n, v, sorted(w)) for (role, b), (n, v, w) in rows.items()]
+
+
 def draw(layout, context, only=None):
-    """The Debug tab. only = tree name to show just that tree first-open."""
+    """The Debug tab: channel buttons that paint the data on the mesh."""
+    s = context.scene.arantools_tree_data
     row = layout.row(align=True)
-    row.scale_y = 1.3
-    row.operator("arantools.tree_debug_refresh", icon='FILE_REFRESH')
+    row.operator("arantools.tree_debug_refresh", text="Refresh", icon='FILE_REFRESH')
     row.operator("arantools.tree_debug_pivots", icon='EMPTY_AXIS', depress=pivots_shown(),
                  text="Hide Pivots" if pivots_shown() else "Show Pivots")
-    row.operator("arantools.tree_debug_colour", icon='VPAINT_HLT', text="Wind Colour")
-    vr = layout.row(align=True)
-    vr.prop(context.scene.arantools_tree_data, "debug_view", expand=True)
-    trees = _CACHE["trees"]
-    if not trees:
-        layout.label(text="Refresh to read every tree's data.", icon='INFO')
+    t = next((x for x in _CACHE["trees"] if x["tree"] == only), None)
+    if t is None:
+        layout.label(text="Refresh to read the data.", icon='INFO')
         return
-    age = time.time() - _CACHE["time"]
-    sub = layout.row()
-    sub.active = False
-    sub.label(text=f"{len(trees)} trees, read {int(age)} s ago")
-    for t in sorted(trees, key=lambda t: (t["tree"] != only, t["tree"])):
-        box = layout.box()
-        head = box.row(align=True)
-        bad = bool(t["warn"]) or any(s.get("warn") for _, s in t["parts"])
-        head.label(text=t["tree"], icon='ERROR' if bad else 'CHECKMARK')
-        k = head.row()
-        k.alignment = 'RIGHT'
-        k.active = False
-        lx, ly, lz = t["loc"]
-        k.label(text=f"{t['kind']}  ({lx:.0f}, {ly:.0f}, {lz:.0f})")
-        for w in t["warn"]:
-            box.label(text=w, icon='ERROR')
-        for role, st in t["parts"]:
-            col = box.column(align=True)
-            r = col.row(align=True)
-            r.operator("arantools.tree_debug_select", text=f"{role}: {st.get('name', '?')}",
-                       icon='RESTRICT_SELECT_OFF', emboss=False).name = st.get("name", "")
-            c = r.row()
-            c.alignment = 'RIGHT'
-            c.active = False
-            c.label(text=f"{st.get('verts', 0):,} verts")
-            if "error" in st:
-                col.label(text=st["error"], icon='ERROR')
-                continue
-            g = col.column(align=True)
-            g.scale_y = 0.8
-            g.label(text="UVs: " + ", ".join(st["uvs"]))
-            if "pivot_x" in st:
-                g.label(text=f"UVMap1 pivot X {_f(st['pivot_x'])}   Y {_f(st['pivot_y'])}")
-            if "base_z" in st:
-                g.label(text=f"UVMap2 base Z {_f(st['base_z'])}   tree max Z "
-                             + ", ".join(f"{z:.2f}" for z in st["max_z"]))
-            if "pivots" in st:
-                g.label(text=f"{st['pivots']} distinct pivot(s)")
-            if "col" in st:
-                cr = st["col"]
-                g.label(text="Colour  R " + _f(cr[0]) + "  G " + _f(cr[1]) + "  B " + _f(cr[2])
-                        + "  A " + _f(cr[3]))
-            for w in st["warn"]:
-                g.label(text=w, icon='ERROR')
-            for w in st.get("note", []):
-                g.label(text=w, icon='INFO')
+    cur = s.debug_view
+    box = layout.box()
+    for group, keys in (("UV1", ('UV1_U', 'UV1_V')), ("UV2", ('UV2_U', 'UV2_V')),
+                        ("UV3", ('UV3_U', 'UV3_V')),
+                        ("Colour", ('COL_R', 'COL_G', 'COL_B', 'COL_A', 'COL_RGB'))):
+        r = box.row(align=True)
+        lab = r.row()
+        lab.ui_units_x = 3
+        lab.label(text=group)
+        for k in keys:
+            r.operator("arantools.tree_debug_channel", text=_CH[k][1],
+                       depress=(cur == k)).channel = k
+    if cur != 'OFF':
+        c = _CH[cur]
+        rng = all_range(cur)
+        info = box.column(align=True)
+        info.label(text=c[2], icon='INFO')
+        if rng is not None and cur != 'COL_RGB':
+            info.label(text=f"All trees  {_fmt(rng[0])}  ->  {_fmt(rng[1])}")
+    parts = layout.column(align=True)
+    for label, role, n, verts, warn in _group(t["parts"]):
+        r = parts.row(align=True)
+        r.label(text=f"{role}: {label}" + (f"  x{n}" if n > 1 else ""),
+                icon='ERROR' if warn else 'CHECKMARK')
+        sub = r.row()
+        sub.alignment = 'RIGHT'
+        sub.active = False
+        sub.label(text=f"{verts:,} verts")
+        for w in warn:
+            parts.label(text=w, icon='ERROR')
+    for w in t["warn"]:
+        layout.label(text=w, icon='ERROR')
 
 
-_classes = (ARANTOOLS_OT_TreeDebugRefresh, ARANTOOLS_OT_TreeDebugPivots,
+_classes = (ARANTOOLS_OT_TreeDebugChannel, ARANTOOLS_OT_TreeDebugRefresh, ARANTOOLS_OT_TreeDebugPivots,
             ARANTOOLS_OT_TreeDebugColour, ARANTOOLS_OT_TreeDebugSelect)
 
 
@@ -479,11 +641,24 @@ def register():
 
 
 def unregister():
-    if _DRAW.get("view") is not None:
-        bpy.types.SpaceView3D.draw_handler_remove(_DRAW["view"], 'WINDOW')
-        _DRAW["view"] = None
+    for k in ("view", "labels"):
+        if _DRAW.get(k) is not None:
+            bpy.types.SpaceView3D.draw_handler_remove(_DRAW[k], 'WINDOW')
+            _DRAW[k] = None
     if _DRAW["handle"] is not None:
         bpy.types.SpaceView3D.draw_handler_remove(_DRAW["handle"], 'WINDOW')
         _DRAW["handle"] = None
     for c in reversed(_classes):
         bpy.utils.unregister_class(c)
+
+
+def leave_debug(context):
+    """Back to a normal Blender view when the tree panel leaves Debug."""
+    s = context.scene.arantools_tree_data
+    if s.debug_view != 'OFF':
+        s.debug_view = 'OFF'
+    if pivots_shown():
+        bpy.types.SpaceView3D.draw_handler_remove(_DRAW["handle"], 'WINDOW')
+        _DRAW["handle"] = None
+        for a in context.screen.areas:
+            a.tag_redraw()
