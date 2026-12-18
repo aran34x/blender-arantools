@@ -731,7 +731,8 @@ class ARANTOOLS_TreeBranch_Props(bpy.types.PropertyGroup):
                ('WOOD', "Wood", "", 'MESH_CYLINDER', 1),
                ('TWIGS', "Twigs", "", 'OUTLINER_OB_CURVES', 4),
                ('LEAVES', "Leaves", "", 'OUTLINER_OB_POINTCLOUD', 2),
-               ('LODS', "LODs", "", 'MOD_DECIM', 3)),
+               ('LODS', "LODs", "", 'MOD_DECIM', 3),
+               ('DEBUG', "Debug", "", 'VIEWZOOM', 5)),
         default='SKELETON',
     )
     # ── UI only: open / closed stack blocks (never in the signatures) ──

@@ -1701,7 +1701,8 @@ def _watch():
             props = ctx.scene.arantools_tree_branch
             if kind == 'WOOD' and props.tree_tab == 'TWIGS':
                 kind = None             # the twigs live in the wood
-            if kind is not None and props.tree_tab != kind:
+            if kind is not None and props.tree_tab != kind \
+                    and props.tree_tab != 'DEBUG':
                 props.tree_tab = kind
                 for win in ctx.window_manager.windows:
                     for area in win.screen.areas:
@@ -2294,7 +2295,7 @@ class ARANTOOLS_OT_TreeSelectPart(Operator):
     part: bpy.props.EnumProperty(items=(
         ('SKELETON', "Skeleton", ""), ('WOOD', "Wood", ""),
         ('TWIGS', "Twigs", ""), ('LEAVES', "Leaves", ""),
-        ('LODS', "LODs", "")))
+        ('LODS', "LODs", ""), ('DEBUG', "Debug", "")))
 
     @classmethod
     def description(cls, context, properties):
@@ -2306,6 +2307,8 @@ class ARANTOOLS_OT_TreeSelectPart(Operator):
                      "(selects the wood, which holds them)",
             'LEAVES': "Leaves: leaf volume and cards (selects the leaves)",
             'LODS': "LODs: build and lay out the LOD meshes",
+            'DEBUG': "Debug: the wind data (UVs, vertex colour, pivots) of "
+                     "every tree in the scene",
         }[properties.part]
 
     @classmethod
@@ -2319,7 +2322,7 @@ class ARANTOOLS_OT_TreeSelectPart(Operator):
         target = {'SKELETON': tree, 'WOOD': wood_of(tree),
                   'TWIGS': wood_of(tree),
                   'LEAVES': leaves_obj_of(tree),
-                  'LODS': None}[self.part]
+                  'LODS': None, 'DEBUG': None}[self.part]
         if self.part in ('WOOD', 'TWIGS'):
             # What is on screen: the Wood, or its one-part view.
             target = wood_shown_obj(tree)
@@ -2790,7 +2793,8 @@ TABS = (('SKELETON', "Skeleton", 'BONE_DATA'),
         ('WOOD', "Wood", 'MESH_CYLINDER'),
         ('TWIGS', "Twigs", 'OUTLINER_OB_CURVES'),
         ('LEAVES', "Leaves", 'OUTLINER_OB_POINTCLOUD'),
-        ('LODS', "LODs", 'MOD_DECIM'))
+        ('LODS', "LODs", 'MOD_DECIM'),
+        ('DEBUG', "Debug", 'VIEWZOOM'))
 
 
 def part_kind(obj):
@@ -3426,20 +3430,34 @@ def _tree_icon(tree):
 def _draw_tree_list(layout, context):
     """Trees in the scene: a name field (renames the tree, its parts and
     its collection) and a button that selects it."""
+    from . import tree_data_only as _do
     trees = [o for o in context.scene.objects if is_tree(o)]
+    ready = sorted((o for o in context.scene.objects if o.get("arantools_data_trunk")),
+                   key=lambda o: o.name)
+    dbg = context.scene.arantools_tree_data
     box = layout.box()
     head = box.row()
-    head.label(text=f"Trees ({len(trees)})", icon='OUTLINER_OB_CURVES')
+    head.label(text=f"Trees ({len(trees) + len(ready)})", icon='OUTLINER_OB_CURVES')
+    head.prop(dbg, "show_debug", text="", icon='VIEWZOOM')
     if trees:
         total = sum(tree_vert_counts(t)[0] for t in trees)
         sub = head.row()
         sub.alignment = 'RIGHT'
         sub.active = False
         sub.label(text=f"{total:,} verts")
-    if not trees:
+    if not trees and not ready:
         box.label(text="No trees yet: New Tree below.")
         return
     col = box.column(align=True)
+    for t in ready:
+        row = col.row(align=True)
+        row.prop(t, "name", text="", icon='MESH_CYLINDER')
+        cnt = row.row(align=True)
+        cnt.alignment = 'RIGHT'
+        cnt.active = False
+        cnt.label(text=f"ready-made, {len(_do.leaves_of(t))} leaves")
+        row.operator("arantools.tree_debug_select", text="",
+                     icon='RESTRICT_SELECT_OFF').name = t.name
     for t in sorted(trees, key=lambda o: o.name):
         row = col.row(align=True)
         hidden = tree_hidden(context, t)
@@ -3457,6 +3475,9 @@ def _draw_tree_list(layout, context):
                      icon='RESTRICT_SELECT_OFF').tree_name = t.name
         row.operator("arantools.tree_delete", text="",
                      icon='TRASH').tree_name = t.name
+    if dbg.show_debug:
+        from . import tree_debug as _dbg
+        _dbg.draw(box.column(), context)
 
 
 def _nothing_selected(context, obj):
@@ -3478,15 +3499,16 @@ def draw_tree_panel(layout, context):
     obj = active_obj(context)
     props = context.scene.arantools_tree_branch
 
-    # Ready-made tree (data-only mode): trunk / leaves of one, or any
-    # non-skeleton geometry object -> the Data Only box.
+    # Ready-made tree (trunk / leaves of one): its own tabs
     from . import tree_data_only as _do
-    if _do.data_trunk_of(obj) is not None:
-        _do.draw_box(layout, context)
+    ready = _do.data_trunk_of(obj)
+    if ready is not None:
+        _do.draw_ready_tree(layout, context, ready)
         return
 
     if obj is None or obj.type != 'MESH' or _nothing_selected(context, obj):
-        _do.draw_box(layout, context)
+        if obj is not None and not _nothing_selected(context, obj):
+            _do.draw_make(layout, context)
         _draw_tree_list(layout, context)
         row = layout.row()
         row.scale_y = 1.8
@@ -3511,6 +3533,7 @@ def draw_tree_panel(layout, context):
                                text=f"Grow Leaves Here for '{t.name}'",
                                icon='LINKED').tree_name = t.name
                 col.separator()
+            _do.draw_make(col, context)
             row = col.row()
             row.scale_y = 1.4
             row.operator("arantools.tree_make", text="Make New Tree",
@@ -3543,7 +3566,7 @@ def draw_tree_panel(layout, context):
     _draw_tabs(layout, props)
     tab = props.tree_tab
     missing = _draw_missing(layout, tree)
-    if tab != 'LODS':
+    if tab not in ('LODS', 'DEBUG'):
         if not missing:
             row = layout.row(align=True)
             row.operator("arantools.tree_make", text="Recalculate",
@@ -3582,6 +3605,10 @@ def draw_tree_panel(layout, context):
 
     elif tab == 'LEAVES':
         _draw_leaves_box(layout, tree, props, context)
+
+    elif tab == 'DEBUG':
+        from . import tree_debug as _dbg
+        _dbg.draw(layout, context, only=tree.name)
 
     else:   # LODS
         _lod.draw_lod_box(layout, tree, context, collapsible=False)

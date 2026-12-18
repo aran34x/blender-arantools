@@ -290,61 +290,112 @@ def data_trunk_of(obj):
 # Settings + operators
 # ============================================================================
 
+def make_ready_tree(trunk, leaves):
+    """Turn trunk (+ leaves) into a ready-made tree: the attribute-only
+    'Tree Data' modifiers, last in each stack. Geometry never changes."""
+    tg = ensure_trunk_group()
+    lg = ensure_leaves_group()
+    _put_last(trunk, TRUNK_MOD, tg)
+    trunk["arantools_data_trunk"] = True
+    names = list(trunk.get("arantools_data_leaves", []))
+    for o in leaves:
+        if o == trunk or not _geo_object(o):
+            continue
+        m = _put_last(o, LEAVES_MOD, lg)
+        _set_input(m, "Trunk", trunk)
+        if o.name not in names:
+            names.append(o.name)
+        _set_input(m, "Random Blue Seed", names.index(o.name))
+        o["arantools_data_leaf_of"] = trunk.name
+    trunk["arantools_data_leaves"] = names
+    return trunk
+
+
+def unmake_leaf(trunk, o):
+    for m in list(o.modifiers):
+        if m.type == 'NODES' and m.node_group and m.node_group.name == LEAVES_GROUP:
+            o.modifiers.remove(m)
+    if "arantools_data_leaf_of" in o:
+        del o["arantools_data_leaf_of"]
+    trunk["arantools_data_leaves"] = [n for n in trunk.get("arantools_data_leaves", []) if n != o.name]
+
+
+_TABS = (('TRUNK', "Trunk", 'MESH_CYLINDER'), ('LEAVES', "Leaves", 'OUTLINER_OB_POINTCLOUD'),
+         ('EXPORT', "Export", 'EXPORT'), ('DEBUG', "Debug", 'VIEWZOOM'))
+
+
 class ARANTOOLS_PG_TreeDataOnly(PropertyGroup):
-    trunk: PointerProperty(
-        name="Trunk", type=bpy.types.Object,
-        poll=lambda self, o: _geo_object(o),
-        description="Ready-made trunk object. Its geometry is never changed")
-    leaves: PointerProperty(
-        name="Leaves", type=bpy.types.Collection,
-        description="Collection holding the main leaves. Empty = use the "
-                    "selected objects")
+    tab: bpy.props.EnumProperty(
+        name="Ready-made Tree Tab",
+        items=[(k, n, "", i, x) for x, (k, n, i) in enumerate(_TABS)], default='TRUNK')
+    show_debug: bpy.props.BoolProperty(
+        name="Debug", description="Show every tree's wind data under the list", default=False)
 
 
-class ARANTOOLS_OT_TreeDataWrite(Operator):
-    """Write the tree wind data (UVMap1-3 + 'Attribute' colour) onto a
-ready-made trunk and its leaves without changing their geometry: adds a
-'Tree Data' Geometry Nodes modifier, last in each stack, that only stores
-attributes. Leaves = the Leaves collection, or the selected objects"""
-    bl_idname = "arantools.tree_data_write"
-    bl_label = "Write Tree Data"
+class ARANTOOLS_OT_TreeMakeReady(Operator):
+    """Make a TREE from ready-made meshes: the ACTIVE object is the trunk,
+the other selected objects are its leaves. The tree tool then writes the
+wind data (UVMap1-3 + 'Attribute' colour) onto them like on a generated
+tree - their geometry is never changed"""
+    bl_idname = "arantools.tree_make_ready"
+    bl_label = "Make Tree (ready-made)"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        return _geo_object(context.active_object)
+
+    def execute(self, context):
+        trunk = context.active_object
+        leaves = [o for o in context.selected_objects if o != trunk and _geo_object(o)]
+        make_ready_tree(trunk, leaves)
+        context.scene.arantools_tree_data.tab = 'TRUNK'
+        self.report({'INFO'}, f"Tree '{trunk.name}': trunk + {len(leaves)} leaves")
+        return {'FINISHED'}
+
+
+class ARANTOOLS_OT_TreeReadyAddLeaves(Operator):
+    """Add the selected objects to this ready-made tree's leaves"""
+    bl_idname = "arantools.tree_ready_add_leaves"
+    bl_label = "Add Selected as Leaves"
     bl_options = {'REGISTER', 'UNDO'}
 
     def execute(self, context):
-        s = context.scene.arantools_tree_data
-        trunk = s.trunk
-        if not _geo_object(trunk):
-            self.report({'ERROR'}, "Pick the Trunk first")
+        trunk = data_trunk_of(context.active_object)
+        if trunk is None:
             return {'CANCELLED'}
-        if s.leaves is not None:
-            leaves = [o for o in s.leaves.all_objects if _geo_object(o)]
-        else:
-            leaves = [o for o in context.selected_objects if _geo_object(o)]
-        leaves = [o for o in leaves if o != trunk]
-        tg = ensure_trunk_group()
-        lg = ensure_leaves_group()
-        _put_last(trunk, TRUNK_MOD, tg)
-        trunk["arantools_data_trunk"] = True
-        old = set(trunk.get("arantools_data_leaves", []))
-        for i, o in enumerate(leaves):
-            m = _put_last(o, LEAVES_MOD, lg)
-            _set_input(m, "Trunk", trunk)
-            _set_input(m, "Random Blue Seed", i)
-            o["arantools_data_leaf_of"] = trunk.name
-        trunk["arantools_data_leaves"] = sorted(old | {o.name for o in leaves})
-        self.report({'INFO'}, f"Tree data on '{trunk.name}' + {len(leaves)} leaves")
+        sel = [o for o in context.selected_objects if o != trunk and _geo_object(o)
+               and data_trunk_of(o) in (None, trunk)]
+        make_ready_tree(trunk, sel)
+        return {'FINISHED'}
+
+
+class ARANTOOLS_OT_TreeReadyRemoveLeaf(Operator):
+    """Take this object out of the tree's leaves (removes its data modifier)"""
+    bl_idname = "arantools.tree_ready_remove_leaf"
+    bl_label = "Remove Leaf"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    name: bpy.props.StringProperty()
+
+    def execute(self, context):
+        trunk = data_trunk_of(context.active_object)
+        o = bpy.data.objects.get(self.name)
+        if trunk is None or o is None:
+            return {'CANCELLED'}
+        unmake_leaf(trunk, o)
         return {'FINISHED'}
 
 
 class ARANTOOLS_OT_TreeDataRemove(Operator):
-    """Remove the 'Tree Data' modifiers from this data-only tree (trunk and
-all its leaves). Geometry was never changed, so nothing else to undo"""
+    """Stop this being a tree: removes the tree's data modifiers from the trunk
+and all its leaves. The meshes themselves were never changed and stay"""
     bl_idname = "arantools.tree_data_remove"
-    bl_label = "Remove Tree Data"
+    bl_label = "Unmake Tree"
     bl_options = {'REGISTER', 'UNDO'}
 
     def execute(self, context):
-        trunk = data_trunk_of(context.active_object) or context.scene.arantools_tree_data.trunk
+        trunk = data_trunk_of(context.active_object)
         if trunk is None:
             return {'CANCELLED'}
         for o in [trunk] + leaves_of(trunk):
@@ -367,6 +418,21 @@ class ARANTOOLS_OT_TreeDataRebuild(Operator):
     def execute(self, context):
         ensure_trunk_group(rebuild=True)
         ensure_leaves_group(rebuild=True)
+        return {'FINISHED'}
+
+
+class ARANTOOLS_OT_TreeDataRewrite(Operator):
+    """Re-apply the tree data to the trunk and every leaf (puts the data
+modifiers back last in each stack, relinks the trunk)"""
+    bl_idname = "arantools.tree_data_write"
+    bl_label = "Rewrite Tree Data"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        trunk = data_trunk_of(context.active_object)
+        if trunk is None:
+            return {'CANCELLED'}
+        make_ready_tree(trunk, leaves_of(trunk))
         return {'FINISHED'}
 
 
@@ -433,7 +499,7 @@ ready for the FBX export. The source objects are not changed"""
     bl_options = {'REGISTER', 'UNDO'}
 
     def execute(self, context):
-        trunk = data_trunk_of(context.active_object) or context.scene.arantools_tree_data.trunk
+        trunk = data_trunk_of(context.active_object)
         if trunk is None or not trunk.get("arantools_data_trunk"):
             self.report({'ERROR'}, "Write Tree Data first")
             return {'CANCELLED'}
@@ -454,43 +520,108 @@ ready for the FBX export. The source objects are not changed"""
 # Panel
 # ============================================================================
 
-def draw_box(layout, context):
-    s = context.scene.arantools_tree_data
-    trunk = data_trunk_of(context.active_object)
+def _mod_inputs(layout, mod, skip=("Trunk",)):
+    if mod is None or mod.node_group is None:
+        return
+    ins = getattr(mod, "properties", None)
+    col = layout.column(align=True)
+    for it in mod.node_group.interface.items_tree:
+        if getattr(it, "in_out", "") != "INPUT" or it.socket_type == 'NodeSocketGeometry' \
+                or it.name in skip:
+            continue
+        if ins is not None and hasattr(ins, "inputs"):
+            col.prop(getattr(ins.inputs, it.identifier), "value", text=it.name)
+        else:
+            col.prop(mod, f'["{it.identifier}"]', text=it.name)
+
+
+def _find_mod(o, group_name):
+    return next((m for m in o.modifiers if m.type == 'NODES' and m.node_group
+                 and m.node_group.name == group_name), None) if o else None
+
+
+def draw_make(layout, context):
+    """'Not a tree yet' offer for a ready-made mesh / curve."""
+    o = context.active_object
+    if not _geo_object(o) or data_trunk_of(o) is not None:
+        return
     box = layout.box()
-    box.label(text="Data Only (ready-made tree)", icon='MODIFIER_DATA')
-    if trunk is not None:
-        box.label(text=f"Trunk: {trunk.name}  |  leaves: {len(leaves_of(trunk))}",
-                  icon='OUTLINER_OB_MESH')
-        m = next((m for m in trunk.modifiers if m.type == 'NODES' and m.node_group
-                  and m.node_group.name == TRUNK_GROUP), None)
-        if m is not None:
-            col = box.column(align=True)
-            for it in m.node_group.interface.items_tree:
-                if getattr(it, "in_out", "") == "INPUT" and it.socket_type != 'NodeSocketGeometry':
-                    ins = getattr(m, "properties", None)
-                    if ins is not None and hasattr(ins, "inputs"):
-                        col.prop(getattr(ins.inputs, it.identifier), "value", text=it.name)
-    col = box.column(align=True)
-    col.prop(s, "trunk")
-    col.prop(s, "leaves")
-    if s.leaves is None:
-        col.label(text="No collection: uses the selected objects", icon='INFO')
-    r = box.row(align=True)
+    n = len([s for s in context.selected_objects if s != o and _geo_object(s)])
+    box.label(text="Ready-made tree?", icon='OUTLINER_OB_CURVES')
+    r = box.row()
     r.scale_y = 1.4
-    r.operator("arantools.tree_data_write", icon='CHECKMARK')
-    r = box.row(align=True)
-    r.operator("arantools.tree_data_export_mesh", icon='EXPORT')
-    r.operator("arantools.tree_data_remove", text="", icon='X')
-    r.operator("arantools.tree_data_rebuild", text="", icon='FILE_REFRESH')
-    r = box.row(align=True)
-    r.operator("arantools.palm_hair_add", icon='CURVES')
-    r.operator("arantools.palm_hair_rebuild", text="", icon='FILE_REFRESH')
+    r.operator("arantools.tree_make_ready",
+               text=f"Make Tree: '{o.name}' = trunk, {n} selected = leaves", icon='ADD')
+    box.label(text="Writes the wind data only, never changes the meshes.", icon='INFO')
 
 
-_classes = (ARANTOOLS_PG_TreeDataOnly, ARANTOOLS_OT_TreeDataWrite,
+def draw_ready_tree(layout, context, trunk):
+    from . import tree_debug as _dbg
+    from . import tree_palm_hair as _ph
+    s = context.scene.arantools_tree_data
+    head = layout.row(align=True)
+    head.label(text=trunk.name, icon='OUTLINER_OB_CURVES')
+    k = head.row()
+    k.alignment = 'RIGHT'
+    k.active = False
+    k.label(text="Ready-made tree")
+    head.operator("arantools.tree_data_remove", text="", icon='X')
+    row = layout.row(align=True)
+    row.scale_y = 1.3
+    row.prop(s, "tab", expand=True)
+    tab = s.tab
+    if tab == 'TRUNK':
+        r = layout.row()
+        r.operator("arantools.tree_debug_select", text=f"Trunk: {trunk.name}",
+                   icon='RESTRICT_SELECT_OFF').name = trunk.name
+        _mod_inputs(layout, _find_mod(trunk, TRUNK_GROUP))
+        r = layout.row(align=True)
+        r.operator("arantools.tree_data_write", text="Rewrite Tree Data", icon='FILE_REFRESH')
+        r.operator("arantools.tree_data_rebuild", text="", icon='NODETREE')
+    elif tab == 'LEAVES':
+        col = layout.column(align=True)
+        lv = leaves_of(trunk)
+        col.label(text=f"Leaves ({len(lv)})", icon='OUTLINER_OB_POINTCLOUD')
+        for o in lv:
+            r = col.row(align=True)
+            r.operator("arantools.tree_debug_select", text=o.name, icon='RESTRICT_SELECT_OFF',
+                       emboss=False).name = o.name
+            r.operator("arantools.tree_ready_remove_leaf", text="", icon='X').name = o.name
+        layout.operator("arantools.tree_ready_add_leaves", icon='ADD')
+        hair = bpy.data.objects.get(f"{trunk.name}_Hair")
+        box = layout.box()
+        box.label(text="Palm Hair", icon='CURVES')
+        if hair is None:
+            r = box.row()
+            r.operator("arantools.palm_hair_add", icon='ADD')
+        else:
+            hm = _find_mod(hair, _ph.GROUP)
+            r = box.row(align=True)
+            r.operator("arantools.tree_debug_select", text=hair.name,
+                       icon='RESTRICT_SELECT_OFF').name = hair.name
+            r.operator("arantools.palm_hair_rebuild", text="", icon='NODETREE')
+            _mod_inputs(box, hm, skip=("Trunk",))
+    elif tab == 'EXPORT':
+        r = layout.row()
+        r.scale_y = 1.4
+        r.operator("arantools.tree_data_export_mesh", icon='EXPORT')
+        layout.label(text="One mesh in trunk space, canonical UVs, for the FBX.", icon='INFO')
+    else:
+        _dbg.draw(layout, context, only=trunk.name)
+
+
+def draw_box(layout, context):          # kept for older callers
+    trunk = data_trunk_of(context.active_object)
+    if trunk is not None:
+        draw_ready_tree(layout, context, trunk)
+    else:
+        draw_make(layout, context)
+
+
+_classes = (ARANTOOLS_PG_TreeDataOnly, ARANTOOLS_OT_TreeMakeReady,
+            ARANTOOLS_OT_TreeReadyAddLeaves, ARANTOOLS_OT_TreeReadyRemoveLeaf,
             ARANTOOLS_OT_TreeDataRemove, ARANTOOLS_OT_TreeDataRebuild,
-            ARANTOOLS_OT_TreeDataExportMesh)
+            ARANTOOLS_OT_TreeDataExportMesh, ARANTOOLS_OT_TreeDataRewrite)
 
 
 def register():

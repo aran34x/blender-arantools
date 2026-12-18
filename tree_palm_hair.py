@@ -392,8 +392,12 @@ tufts under the crown and small tufts along the trunk sides. Creates
         return o is not None and o.type in {'MESH', 'CURVE'}
 
     def execute(self, context):
+        from . import tree_data_only as _do
         mat = bpy.data.materials.get("Palm | Cutout fibres")
-        obj = add_palm_hair(context.active_object, mat)
+        trunk = _do.data_trunk_of(context.active_object) or context.active_object
+        obj = add_palm_hair(trunk, mat)
+        if trunk.get("arantools_data_trunk"):
+            _do.make_ready_tree(trunk, [obj])     # the hair carries the wind data too
         self.report({'INFO'}, f"Palm hair on '{obj.name}'")
         return {'FINISHED'}
 
