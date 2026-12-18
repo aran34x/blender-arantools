@@ -26,7 +26,7 @@ import numpy as np
 from bpy.types import Operator, PropertyGroup
 from bpy.props import PointerProperty, FloatProperty, FloatVectorProperty
 
-CANONICAL_UV = ('UVMap', 'UVMap1', 'UVMap2', 'UVMap3', 'UVMap4', 'UVMap5')
+CANONICAL_UV = ('UVMap', 'UVMap1', 'UVMap2', 'UVMap3', 'UVMap4', 'UVMap5', 'UVMap6')
 TRUNK_COLOR = (0.0001, 0.0, 0.0, 1.0)
 OLD_GROUPS = ("AranTools_TreeDataTrunk", "AranTools_TreeDataLeaves")
 
@@ -162,12 +162,16 @@ def _eval_mesh(o, dg, inv):
     return me
 
 
-def _write(me, pivot, tmz, color_fn):
-    """pivot: (x, y, z) for the whole part, or a per-VERTEX (n, 3) array."""
+def _write(me, pivot, tmz, color_fn, branch=(0.0, 0.0)):
+    """pivot: (x, y, z) for the whole part, or a per-VERTEX (n, 3) array.
+    branch: UVMap6 (random 0..1, order 0..1) - one pair, or per-VERTEX (n, 2)."""
     nl = len(me.loops)
-    for n in ('UVMap1', 'UVMap2', 'UVMap3'):
+    for n in ('UVMap1', 'UVMap2', 'UVMap3', 'UVMap4', 'UVMap5', 'UVMap6'):
         if n in me.uv_layers:
             me.uv_layers.remove(me.uv_layers[n])
+    # only the first artist UV is exported (Blender holds 8 UV layers): drop the rest
+    for lay in [l.name for l in me.uv_layers][1:]:
+        me.uv_layers.remove(me.uv_layers[lay])
     pv = np.asarray(pivot, np.float32)
     if pv.ndim == 2:
         cv = np.empty(nl, np.int32)
@@ -177,7 +181,16 @@ def _write(me, pivot, tmz, color_fn):
         pv = np.tile(pv, (nl, 1))
     vals = {'UVMap1': np.column_stack((pv[:, 0], pv[:, 1] + 1.0)),
             'UVMap2': np.column_stack((pv[:, 2], np.full(nl, tmz, np.float32))),
-            'UVMap3': np.tile(np.array((0.0, 1.0), np.float32), (nl, 1))}
+            'UVMap3': np.tile(np.array((0.0, 1.0), np.float32), (nl, 1)),
+            'UVMap4': np.zeros((nl, 2), np.float32),
+            'UVMap5': np.zeros((nl, 2), np.float32)}
+    bv = np.asarray(branch, np.float32)
+    if bv.ndim == 2:
+        cv = np.empty(nl, np.int32)
+        me.loops.foreach_get("vertex_index", cv)
+        vals['UVMap6'] = bv[cv]
+    else:
+        vals['UVMap6'] = np.tile(bv, (nl, 1))
     for n, v in vals.items():
         lay = me.uv_layers.new(name=n, do_init=False)
         lay.data.foreach_set("uv", np.ascontiguousarray(v, np.float32).ravel())
@@ -238,6 +251,7 @@ def data_meshes(trunk, depsgraph=None):
             h = np.mod(np.abs(np.sin(key @ np.array([12.9898, 78.233, 37.719], np.float32))
                               * 43758.5453), 1.0)
             flutter_v = (h ** 2).astype(np.float32)
+            br = np.column_stack((np.mod(h * 7.31, 1.0), np.ones(len(h)))).astype(np.float32)
         else:
             # a frond is one leaf: pivot where it attaches (its vertex nearest
             # the crown), one flutter value for the whole frond, damped by
@@ -247,6 +261,8 @@ def data_meshes(trunk, depsgraph=None):
             piv = tuple(float(v) for v in vco[near]) if len(vco) else crown
             flutter_v = np.full(len(me.vertices), (rng.random() ** 2) * (1.0 - weight),
                                 np.float32)
+            br = (float(np.random.default_rng([0xB4A, i]).random()),
+                  i / max(len(leaf_meshes) - 1, 1))
 
         def leaf_col(me, fv=flutter_v, cv=cv):
             c = np.empty((len(me.loops), 4), np.float32)
@@ -255,7 +271,7 @@ def data_meshes(trunk, depsgraph=None):
             c[:, 2] = fv[cv] if len(fv) else 0.0
             c[:, 3] = 1.0
             return c
-        _write(me, piv, tmz, leaf_col)
+        _write(me, piv, tmz, leaf_col, br)
         out.append(("Hair" if o == hair else "Leaves", o, me))
     return out
 

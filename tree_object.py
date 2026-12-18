@@ -1259,6 +1259,8 @@ def _leaf_color_update(tree, context=None):
         _autumn.clear(me)
         attr = me.color_attributes["LeafColor"]
     attr.data.foreach_set("color", rgba.ravel())
+    _autumn.write_branch_uv(tree, me)
+    attr = me.color_attributes["LeafColor"]
     _autumn.export_settings(tree, lv)
     me.update()
     if not (autumn or tree.is_property_set("arantools_leaf_color") or

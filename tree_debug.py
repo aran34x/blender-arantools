@@ -80,7 +80,7 @@ def _view_arrays(me, mw, space, uv, col):
     out = {"pos": pos}
     if col is not None:
         out["col"] = col[tl]
-    for n, k in (("UVMap1", "uv1"), ("UVMap2", "uv2"), ("UVMap3", "uv3")):
+    for n, k in (("UVMap1", "uv1"), ("UVMap2", "uv2"), ("UVMap3", "uv3"), ("UVMap6", "uv6")):
         if n in uv:
             out[k] = uv[n][tl]
     if "UVMap1" in uv and "UVMap2" in uv:
@@ -115,6 +115,11 @@ def _part_stats(obj, space, dg, me=None, mw=None):
         a = np.empty(nl * 2, np.float32)
         lay.data.foreach_get("uv", a)
         uv[n] = a.reshape(-1, 2)
+    lay = me.uv_layers.get("UVMap6")          # branch ID (optional)
+    if lay is not None:
+        a = np.empty(nl * 2, np.float32)
+        lay.data.foreach_get("uv", a)
+        uv["UVMap6"] = a.reshape(-1, 2)
     if "UVMap1" in uv:
         st["pivot_x"] = _rng(uv["UVMap1"][:, 0])
         st["pivot_y"] = _rng(uv["UVMap1"][:, 1] - 1.0)       # V = Y + 1
@@ -204,6 +209,8 @@ CHANNELS = (
     ('UV2_V', "V", "UV2 V = tree max Z (whole-tree height)", 'heat'),
     ('UV3_U', "U", "UV3 U = 0 (wind data flag)", 'grey'),
     ('UV3_V', "V", "UV3 V = 1 (wind data flag)", 'grey'),
+    ('UV6_U', "U", "UV6 U = branch random 0..1 (one value per branch: colour variation)", 'heat'),
+    ('UV6_V', "V", "UV6 V = branch order 0..1", 'heat'),
     ('COL_R', "R", "Colour R = part: 0.0001 trunk, 0.001 branch / leaf", 'grey'),
     ('COL_G', "G", "Colour G = 0.001 on leaves, 0 on wood", 'grey'),
     ('COL_B', "B", "Colour B = flutter, one value per leaf", 'grey'),
@@ -218,6 +225,7 @@ VIEWS = tuple([('OFF', "Off", "", 'HIDE_ON', 0)]
 
 def _values(v, ch):
     src, k = {'UV1': ("uv1", None), 'UV2': ("uv2", None), 'UV3': ("uv3", None),
+              'UV6': ("uv6", None),
               'COL': ("col", None)}[ch.split("_")[0]]
     a = v.get(src)
     if a is None:
@@ -600,7 +608,7 @@ def draw(layout, context, only=None):
     cur = s.debug_view
     box = layout.box()
     for group, keys in (("UV1", ('UV1_U', 'UV1_V')), ("UV2", ('UV2_U', 'UV2_V')),
-                        ("UV3", ('UV3_U', 'UV3_V')),
+                        ("UV3", ('UV3_U', 'UV3_V')), ("UV6", ('UV6_U', 'UV6_V')),
                         ("Colour", ('COL_R', 'COL_G', 'COL_B', 'COL_A', 'COL_RGB'))):
         r = box.row(align=True)
         lab = r.row()
