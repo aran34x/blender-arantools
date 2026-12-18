@@ -735,6 +735,15 @@ class ARANTOOLS_TreeBranch_Props(bpy.types.PropertyGroup):
                ('DEBUG', "Debug", "", 'VIEWZOOM', 5)),
         default='SKELETON',
     )
+    tree_mode: bpy.props.EnumProperty(
+        name="Tree Mode",
+        description="Edit the tree, export it, or debug its wind data",
+        items=(('EDIT', "Edit", "Edit the tree's parts", 'EDITMODE_HLT', 0),
+               ('EXPORT', "Export", "LODs / export mesh for Unreal", 'EXPORT', 1),
+               ('DEBUG', "Debug", "The wind data (UVs, vertex colour, pivots) "
+                "of every tree", 'VIEWZOOM', 2)),
+        default='EDIT',
+    )
     # ── UI only: open / closed stack blocks (never in the signatures) ──
     ui_leaf_volume: bpy.props.BoolProperty(
         name="Volume", description="Show or hide these settings",

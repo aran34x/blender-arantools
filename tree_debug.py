@@ -1,5 +1,5 @@
 """Tree Debug tab: the wind data of EVERY tree in the scene (generated and
-ready-made), read from the evaluated meshes - exactly what the FBX export
+manual meshes), read from the evaluated meshes - exactly what the FBX export
 will carry.
 
 Per tree: kind, location, and per part (wood / leaves / trunk / hair ...):
@@ -41,10 +41,11 @@ def _trees(context):
             out.append((o, "Generated", parts))
         elif o.get("arantools_data_trunk"):
             parts = [("Trunk", o, o)]
+            hair = _do.hair_of(o)
             for lf in _do.leaves_of(o):
-                role = "Hair" if lf.name.endswith("_Hair") else "Leaves"
+                role = "Hair" if lf == hair else "Leaves"
                 parts.append((role, lf, o))
-            out.append((o, "Ready-made", parts))
+            out.append((o, "Manual meshes", parts))
     return sorted(out, key=lambda t: t[0].name)
 
 
@@ -52,12 +53,14 @@ def _rng(a):
     return (float(a.min()), float(a.max())) if a.size else (0.0, 0.0)
 
 
-def _part_stats(obj, space, dg):
-    ev = obj.evaluated_get(dg)
-    try:
-        me = bpy.data.meshes.new_from_object(ev, preserve_all_data_layers=True, depsgraph=dg)
-    except Exception as e:
-        return {"error": str(e)}
+def _part_stats(obj, space, dg, me=None):
+    if me is None:
+        ev = obj.evaluated_get(dg)
+        try:
+            me = bpy.data.meshes.new_from_object(ev, preserve_all_data_layers=True,
+                                                 depsgraph=dg)
+        except Exception as e:
+            return {"error": str(e)}
     st = {"name": obj.name, "verts": len(me.vertices), "uvs": [u.name for u in me.uv_layers],
           "warn": [], "note": []}
     nl = len(me.loops)
@@ -115,8 +118,16 @@ def _part_stats(obj, space, dg):
 def collect(context):
     dg = context.evaluated_depsgraph_get()
     res = []
+    from . import tree_data_only as _do
     for tree, kind, parts in _trees(context):
-        ps = [(role, _part_stats(o, sp, dg)) for role, o, sp in parts]
+        if kind == "Manual meshes":
+            try:      # the data the tool writes on export
+                ps = [(role, _part_stats(o, tree, dg, me)) for role, o, me in
+                      _do.data_meshes(tree, dg)]
+            except Exception as e:
+                ps = [("Trunk", {"name": tree.name, "error": str(e)})]
+        else:
+            ps = [(role, _part_stats(o, sp, dg)) for role, o, sp in parts]
         mz = {round(z, 2) for _, s in ps for z in s.get("max_z", [])}
         warn = []
         if len(mz) > 1:

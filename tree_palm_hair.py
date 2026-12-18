@@ -353,10 +353,22 @@ def reset_inputs(mod, only_new=False, new_names=()):
         _set_input(mod, name, dflt)
 
 
+def _get_trunk(mod):
+    for it in mod.node_group.interface.items_tree:
+        if getattr(it, "in_out", "") == "INPUT" and it.name == "Trunk":
+            ins = getattr(mod, "properties", None)
+            if ins is not None and hasattr(ins, "inputs"):
+                return getattr(ins.inputs, it.identifier).value
+            return mod.get(it.identifier)
+    return None
+
+
 def add_palm_hair(trunk, material=None):
     """Create / refresh '<Trunk>_Hair' growing the hair on trunk."""
     name = f"{trunk.name}_Hair"
-    obj = bpy.data.objects.get(name)
+    obj = next((o for o in bpy.data.objects
+                for m in o.modifiers if m.type == 'NODES' and m.node_group
+                and m.node_group.name == GROUP and _get_trunk(m) == trunk), None)
     if obj is None:
         obj = bpy.data.objects.new(name, bpy.data.meshes.new(name))
         (trunk.users_collection[0] if trunk.users_collection
@@ -397,7 +409,7 @@ tufts under the crown and small tufts along the trunk sides. Creates
         trunk = _do.data_trunk_of(context.active_object) or context.active_object
         obj = add_palm_hair(trunk, mat)
         if trunk.get("arantools_data_trunk"):
-            _do.make_ready_tree(trunk, [obj])     # the hair carries the wind data too
+            _do.make_ready_tree(trunk, [obj])     # the hair is one of the tree's leaves
         self.report({'INFO'}, f"Palm hair on '{obj.name}'")
         return {'FINISHED'}
 
