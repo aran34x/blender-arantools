@@ -11,11 +11,12 @@ modifier input, none capped:
                Crown Lift, Crown Droop, Crown Spread
   Scatter    : Scatter Density, Scatter Bottom, Scatter Top, Scatter Length,
                Scatter Width, Scatter Lift, Scatter Droop, Scatter Spread
-  Shared     : Length Random, Tip Width, Card Segments, Seed, Surface Offset,
-               Material, Show Curves (hair curves instead of cards)
-  Atlas UVs  : Crown UV A/B Min/Max (the Upper / Lower bundles of the
-               'Palm | Hair Atlas'), Scatter UV Min/Max (its Tuft) - each card
-               maps root -> tip onto one bundle (V max = root).
+  Cards      : Crown Card A / B, Scatter Card = real card MESHES (one per
+               fibre bundle of the atlas, made by 'Cards from Atlas'); their
+               UVs are the atlas, root = top of the UVs. Each tuft is one
+               of these meshes bent along its direction, Card Width wide,
+               tapering to Card Tip Width. Edit the meshes freely.
+  Shared     : Length Random, Seed, Surface Offset, Material
 Heights (Ring Top / Band, Scatter Bottom / Top) are fractions of the trunk
 height: 0 = lowest trunk point, 1 = trunk top.
 Give the hair object the 'Tree Data | Leaves' modifier (data-only mode) to
@@ -34,7 +35,6 @@ _INPUTS = (
     ("Trunk", 'NodeSocketObject', None, "Palm trunk object (its evaluated mesh)"),
     ("Seed", 'NodeSocketInt', 0, "Random seed of the whole hair"),
     ("Material", 'NodeSocketMaterial', None, "Hair-card material (e.g. 'Palm | Cutout fibres')"),
-    ("Show Curves", 'NodeSocketBool', False, "Output the hair curves instead of the cards"),
     ("Crown Density", 'NodeSocketFloat', 1.2, "Crown-ring tufts per square unit of trunk surface"),
     ("Ring Top", 'NodeSocketFloat', 0.07, "Top of the crown ring, as a fraction of the trunk height down from its top"),
     ("Ring Band", 'NodeSocketFloat', 0.1, "Height of the crown ring band, fraction of the trunk height"),
@@ -53,30 +53,25 @@ _INPUTS = (
     ("Scatter Spread", 'NodeSocketFloat', 0.6, "Random sideways turn of each side tuft (radians)"),
     ("Length Random", 'NodeSocketFloat', 0.3, "Random length variation (+-, fraction)"),
     ("Tip Width", 'NodeSocketFloat', 0.6, "Card width at the tip, x root width"),
-    ("Card Segments", 'NodeSocketInt', 6, "Segments along each card"),
     ("Surface Offset", 'NodeSocketFloat', 0.05, "Roots pushed out of the trunk surface"),
-    ("Crown UV A Min", 'NodeSocketVector', (0.045, 0.524, 0.0), "Atlas rect (u, v) min of the Upper bundle"),
-    ("Crown UV A Max", 'NodeSocketVector', (0.441, 0.921, 0.0), "Atlas rect (u, v) max of the Upper bundle"),
-    ("Crown UV B Min", 'NodeSocketVector', (0.042, 0.039, 0.0), "Atlas rect min of the Lower bundle"),
-    ("Crown UV B Max", 'NodeSocketVector', (0.461, 0.438, 0.0), "Atlas rect max of the Lower bundle"),
-    ("Scatter UV Min", 'NodeSocketVector', (0.732, 0.624, 0.0), "Atlas rect min of the Tuft"),
-    ("Scatter UV Max", 'NodeSocketVector', (0.923, 0.821, 0.0), "Atlas rect max of the Tuft"),
+    ("Crown Card A", 'NodeSocketObject', None, "Card mesh of the crown ring (picked at random with B); its UVs = its part of the atlas, root = the top of its UVs"),
+    ("Crown Card B", 'NodeSocketObject', None, "Second crown-ring card mesh"),
+    ("Scatter Card", 'NodeSocketObject', None, "Card mesh of the trunk-side tufts"),
 )
 
 
 # modifier panels, in the order they read: the everyday knobs first
 # (density, size, width), the shape knobs next, atlas UVs last and closed
 PANELS = (
-    ("Hair", False, ("Trunk", "Material", "Seed", "Show Curves")),
+    ("Hair", False, ("Trunk", "Material", "Seed")),
     ("Crown Ring", False, ("Crown Density", "Crown Length", "Crown Width",
                            "Ring Top", "Ring Band",
                            "Crown Lift", "Crown Droop", "Crown Spread")),
     ("Trunk Scatter", False, ("Scatter Density", "Scatter Length", "Scatter Width",
                               "Scatter Bottom", "Scatter Top",
                               "Scatter Lift", "Scatter Droop", "Scatter Spread")),
-    ("Cards", True, ("Tip Width", "Length Random", "Card Segments", "Surface Offset")),
-    ("Atlas UVs", True, ("Crown UV A Min", "Crown UV A Max", "Crown UV B Min",
-                         "Crown UV B Max", "Scatter UV Min", "Scatter UV Max")),
+    ("Cards", False, ("Crown Card A", "Crown Card B", "Scatter Card",
+                      "Tip Width", "Length Random", "Surface Offset")),
 )
 
 
@@ -87,7 +82,7 @@ LABELS = {
     "Scatter Density": "Density", "Scatter Length": "Card Length", "Scatter Width": "Card Width",
     "Scatter Bottom": "Bottom", "Scatter Top": "Top",
     "Scatter Lift": "Lift", "Scatter Droop": "Droop", "Scatter Spread": "Spread",
-    "Tip Width": "Card Tip Width", "Card Segments": "Segments",
+    "Tip Width": "Card Tip Width",
 }
 
 
@@ -100,11 +95,15 @@ def socket_keys(ng):
              if getattr(it, "item_type", "") == 'SOCKET' and it.in_out == 'INPUT'}
     stored = dict(ng.get("arantools_keys", {}))
     for it in by_id.values():                 # sockets still named by their key
-        if it.name in {k for k, *_ in _INPUTS} and it.name not in stored:
+        if (it.name in {k for k, *_ in _INPUTS} or it.name in OBSOLETE) and it.name not in stored:
             stored[it.name] = it.identifier
     stored = {k: v for k, v in stored.items() if v in by_id}
     ng["arantools_keys"] = stored
     return {k: by_id[v] for k, v in stored.items()}
+
+
+OBSOLETE = ("Show Curves", "Card Segments", "Crown UV A Min", "Crown UV A Max",
+            "Crown UV B Min", "Crown UV B Max", "Scatter UV Min", "Scatter UV Max")
 
 
 def _organize(ng):
@@ -142,10 +141,16 @@ def ensure_group(rebuild=False):
         s.description = desc
         if dflt is not None:
             s.default_value = dflt
-        if name == "Card Segments":
-            s.min_value = 1
     if ("Geometry", 'OUTPUT') not in have:
         itf.new_socket("Geometry", in_out='OUTPUT', socket_type='NodeSocketGeometry')
+    # inputs of older versions (cards are real meshes now)
+    keyed = socket_keys(ng)
+    for k in OBSOLETE:
+        if k in keyed:
+            itf.remove(keyed[k])
+    for it in [it for it in itf.items_tree if getattr(it, "item_type", "") == 'PANEL'
+               and it.name not in {p[0] for p in PANELS} and not it.interface_items]:
+        itf.remove(it)
     _organize(ng)
     keys = {k: it.identifier for k, it in socket_keys(ng).items()}
 
@@ -284,118 +289,84 @@ def ensure_group(rebuild=False):
     nt.links.new(pts_s, join.inputs[0])
     nt.links.new(pts_c, join.inputs[0])
 
-    # ── a straight curve per point, then bent into a drooping tuft ──
-    line = mk('GeometryNodeCurvePrimitiveLine', 800, -400)
-    line.inputs['End'].default_value = (0.0, 0.0, 1.0)
-    res = mk('GeometryNodeResampleCurve', 1000, -400)
-    if hasattr(res, 'mode'):
-        res.mode = 'COUNT'
-    elif 'Mode' in res.inputs:
-        res.inputs['Mode'].default_value = 'Count'
-    L(line, 'Curve', res, 'Curve')
-    nt.links.new(math('ADD', G['Card Segments'], 1.0, 800, -600), res.inputs['Count'])
+    # ── one real card mesh per point, bent along its tuft ──────────
+    # the card meshes (Crown Card A / B, Scatter Card) carry the shape and
+    # the UVs; hair_kind picks the card. Along the card t = 0 at the top of
+    # its UVs (root) -> 1 at the bottom (tip); across s = -0.5 .. 0.5.
+    cards = []
+    for i, key in enumerate(("Crown Card A", "Crown Card B", "Scatter Card")):
+        ci = mk('GeometryNodeObjectInfo', 600, 900 - i * 250, transform_space='ORIGINAL')
+        nt.links.new(G[key], ci.inputs['Object'])
+        cards.append(ci)
+    g2i = mk('GeometryNodeGeometryToInstance', 850, 700)
+    for ci in reversed(cards):                # multi-input: last link = index 0
+        L(ci, 'Geometry', g2i, 'Geometry')
     iop = mk('GeometryNodeInstanceOnPoints', 1000, 0)
     L(join, 'Geometry', iop, 'Points')
-    L(res, 'Curve', iop, 'Instance')
-    real = mk('GeometryNodeRealizeInstances', 1200, 0)
-    L(iop, 'Instances', real, 'Geometry')
+    L(g2i, 'Instances', iop, 'Instance')
+    iop.inputs['Pick Instance'].default_value = True
 
     def attr(nm, dt, x, y):
         a = mk('GeometryNodeInputNamedAttribute', x, y, data_type=dt)
         a.inputs['Name'].default_value = nm
         return a.outputs['Attribute']
+    nt.links.new(attr('hair_kind', 'INT', 850, -150), iop.inputs['Instance Index'])
+    real = mk('GeometryNodeRealizeInstances', 1200, 0)
+    L(iop, 'Instances', real, 'Geometry')
 
-    sp = mk('GeometryNodeSplineParameter', 1200, -300)
-    t = sp.outputs['Factor']
-    hl = attr('hair_len', 'FLOAT', 1200, -450)
-    p_out = vmath('SCALE', attr('hair_dir', 'FLOAT_VECTOR', 1200, -600), None, 1400, -500,
-                  scale=math('MULTIPLY', hl, t, 1400, -350))
-    t2 = math('MULTIPLY', t, t, 1400, -700)
-    drop = math('MULTIPLY', math('MULTIPLY', attr('hair_droop', 'FLOAT', 1200, -800), hl, 1400, -850), t2, 1600, -750)
-    dropv = mk('ShaderNodeCombineXYZ', 1750, -750)
-    nt.links.new(math('MULTIPLY', drop, -1.0, 1650, -900), dropv.inputs['Z'])
-    newp = vmath('ADD', vmath('ADD', attr('hair_root', 'FLOAT_VECTOR', 1400, -150), p_out, 1650, -300),
-                 dropv.outputs[0], 1850, -400)
-    setp = mk('GeometryNodeSetPosition', 1400, 0)
-    L(real, 'Geometry', setp, 'Geometry')
-    nt.links.new(newp, setp.inputs['Position'])
-
-    # card width = hair_w tapering to Tip Width
-    mixw = math('MULTIPLY_ADD', t, math('SUBTRACT', G['Tip Width'], 1.0, 1600, -1000), 1800, -1000)
-    mixw.node.inputs[2].default_value = 1.0
-    rad = mk('GeometryNodeSetCurveRadius', 1600, 0)
-    L(setp, 'Geometry', rad, 'Curve')
-    width_f = math('MULTIPLY', attr('hair_w', 'FLOAT', 1800, -1150), mixw, 2000, -1050)
-    nt.links.new(width_f, rad.inputs['Radius'])
-
-    # card faces outward from the trunk
-    sn = mk('GeometryNodeSetCurveNormal', 1800, 0)
-    # normal = sideways around the trunk (Z x hair_dir): the card spans it
-    hd = vmath('NORMALIZE', vmath('CROSS_PRODUCT', (0.0, 0.0, 1.0),
-                                  attr('hair_dir', 'FLOAT_VECTOR', 1500, 300), 1650, 300),
-               None, 1750, 300)
-    if 'Mode' in sn.inputs:                       # Blender 5.x: menu socket
-        sn.inputs['Mode'].default_value = 'Free'
-    else:
-        sn.mode = 'FREE'
-    nt.links.new(hd, sn.inputs['Normal'])
-    L(rad, 'Curve', sn, 'Curve')
-
-    # store the along-card factor + the atlas rect before meshing
-    s_t = mk('GeometryNodeStoreNamedAttribute', 2000, 0, data_type='FLOAT', domain='POINT')
-    s_t.inputs['Name'].default_value = 'hair_t'
-    L(sn, 'Curve', s_t, 'Geometry')
-    nt.links.new(t, s_t.inputs['Value'])
-
-    prof = mk('GeometryNodeCurvePrimitiveLine', 1800, -1300)
-    prof.inputs['Start'].default_value = (-0.5, 0.0, 0.0)
-    prof.inputs['End'].default_value = (0.5, 0.0, 0.0)
-    s_u = mk('GeometryNodeStoreNamedAttribute', 2000, -1300, data_type='FLOAT', domain='POINT')
-    s_u.inputs['Name'].default_value = 'hair_u'
-    L(prof, 'Curve', s_u, 'Geometry')
-    nt.links.new(mk('GeometryNodeSplineParameter', 1800, -1450).outputs['Factor'], s_u.inputs['Value'])
-
-    c2m = mk('GeometryNodeCurveToMesh', 2200, 0)
-    L(s_t, 'Geometry', c2m, 'Curve')
-    L(s_u, 'Geometry', c2m, 'Profile Curve')
-    if 'Scale' in c2m.inputs:              # Blender 4.2+: the card width goes here
-        nt.links.new(width_f, c2m.inputs['Scale'])
-
-    # UV = atlas rect of hair_kind; u across the card, v root (max) -> tip (min)
-    def rect(names, x, y):
+    # UV bounds of each card -> of this vertex's card (by hair_kind)
+    def bound(out, x, y):
         sw = mk('GeometryNodeIndexSwitch', x, y, data_type='VECTOR')
         while len(sw.index_switch_items) < 3:
             sw.index_switch_items.new()
         nt.links.new(attr('hair_kind', 'INT', x - 200, y + 100), sw.inputs['Index'])
-        for i, n in enumerate(names):
-            nt.links.new(G[n], sw.inputs[i + 1])
-        sxyz = mk('ShaderNodeSeparateXYZ', x + 200, y)
-        nt.links.new(sw.outputs[0], sxyz.inputs[0])
-        return sxyz
-    rmin = rect(("Crown UV A Min", "Crown UV B Min", "Scatter UV Min"), 2200, -600)
-    rmax = rect(("Crown UV A Max", "Crown UV B Max", "Scatter UV Max"), 2200, -900)
-    # u = min.x + hair_u * (max.x - min.x);  v = max.y - hair_t * (max.y - min.y)
-    u = math('MULTIPLY_ADD', attr('hair_u', 'FLOAT', 2300, -400),
-             math('SUBTRACT', rmax.outputs['X'], rmin.outputs['X'], 2400, -500), 2600, -500)
-    nt.links.new(rmin.outputs['X'], u.node.inputs[2])
-    v = math('MULTIPLY_ADD', attr('hair_t', 'FLOAT', 2300, -1100),
-             math('SUBTRACT', rmin.outputs['Y'], rmax.outputs['Y'], 2400, -1000), 2600, -1000)
-    nt.links.new(rmax.outputs['Y'], v.node.inputs[2])
-    uv = mk('ShaderNodeCombineXYZ', 2700, -700)
-    nt.links.new(u, uv.inputs['X']); nt.links.new(v, uv.inputs['Y'])
-    s_uv = mk('GeometryNodeStoreNamedAttribute', 2500, 0, data_type='FLOAT2', domain='CORNER')
-    s_uv.inputs['Name'].default_value = 'UVMap'
-    L(c2m, 'Mesh', s_uv, 'Geometry')
-    L(uv, 'Vector', s_uv, 'Value')
-    smat = mk('GeometryNodeSetMaterial', 2700, 0)
-    L(s_uv, 'Geometry', smat, 'Geometry')
-    nt.links.new(G['Material'], smat.inputs['Material'])
+        for i, ci in enumerate(cards):
+            st = mk('GeometryNodeAttributeStatistic', x - 400, y - i * 180,
+                    data_type='FLOAT_VECTOR', domain='CORNER')
+            L(ci, 'Geometry', st, 'Geometry')
+            nt.links.new(attr('UVMap', 'FLOAT_VECTOR', x - 600, y - i * 180), st.inputs['Attribute'])
+            nt.links.new(st.outputs[out], sw.inputs[i + 1])
+        sep = mk('ShaderNodeSeparateXYZ', x + 200, y)
+        nt.links.new(sw.outputs[0], sep.inputs[0])
+        return sep
+    bmin = bound('Min', 1400, -1300)
+    bmax = bound('Max', 1400, -1900)
+    uv = mk('ShaderNodeSeparateXYZ', 1600, -700)
+    nt.links.new(attr('UVMap', 'FLOAT_VECTOR', 1400, -700), uv.inputs[0])
+    t = math('DIVIDE', math('SUBTRACT', bmax.outputs['Y'], uv.outputs['Y'], 1800, -800),
+             math('SUBTRACT', bmax.outputs['Y'], bmin.outputs['Y'], 1800, -950), 2000, -850)
+    uc = math('MULTIPLY', math('ADD', bmin.outputs['X'], bmax.outputs['X'], 1800, -1100), 0.5, 1950, -1100)
+    sx = math('DIVIDE', math('SUBTRACT', uv.outputs['X'], uc, 2100, -1050),
+              math('SUBTRACT', bmax.outputs['X'], bmin.outputs['X'], 2100, -1200), 2300, -1100)
 
-    sw = mk('GeometryNodeSwitch', 3000, 0, input_type='GEOMETRY')
-    nt.links.new(G['Show Curves'], sw.inputs['Switch'])
-    L(smat, 'Geometry', sw, 'False')
-    L(s_t, 'Geometry', sw, 'True')
-    L(sw, 'Output', go, 'Geometry')
+    hl = attr('hair_len', 'FLOAT', 1800, -450)
+    hdir = attr('hair_dir', 'FLOAT_VECTOR', 1800, -600)
+    along = vmath('SCALE', hdir, None, 2200, -500, scale=math('MULTIPLY', hl, t, 2100, -350))
+    drop = math('MULTIPLY', math('MULTIPLY', attr('hair_droop', 'FLOAT', 1800, -250), hl, 2000, -250),
+                math('MULTIPLY', t, t, 2000, -150), 2200, -200)
+    dropv = mk('ShaderNodeCombineXYZ', 2400, -200)
+    nt.links.new(math('MULTIPLY', drop, -1.0, 2300, -150), dropv.inputs['Z'])
+    # across: sideways around the trunk, card width tapering to Tip Width
+    side = vmath('NORMALIZE', vmath('CROSS_PRODUCT', (0.0, 0.0, 1.0), hdir, 2200, -1300), None, 2400, -1300)
+    taper = math('MULTIPLY_ADD', t, math('SUBTRACT', G['Tip Width'], 1.0, 2200, -1500), 2400, -1500)
+    taper.node.inputs[2].default_value = 1.0
+    wide = math('MULTIPLY', math('MULTIPLY', sx, attr('hair_w', 'FLOAT', 2300, -1650), 2500, -1600),
+                taper, 2650, -1500)
+    across = vmath('SCALE', side, None, 2700, -1300, scale=wide)
+    newp = vmath('ADD', vmath('ADD', vmath('ADD', attr('hair_root', 'FLOAT_VECTOR', 2400, -50), along,
+                                           2600, -400), dropv.outputs[0], 2750, -350),
+                 across, 2900, -600)
+    setp = mk('GeometryNodeSetPosition', 2600, 0)
+    L(real, 'Geometry', setp, 'Geometry')
+    nt.links.new(newp, setp.inputs['Position'])
+    s_t = mk('GeometryNodeStoreNamedAttribute', 2800, 0, data_type='FLOAT', domain='POINT')
+    s_t.inputs['Name'].default_value = 'hair_t'
+    L(setp, 'Geometry', s_t, 'Geometry')
+    nt.links.new(t, s_t.inputs['Value'])
+    smat = mk('GeometryNodeSetMaterial', 3000, 0)
+    L(s_t, 'Geometry', smat, 'Geometry')
+    nt.links.new(G['Material'], smat.inputs['Material'])
+    L(smat, 'Geometry', go, 'Geometry')
     return ng
 
 
@@ -459,6 +430,160 @@ def add_palm_hair(trunk, material=None):
     return obj
 
 
+CARD_KEYS = ("Crown Card A", "Crown Card B", "Scatter Card")
+CARD_COLL = "Palm | Hair Cards"
+
+
+def find_bundles(image, cell=16, grow=3):
+    """Bundles in a hair-card atlas = connected areas of its alpha (an
+    alpha-only image counts its grey). [(umin, umax, vmin, vmax, area)] in
+    UV space, largest first."""
+    import numpy as np
+    w, h = image.size
+    px = np.empty(w * h * 4, np.float32)
+    image.pixels.foreach_get(px)
+    px = px.reshape(h, w, 4)
+    a = px[..., 3] if px[..., 3].min() < 0.99 else px[..., 0]
+    cov = a > 0.5                                   # row 0 = v 0
+    nh, nw = h // cell, w // cell
+    s = cov[:nh * cell, :nw * cell].reshape(nh, cell, nw, cell).any((1, 3))
+    for _ in range(grow):
+        s = s | np.roll(s, 1, 0) | np.roll(s, -1, 0) | np.roll(s, 1, 1) | np.roll(s, -1, 1)
+    lab = np.zeros(s.shape, np.int32)
+    out = []
+    for y0, x0 in zip(*np.nonzero(s)):
+        if lab[y0, x0]:
+            continue
+        k = len(out) + 1
+        lab[y0, x0] = k
+        st, cells = [(y0, x0)], []
+        while st:
+            cy, cx = st.pop()
+            cells.append((cy, cx))
+            for yy, xx in ((cy + 1, cx), (cy - 1, cx), (cy, cx + 1), (cy, cx - 1)):
+                if 0 <= yy < nh and 0 <= xx < nw and s[yy, xx] and not lab[yy, xx]:
+                    lab[yy, xx] = k
+                    st.append((yy, xx))
+        ys = np.array([c[0] for c in cells]); xs = np.array([c[1] for c in cells])
+        sub = cov[ys.min() * cell:(ys.max() + 1) * cell, xs.min() * cell:(xs.max() + 1) * cell]
+        yy, xx = np.nonzero(sub)
+        if len(yy) < 50:
+            out.append(None)
+            continue
+        y_0, x_0 = ys.min() * cell, xs.min() * cell
+        out.append(((x_0 + xx.min()) / w, (x_0 + xx.max() + 1) / w,
+                    (y_0 + yy.min()) / h, (y_0 + yy.max() + 1) / h, len(yy)))
+    return sorted([o for o in out if o], key=lambda o: -o[4]), cov
+
+
+def card_mesh(name, rect, cov, size, rows=10, pad=0.01):
+    """A strip mesh hugging the fibres of one bundle: rows across from the
+    root (top of the UVs) to the tip, each row as wide as the fibres there.
+    UVs = the atlas; root at the origin, the card hangs down -Y."""
+    import numpy as np
+    umin, umax, vmin, vmax, _ = rect
+    h, w = cov.shape
+    verts, uvs = [], []
+    for r in range(rows + 1):
+        v = vmax - (vmax - vmin) * r / rows
+        band = cov[max(int((v - (vmax - vmin) / rows) * h), 0):min(int((v + (vmax - vmin) / rows) * h) + 1, h),
+                   int(umin * w):int(umax * w)]
+        xs = np.nonzero(band.any(0))[0]
+        lo, hi = ((umin + xs.min() / w, umin + (xs.max() + 1) / w) if len(xs) else (umin, umax))
+        lo, hi = max(lo - pad, umin), min(hi + pad, umax)
+        for u in (lo, hi):
+            uvs.append((u, v))
+            verts.append(((u - (umin + umax) / 2) * size, (v - vmax) * size, 0.0))
+    faces = [(2 * r, 2 * r + 1, 2 * r + 3, 2 * r + 2) for r in range(rows)]
+    me = bpy.data.meshes.get(name) or bpy.data.meshes.new(name)
+    me.clear_geometry()
+    me.from_pydata(verts, [], faces)
+    uvl = me.uv_layers.get("UVMap") or me.uv_layers.new(name="UVMap")
+    for poly in me.polygons:
+        for li in poly.loop_indices:
+            uvl.data[li].uv = uvs[me.loops[li].vertex_index]
+    me.update()
+    return me
+
+
+def cards_from_atlas(mod, image, rows=10, size=20.0):
+    """Card meshes for the hair modifier from the atlas image: the two
+    largest bundles = crown ring (A = the upper one), the next = trunk
+    tufts. Reuses / updates the card objects already set on the modifier."""
+    trunk = _get_trunk(mod)
+    bundles, cov = find_bundles(image)
+    if len(bundles) < 2:
+        return []
+    crown = sorted(bundles[:2], key=lambda b: -b[3])
+    picks = [crown[0], crown[1], bundles[2] if len(bundles) > 2 else crown[1]]
+    keyed = socket_keys(mod.node_group)
+    mat = getattr(mod.properties.inputs, keyed["Material"].identifier).value \
+        if hasattr(mod, "properties") else None
+    parent = (trunk.users_collection[0] if trunk and trunk.users_collection
+              else bpy.context.scene.collection)
+    coll = next((c for c in parent.children if c.name.startswith(CARD_COLL)), None)
+    if coll is None:
+        coll = bpy.data.collections.new(CARD_COLL)
+        parent.children.link(coll)
+    base = (trunk.matrix_world.translation if trunk else bpy.context.scene.cursor.location).copy()
+    objs = []
+    for i, (key, rect) in enumerate(zip(CARD_KEYS, picks)):
+        cur = getattr(mod.properties.inputs, keyed[key].identifier).value
+        name = cur.name if cur else f"{trunk.name if trunk else 'Palm'}_HairCard_{key.replace(' ', '')}"
+        me = card_mesh(name, rect, cov, size, rows)
+        o = cur or bpy.data.objects.get(name) or bpy.data.objects.new(name, me)
+        o.data = me
+        if not o.users_collection:
+            coll.objects.link(o)
+            o.location = base + __import__("mathutils").Vector((-(size * 1.2) * (i + 1), -60.0, 0.0))
+            o.rotation_euler = (1.5708, 0.0, 0.0)          # stand up: the card hangs down
+        if mat is not None and mat.name not in [m.name for m in me.materials if m]:
+            me.materials.clear()
+            me.materials.append(mat)
+        getattr(mod.properties.inputs, keyed[key].identifier).value = o
+        objs.append(o)
+    return objs
+
+
+def _hair_image(mod):
+    keyed = socket_keys(mod.node_group)
+    mat = getattr(mod.properties.inputs, keyed["Material"].identifier).value
+    imgs = [n.image for n in (mat.node_tree.nodes if mat and mat.node_tree else [])
+            if n.type == 'TEX_IMAGE' and n.image]
+    return next((i for i in imgs if "alpha" in i.name.lower()), imgs[0] if imgs else None)
+
+
+class ARANTOOLS_OT_PalmHairCards(Operator):
+    """Make (or refresh) the card meshes from the hair material's atlas: one
+real mesh per fibre bundle, its outline hugging the fibres, its UVs = that
+part of the atlas. The hair is built from these meshes: edit them freely"""
+    bl_idname = "arantools.palm_hair_cards"
+    bl_label = "Cards from Atlas"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    rows: bpy.props.IntProperty(name="Rows", default=10, min=1,
+                                description="Rows along each card (bend resolution)")
+
+    def execute(self, context):
+        o = context.active_object
+        from . import tree_data_only as _do
+        t = _do.data_trunk_of(o)
+        hair = _do.hair_of(t) if t else o
+        mod = next((m for m in (hair.modifiers if hair else ()) if m.type == 'NODES'
+                    and m.node_group and m.node_group.name == GROUP), None)
+        if mod is None:
+            self.report({'ERROR'}, "No Palm Hair here")
+            return {'CANCELLED'}
+        img = _hair_image(mod)
+        if img is None:
+            self.report({'ERROR'}, "The hair material has no image texture")
+            return {'CANCELLED'}
+        objs = cards_from_atlas(mod, img, self.rows)
+        hair.update_tag()
+        self.report({'INFO'}, f"{len(objs)} cards from {img.name}: " + ", ".join(x.name for x in objs))
+        return {'FINISHED'}
+
+
 class ARANTOOLS_OT_PalmHairAdd(Operator):
     """Grow palm hair cards on the active (trunk) object: a dense ring of
 tufts under the crown and small tufts along the trunk sides. Creates
@@ -494,7 +619,7 @@ class ARANTOOLS_OT_PalmHairRebuild(Operator):
         return {'FINISHED'}
 
 
-_classes = (ARANTOOLS_OT_PalmHairAdd, ARANTOOLS_OT_PalmHairRebuild)
+_classes = (ARANTOOLS_OT_PalmHairAdd, ARANTOOLS_OT_PalmHairRebuild, ARANTOOLS_OT_PalmHairCards)
 
 
 def register():

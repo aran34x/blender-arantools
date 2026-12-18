@@ -615,6 +615,7 @@ def draw_ready_tree(layout, context, trunk):
             r.operator("arantools.tree_debug_select", text=hair.name,
                        icon='RESTRICT_SELECT_OFF').name = hair.name
             r.operator("arantools.palm_hair_rebuild", text="", icon='NODETREE')
+            hb.operator("arantools.palm_hair_cards", icon='MESH_GRID')
             _mod_inputs(hb, hm, skip=("Trunk",))
 
 
