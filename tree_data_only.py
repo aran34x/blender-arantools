@@ -39,11 +39,34 @@ def _geo_object(o):
 # Membership
 # ============================================================================
 
+def _geo(o):
+    return o is not None and o.type in {'MESH', 'CURVE', 'CURVES', 'SURFACE', 'META', 'FONT'}
+
+
+def trunk_mesh_of(trunk):
+    """The object whose mesh IS the trunk (Trunk Source); the tree itself
+    when none is picked."""
+    src = trunk.arantools_tree_trunk_source
+    return src if _geo(src) and src != trunk else trunk
+
+
 def leaves_of(trunk):
+    """Leaves Source: the picked objects, or every mesh in a collection."""
     scn = bpy.context.scene
     objs = scn.objects if scn else bpy.data.objects
-    return sorted((o for o in objs if o != trunk and o.arantools_tree_trunk == trunk),
-                  key=lambda o: o.name)
+    picked = [o for o in objs if o != trunk and o.arantools_tree_trunk == trunk]
+    if trunk.arantools_tree_leaves_mode == 'COLLECTION':
+        c = trunk.arantools_tree_leaves_collection
+        tm = trunk_mesh_of(trunk)
+        out = [o for o in (c.all_objects if c else ()) if _geo(o) and o not in (trunk, tm)]
+        out += [o for o in picked if o not in out and _palm_hair_mod(o)]   # its hair stays
+        return sorted(out, key=lambda o: o.name)
+    return sorted(picked, key=lambda o: o.name)
+
+
+def _palm_hair_mod(o):
+    return any(m.type == 'NODES' and m.node_group and m.node_group.name == "AranTools_PalmHair"
+               for m in o.modifiers)
 
 
 def data_trunk_of(obj):
@@ -171,7 +194,7 @@ def data_meshes(trunk, depsgraph=None):
     the wind data written. Caller removes the meshes."""
     dg = depsgraph or bpy.context.evaluated_depsgraph_get()
     inv = trunk.matrix_world.inverted()
-    tm = _eval_mesh(trunk, dg, inv)
+    tm = _eval_mesh(trunk_mesh_of(trunk), dg, inv)
     # back to trunk OBJECT space for the pivot: the mesh is already there
     co = np.empty(len(tm.vertices) * 3, np.float32)
     tm.vertices.foreach_get("co", co)
@@ -497,15 +520,6 @@ def draw_make(layout, context):
     box.label(text="Never changes the meshes: the data is written on export.", icon='INFO')
 
 
-def _source_row(layout, obj_label):
-    """'From manual mesh': where this section of the tree comes from."""
-    r = layout.row(align=True)
-    r.label(text="Source:")
-    sub = r.row(align=True)
-    sub.alignment = 'RIGHT'
-    sub.label(text=f"From manual mesh   {obj_label}", icon='MESH_DATA')
-
-
 def draw_ready_tree(layout, context, trunk):
     from . import tree_debug as _dbg
     from . import tree_palm_hair as _ph
@@ -545,10 +559,12 @@ def draw_ready_tree(layout, context, trunk):
     tab = s.tab if s.tab in ('TRUNK', 'LEAVES') else 'TRUNK'
     box = layout.box()
     if tab == 'TRUNK':
-        _source_row(box, trunk.name)
-        r = box.row()
-        r.operator("arantools.tree_debug_select", text=f"Select {trunk.name}",
-                   icon='RESTRICT_SELECT_OFF').name = trunk.name
+        r = box.row(align=True)
+        r.prop(trunk, "arantools_tree_trunk_source", text="Source",
+               placeholder=f"{trunk.name} (this object)")
+        tmo = trunk_mesh_of(trunk)
+        r.operator("arantools.tree_debug_select", text="",
+                   icon='RESTRICT_SELECT_OFF').name = tmo.name
         box.label(text="Trunk pivot: its base (origin XY, lowest Z)", icon='EMPTY_AXIS')
         box.label(text="Each frond / hair strand: its own pivot where it attaches",
                   icon='EMPTY_AXIS')
@@ -561,7 +577,10 @@ def draw_ready_tree(layout, context, trunk):
         import re
         hair = hair_of(trunk)
         lv = [o for o in leaves_of(trunk) if o != hair]
-        _source_row(box, f"{len(lv)} leaves")
+        r = box.row(align=True)
+        r.prop(trunk, "arantools_tree_leaves_mode", text="Source")
+        if trunk.arantools_tree_leaves_mode == 'COLLECTION':
+            box.prop(trunk, "arantools_tree_leaves_collection", text="")
         groups = {}
         for o in lv:
             groups.setdefault(re.sub(r"[ ._-]?\d+$", "", o.name), []).append(o)
@@ -584,7 +603,8 @@ def draw_ready_tree(layout, context, trunk):
                                icon='RESTRICT_SELECT_OFF', emboss=False).name = o.name
                     r.operator("arantools.tree_ready_remove_leaf", text="",
                                icon='X').name = o.name
-        box.operator("arantools.tree_ready_add_leaves", icon='ADD')
+        if trunk.arantools_tree_leaves_mode == 'OBJECTS':
+            box.operator("arantools.tree_ready_add_leaves", icon='ADD')
         hb = layout.box()
         hb.label(text="Palm Hair", icon='CURVES')
         if hair is None:
@@ -626,6 +646,17 @@ def register():
         name="Tip Height", default=0.95, min=0.0, soft_max=1.0,
         description="The crown pivot (leaves + crown hair) is the centre of the "
                     "trunk vertices above this fraction of its height")
+    O.arantools_tree_trunk_source = PointerProperty(
+        type=bpy.types.Object, name="Trunk Source",
+        description="Object whose mesh is the trunk (empty = this object)")
+    O.arantools_tree_leaves_mode = bpy.props.EnumProperty(
+        name="Leaves Source",
+        items=(('OBJECTS', "Picked Meshes", "The objects added as leaves", 'OBJECT_DATA', 0),
+               ('COLLECTION', "Collection", "Every mesh in a collection: add or remove "
+                "meshes there and the tree follows", 'OUTLINER_COLLECTION', 1)),
+        default='OBJECTS')
+    O.arantools_tree_leaves_collection = PointerProperty(
+        type=bpy.types.Collection, name="Leaves Collection")
     O.arantools_tree_leaf_weight = FloatProperty(
         name="Leaf Weight", default=0.6, min=0.0, max=1.0, subtype='FACTOR',
         description="How heavy each leaf (frond) is: damps its flutter (Colour B). "
@@ -645,6 +676,8 @@ def unregister():
     O = bpy.types.Object
     for k in ("arantools_tree_trunk", "arantools_tree_pivot_offset",
               "arantools_tree_leaf_weight", "arantools_tree_export_name",
+              "arantools_tree_trunk_source", "arantools_tree_leaves_mode",
+              "arantools_tree_leaves_collection",
               "arantools_tree_tip_height", "arantools_tree_height"):
         delattr(O, k)
     del bpy.types.Scene.arantools_tree_data
