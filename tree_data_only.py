@@ -21,6 +21,7 @@ exported (and read the same way by the Debug tab) - like the generated trees:
                leaves (0.001, 0.001, flutter, 1)
 Tree max Z = Tree Height, or 0 = the top of the whole tree (trunk + leaves).
 """
+import bmesh
 import bpy
 import numpy as np
 from bpy.types import Operator, PropertyGroup
@@ -276,14 +277,36 @@ def data_meshes(trunk, depsgraph=None):
     return out
 
 
-def build_export_mesh(trunk, extra=(), name=None, depsgraph=None):
+def _decimate(me, ratio):
+    """Collapse-decimate a part mesh in place (wind data is per part, so it
+    survives: every vertex of a part carries the same pivot)."""
+    tmp = bpy.data.objects.new("__tdx_dec", me)
+    bpy.context.scene.collection.objects.link(tmp)
+    mod = tmp.modifiers.new("LOD", 'DECIMATE')
+    mod.ratio = ratio
+    dg = bpy.context.evaluated_depsgraph_get()
+    dg.update()
+    new = bpy.data.meshes.new_from_object(tmp.evaluated_get(dg),
+                                          preserve_all_data_layers=True, depsgraph=dg)
+    bpy.data.objects.remove(tmp)
+    me.clear_geometry()
+    bm = bmesh.new()
+    bm.from_mesh(new)
+    bm.to_mesh(me)
+    bm.free()
+    bpy.data.meshes.remove(new)
+
+
+def build_export_mesh(trunk, extra=(), name=None, depsgraph=None, ratio=1.0):
     """Trunk + leaves with the data, joined into ONE mesh in the trunk's
     space, canonical UV order, 'Attribute' active. Returns the new object
-    (unlinked)."""
+    (unlinked). ratio < 1 decimates trunk + leaves (not the hair)."""
     from . import tree_uv_geonode as _uv
     parts = data_meshes(trunk, depsgraph)
     meshes = []
-    for _, o, me in parts:
+    for role, o, me in parts:
+        if ratio < 1.0 and role != "Hair" and len(me.polygons) > 8:
+            _decimate(me, ratio)
         art = [u for u in me.uv_layers if u.name not in CANONICAL_UV[1:]]
         for u in art[1:]:
             me.uv_layers.remove(me.uv_layers[u.name])
@@ -413,6 +436,120 @@ class ARANTOOLS_OT_TreeDataRemove(Operator):
             o.arantools_tree_trunk = None
         del trunk["arantools_data_trunk"]
         return {'FINISHED'}
+
+
+# ---------------------------------------------------------------- LODs
+
+def _hair_get(mod, key):
+    from . import tree_palm_hair as _ph
+    it = _ph.socket_keys(mod.node_group).get(key)
+    if it is None:
+        return None
+    ins = getattr(mod, "properties", None)
+    if ins is not None and hasattr(ins, "inputs"):
+        return getattr(ins.inputs, it.identifier).value
+    return mod[it.identifier]
+
+
+_HAIR_LOD_KEYS = ("Crown Density", "Scatter Density", "Crown Width", "Scatter Width")
+
+
+def build_lods(trunk, context):
+    """<Trunk>_LOD0..n in '<Trunk>_LODs', stacked on the scene LOD axis.
+    Per level: hair density x Keep (cards widened by 1/sqrt(Keep) with Auto
+    Enlarge, else x Enlarge), trunk + leaves decimated to Ratio."""
+    from mathutils import Matrix, Vector
+    from . import tree_palm_hair as _ph
+    lod = context.scene.arantools_tree_lod
+    hair = hair_of(trunk)
+    mod = next((m for m in hair.modifiers if m.type == 'NODES' and m.node_group
+                and m.node_group.name == _ph.GROUP), None) if hair else None
+    saved = {k: _hair_get(mod, k) for k in _HAIR_LOD_KEYS} if mod else {}
+    coll = bpy.data.collections.get(f"{trunk.name}_LODs")
+    if coll is None:
+        coll = bpy.data.collections.new(f"{trunk.name}_LODs")
+        (trunk.users_collection[0] if trunk.users_collection
+         else context.scene.collection).children.link(coll)
+    made, report = [], []
+    try:
+        for i, lv in enumerate([None] + list(lod.levels)):
+            if mod is not None:
+                keep = 1.0 if lv is None else lv.leaves_keep
+                grow = (1.0 if lv is None else
+                        (keep ** -0.5 if lv.leaves_auto_scale else lv.leaves_scale))
+                for k in _HAIR_LOD_KEYS:
+                    if saved.get(k) is not None:
+                        _ph._set_input(mod, k, saved[k] * (keep if "Density" in k else grow))
+                hair.update_tag()
+            dg = context.evaluated_depsgraph_get()
+            dg.update()
+            name = f"{trunk.name}_LOD{i}"
+            old = bpy.data.objects.get(name)
+            if old is not None:
+                om = old.data
+                bpy.data.objects.remove(old)
+                if om and om.users == 0:
+                    bpy.data.meshes.remove(om)
+            o = build_export_mesh(trunk, name=name, depsgraph=dg,
+                                  ratio=1.0 if lv is None else lv.decimate_ratio)
+            coll.objects.link(o)
+            made.append(o)
+            report.append(f"LOD{i}: {len(o.data.polygons)} faces")
+    finally:
+        for k, v in saved.items():
+            if v is not None:
+                _ph._set_input(mod, k, v)
+        if hair:
+            hair.update_tag()
+    ax = 'XYZ'.index(lod.axis)
+    spacing = lod.spacing
+    if spacing <= 0 and made:
+        pts = [made[0].matrix_world @ Vector(c) for c in made[0].bound_box]
+        spacing = max(max(p[ax] for p in pts) - min(p[ax] for p in pts), 0.1) * 1.25
+    for i, o in enumerate(made):
+        off = Vector((0, 0, 0))
+        off[ax] = spacing * i
+        o.matrix_world = Matrix.Translation(off) @ o.matrix_world
+    return made, report
+
+
+class ARANTOOLS_OT_TreeDataLODs(Operator):
+    """Build <Tree>_LOD0..n from this manual tree with the LOD levels below:
+hair thinned by Keep (cards widened), trunk + leaves decimated by Ratio,
+all wind data written; stacked along the LOD axis"""
+    bl_idname = "arantools.tree_data_lods"
+    bl_label = "Generate LODs"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        return data_trunk_of(context.active_object) is not None and context.mode == 'OBJECT'
+
+    def execute(self, context):
+        trunk = data_trunk_of(context.active_object)
+        if not len(context.scene.arantools_tree_lod.levels):
+            bpy.ops.arantools.tree_lod_add_level()
+        made, report = build_lods(trunk, context)
+        self.report({'INFO'}, " | ".join(report))
+        return {'FINISHED'}
+
+
+def _draw_lods(layout, context):
+    lod = context.scene.arantools_tree_lod
+    box = layout.box()
+    head = box.row(align=True)
+    head.label(text="LODs", icon='MOD_DECIM')
+    head.prop(lod, "axis", expand=True)
+    box.prop(lod, "spacing")
+    for i, lv in enumerate(lod.levels, 1):
+        r = box.row(align=True)
+        r.label(text=f"LOD{i}")
+        r.prop(lv, "leaves_keep", text="Hair Keep")
+        r.prop(lv, "decimate_ratio", text="Mesh Ratio")
+        r.operator("arantools.tree_lod_remove_level", text="", icon='X').index = i - 1
+    r = box.row(align=True)
+    r.operator("arantools.tree_lod_add_level", text="Add Level", icon='ADD')
+    r.operator("arantools.tree_data_lods", icon='MOD_DECIM')
 
 
 def export_folder():
@@ -564,6 +701,7 @@ def draw_ready_tree(layout, context, trunk):
         sub.active = False
         sub.label(text=os.path.relpath(export_folder(), os.path.dirname(bpy.data.filepath))
                   if bpy.data.filepath else export_folder(), icon='FILE_FOLDER')
+        _draw_lods(layout, context)
         return
     if props.tree_mode == 'DEBUG':
         _dbg.draw(layout, context, only=trunk.name)
@@ -645,7 +783,8 @@ def draw_box(layout, context):          # kept for older callers
 
 _classes = (ARANTOOLS_PG_TreeDataOnly, ARANTOOLS_OT_TreeMakeReady,
             ARANTOOLS_OT_TreeReadyAddLeaves, ARANTOOLS_OT_TreeReadyRemoveLeaf,
-            ARANTOOLS_OT_TreeDataRemove, ARANTOOLS_OT_TreeDataExportFBX)
+            ARANTOOLS_OT_TreeDataRemove, ARANTOOLS_OT_TreeDataExportFBX,
+            ARANTOOLS_OT_TreeDataLODs)
 
 
 def register():
