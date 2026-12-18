@@ -3478,7 +3478,15 @@ def draw_tree_panel(layout, context):
     obj = active_obj(context)
     props = context.scene.arantools_tree_branch
 
+    # Ready-made tree (data-only mode): trunk / leaves of one, or any
+    # non-skeleton geometry object -> the Data Only box.
+    from . import tree_data_only as _do
+    if _do.data_trunk_of(obj) is not None:
+        _do.draw_box(layout, context)
+        return
+
     if obj is None or obj.type != 'MESH' or _nothing_selected(context, obj):
+        _do.draw_box(layout, context)
         _draw_tree_list(layout, context)
         row = layout.row()
         row.scale_y = 1.8

@@ -1,0 +1,422 @@
+"""Palm hair: Geometry Nodes that grow fibre-tuft hair CARDS on a palm trunk,
+like Matteo's concept - a dense ring of tufts under the crown (top of the
+trunk) and small tufts scattered along the trunk sides.
+
+One node group, AranTools_PalmHair, on its own object ('<Trunk>_Hair'), reading
+the Trunk object (RELATIVE). Never touches the trunk. Every tunable is a
+modifier input, none capped:
+  Crown ring : Crown Density, Ring Top, Ring Band, Crown Length, Crown Width,
+               Crown Lift, Crown Droop, Crown Spread
+  Scatter    : Scatter Density, Scatter Bottom, Scatter Top, Scatter Length,
+               Scatter Width, Scatter Lift, Scatter Droop, Scatter Spread
+  Shared     : Length Random, Tip Width, Card Segments, Seed, Surface Offset,
+               Material, Show Curves (hair curves instead of cards)
+  Atlas UVs  : Crown UV A/B Min/Max (the Upper / Lower bundles of the
+               'Palm | Hair Atlas'), Scatter UV Min/Max (its Tuft) - each card
+               maps root -> tip onto one bundle (V max = root).
+Heights (Ring Top / Band, Scatter Bottom / Top) are fractions of the trunk
+height: 0 = lowest trunk point, 1 = trunk top.
+Give the hair object the 'Tree Data | Leaves' modifier (data-only mode) to
+carry the wind data like the fronds.
+"""
+import bpy
+from bpy.types import Operator
+
+GROUP = "AranTools_PalmHair"
+MOD = "Palm Hair"
+
+# defaults sized for the hero palm (trunk ~63 m); atlas rects measured on
+# the PalmFiber_Alpha render (2026-12-18)
+_INPUTS = (
+    # name, type, default, description
+    ("Trunk", 'NodeSocketObject', None, "Palm trunk object (its evaluated mesh)"),
+    ("Seed", 'NodeSocketInt', 0, "Random seed of the whole hair"),
+    ("Material", 'NodeSocketMaterial', None, "Hair-card material (e.g. 'Palm | Cutout fibres')"),
+    ("Show Curves", 'NodeSocketBool', False, "Output the hair curves instead of the cards"),
+    ("Crown Density", 'NodeSocketFloat', 1.2, "Crown-ring tufts per square unit of trunk surface"),
+    ("Ring Top", 'NodeSocketFloat', 0.07, "Top of the crown ring, as a fraction of the trunk height down from its top"),
+    ("Ring Band", 'NodeSocketFloat', 0.1, "Height of the crown ring band, fraction of the trunk height"),
+    ("Crown Length", 'NodeSocketFloat', 14.0, "Crown tuft length"),
+    ("Crown Width", 'NodeSocketFloat', 6.0, "Crown card width at the root"),
+    ("Crown Lift", 'NodeSocketFloat', -0.8, "Start direction: + up, - down, 0 = straight out"),
+    ("Crown Droop", 'NodeSocketFloat', 0.5, "How much the tuft bends down along its length (x length)"),
+    ("Crown Spread", 'NodeSocketFloat', 0.35, "Random sideways turn of each tuft (radians)"),
+    ("Scatter Density", 'NodeSocketFloat', 0.012, "Side tufts per square unit of trunk surface"),
+    ("Scatter Bottom", 'NodeSocketFloat', 0.12, "Lowest side tuft, fraction of the trunk height"),
+    ("Scatter Top", 'NodeSocketFloat', 0.85, "Highest side tuft, fraction of the trunk height"),
+    ("Scatter Length", 'NodeSocketFloat', 5.0, "Side tuft length"),
+    ("Scatter Width", 'NodeSocketFloat', 3.0, "Side card width at the root"),
+    ("Scatter Lift", 'NodeSocketFloat', 0.0, "Side tuft start direction: + up, - down"),
+    ("Scatter Droop", 'NodeSocketFloat', 0.6, "Side tuft bend down along its length (x length)"),
+    ("Scatter Spread", 'NodeSocketFloat', 0.6, "Random sideways turn of each side tuft (radians)"),
+    ("Length Random", 'NodeSocketFloat', 0.3, "Random length variation (+-, fraction)"),
+    ("Tip Width", 'NodeSocketFloat', 0.6, "Card width at the tip, x root width"),
+    ("Card Segments", 'NodeSocketInt', 6, "Segments along each card"),
+    ("Surface Offset", 'NodeSocketFloat', 0.05, "Roots pushed out of the trunk surface"),
+    ("Crown UV A Min", 'NodeSocketVector', (0.045, 0.524, 0.0), "Atlas rect (u, v) min of the Upper bundle"),
+    ("Crown UV A Max", 'NodeSocketVector', (0.441, 0.921, 0.0), "Atlas rect (u, v) max of the Upper bundle"),
+    ("Crown UV B Min", 'NodeSocketVector', (0.042, 0.039, 0.0), "Atlas rect min of the Lower bundle"),
+    ("Crown UV B Max", 'NodeSocketVector', (0.461, 0.438, 0.0), "Atlas rect max of the Lower bundle"),
+    ("Scatter UV Min", 'NodeSocketVector', (0.732, 0.624, 0.0), "Atlas rect min of the Tuft"),
+    ("Scatter UV Max", 'NodeSocketVector', (0.923, 0.821, 0.0), "Atlas rect max of the Tuft"),
+)
+
+
+def ensure_group(rebuild=False):
+    ng = bpy.data.node_groups.get(GROUP)
+    if ng is not None and not rebuild:
+        return ng
+    if ng is None:
+        ng = bpy.data.node_groups.new(GROUP, 'GeometryNodeTree')
+    else:
+        ng.nodes.clear()          # keep the interface: modifier values survive a rebuild
+    itf = ng.interface
+    have = {(it.name, it.in_out) for it in itf.items_tree if hasattr(it, "in_out")}
+    if ("Geometry", 'INPUT') not in have:
+        itf.new_socket("Geometry", in_out='INPUT', socket_type='NodeSocketGeometry')
+    for name, typ, dflt, desc in _INPUTS:
+        if (name, 'INPUT') in have:
+            continue
+        s = itf.new_socket(name, in_out='INPUT', socket_type=typ)
+        s.description = desc
+        if dflt is not None:
+            s.default_value = dflt
+        if name == "Card Segments":
+            s.min_value = 1
+    if ("Geometry", 'OUTPUT') not in have:
+        itf.new_socket("Geometry", in_out='OUTPUT', socket_type='NodeSocketGeometry')
+
+    nt = ng
+
+    def mk(typ, x, y, **kw):
+        n = nt.nodes.new(typ)
+        n.location = (x, y)
+        for k, v in kw.items():
+            setattr(n, k, v)
+        return n
+
+    def L(a, ao, b, bi):
+        nt.links.new(a.outputs[ao], b.inputs[bi])
+
+    def math(op, a, b=None, x=0, y=0):
+        n = mk('ShaderNodeMath', x, y, operation=op)
+        for i, v in enumerate((a, b)):
+            if v is None:
+                continue
+            if isinstance(v, (int, float)):
+                n.inputs[i].default_value = v
+            else:
+                nt.links.new(v, n.inputs[i])
+        return n.outputs[0]
+
+    def vmath(op, a, b=None, x=0, y=0, scale=None):
+        n = mk('ShaderNodeVectorMath', x, y, operation=op)
+        for i, v in enumerate((a, b)):
+            if v is None:
+                continue
+            if isinstance(v, tuple):
+                n.inputs[i].default_value = v
+            else:
+                nt.links.new(v, n.inputs[i])
+        if scale is not None:
+            if isinstance(scale, (int, float)):
+                n.inputs['Scale'].default_value = scale
+            else:
+                nt.links.new(scale, n.inputs['Scale'])
+        return n.outputs['Value'] if op in ('DOT_PRODUCT', 'LENGTH', 'DISTANCE') else n.outputs['Vector']
+
+    gi = mk('NodeGroupInput', -3000, 0)
+    G = gi.outputs
+    go = mk('NodeGroupOutput', 3200, 0)
+
+    # ── trunk + height fraction ──────────────────────────────────────
+    oi = mk('GeometryNodeObjectInfo', -2800, 600, transform_space='RELATIVE')
+    nt.links.new(G['Trunk'], oi.inputs['Object'])
+    pos = mk('GeometryNodeInputPosition', -2800, 300)
+    sep = mk('ShaderNodeSeparateXYZ', -2600, 300)
+    L(pos, 'Position', sep, 'Vector')
+    stat = mk('GeometryNodeAttributeStatistic', -2400, 500, data_type='FLOAT', domain='POINT')
+    L(oi, 'Geometry', stat, 'Geometry')
+    L(sep, 'Z', stat, 'Attribute')
+    hspan = math('SUBTRACT', stat.outputs['Max'], stat.outputs['Min'], -2200, 450)
+    h = math('DIVIDE', math('SUBTRACT', sep.outputs['Z'], stat.outputs['Min'], -2200, 300), hspan, -2000, 300)
+
+    def band(lo, hi, x, y):
+        a = mk('FunctionNodeCompare', x, y, data_type='FLOAT', operation='GREATER_EQUAL')
+        nt.links.new(h, a.inputs[0]); nt.links.new(lo, a.inputs[1])
+        b = mk('FunctionNodeCompare', x, y - 150, data_type='FLOAT', operation='LESS_EQUAL')
+        nt.links.new(h, b.inputs[0]); nt.links.new(hi, b.inputs[1])
+        c = mk('FunctionNodeBooleanMath', x + 200, y, operation='AND')
+        L(a, 'Result', c, 0); L(b, 'Result', c, 1)
+        return c.outputs[0]
+
+    ring_hi = math('SUBTRACT', 1.0, G['Ring Top'], -2200, 100)
+    ring_lo = math('SUBTRACT', ring_hi, G['Ring Band'], -2000, 100)
+    sel_crown = band(ring_lo, ring_hi, -1800, 100)
+    sel_scat = band(G['Scatter Bottom'], G['Scatter Top'], -1800, -300)
+
+    # ── one family of tufts → points carrying hair_* attributes ─────
+    def family(sel, density, seed_add, length, width, lift, droop, spread, kind, y):
+        dist = mk('GeometryNodeDistributePointsOnFaces', -1500, y, distribute_method='RANDOM')
+        L(oi, 'Geometry', dist, 'Mesh')
+        nt.links.new(sel, dist.inputs['Selection'])
+        nt.links.new(density, dist.inputs['Density'])
+        seed = math('ADD', G['Seed'], float(seed_add), -1700, y - 200)
+        nt.links.new(seed, dist.inputs['Seed'])
+        nrm = dist.outputs['Normal']
+        # outward, horizontal + lift, then a random sideways turn
+        flat = vmath('MULTIPLY', nrm, (1.0, 1.0, 0.0), -1300, y - 200)
+        flat = vmath('NORMALIZE', flat, None, -1150, y - 200)
+        liftv = mk('ShaderNodeCombineXYZ', -1300, y - 350)
+        nt.links.new(lift, liftv.inputs['Z'])
+        d0 = vmath('NORMALIZE', vmath('ADD', flat, liftv.outputs[0], -1000, y - 250), None, -850, y - 250)
+        rs = mk('FunctionNodeRandomValue', -1000, y - 450, data_type='FLOAT')
+        rs.inputs['Min'].default_value = -1.0
+        rs.inputs['Max'].default_value = 1.0
+        nt.links.new(math('ADD', G['Seed'], float(seed_add + 11), -1150, y - 500), rs.inputs['Seed'])
+        rot = mk('ShaderNodeVectorRotate', -700, y - 250, rotation_type='Z_AXIS')
+        nt.links.new(d0, rot.inputs['Vector'])
+        nt.links.new(math('MULTIPLY', rs.outputs['Value'], spread, -850, y - 450), rot.inputs['Angle'])
+        hdir = rot.outputs['Vector']
+        # length with random variation
+        rl = mk('FunctionNodeRandomValue', -1000, y - 650, data_type='FLOAT')
+        rl.inputs['Min'].default_value = -1.0
+        rl.inputs['Max'].default_value = 1.0
+        nt.links.new(math('ADD', G['Seed'], float(seed_add + 23), -1150, y - 700), rl.inputs['Seed'])
+        lf = math('MULTIPLY_ADD', rl.outputs['Value'], G['Length Random'], -850, y - 650)
+        lf.node.inputs[2].default_value = 1.0
+        hlen = math('MULTIPLY', length, lf, -700, y - 650)
+        # atlas pick: crown = A/B at random, scatter = 2
+        if kind is None:
+            rk = mk('FunctionNodeRandomValue', -1000, y - 850, data_type='FLOAT')
+            rk.inputs['Min'].default_value = 0.0
+            rk.inputs['Max'].default_value = 1.999
+            nt.links.new(math('ADD', G['Seed'], float(seed_add + 37), -1150, y - 900), rk.inputs['Seed'])
+            kind_sock = math('FLOOR', rk.outputs['Value'], None, -850, y - 850)
+        else:
+            kind_sock = kind
+        # root pushed out of the surface
+        root = vmath('ADD', mk('GeometryNodeInputPosition', -900, y + 150).outputs[0],
+                     vmath('SCALE', nrm, None, -700, y + 100, scale=G['Surface Offset']), -500, y + 150)
+        cur = dist.outputs['Points']
+        x = -400
+        for nm, dt, val in (('hair_root', 'FLOAT_VECTOR', root), ('hair_dir', 'FLOAT_VECTOR', hdir),
+                            ('hair_len', 'FLOAT', hlen), ('hair_w', 'FLOAT', width),
+                            ('hair_droop', 'FLOAT', droop), ('hair_kind', 'INT', kind_sock)):
+            s = mk('GeometryNodeStoreNamedAttribute', x, y, data_type=dt, domain='POINT')
+            s.inputs['Name'].default_value = nm
+            nt.links.new(cur, s.inputs['Geometry'])
+            if isinstance(val, int):
+                s.inputs['Value'].default_value = val
+            else:
+                nt.links.new(val, s.inputs['Value'])
+            cur, x = s.outputs['Geometry'], x + 180
+        return cur
+
+    pts_c = family(sel_crown, G['Crown Density'], 0, G['Crown Length'], G['Crown Width'],
+                   G['Crown Lift'], G['Crown Droop'], G['Crown Spread'], None, 800)
+    pts_s = family(sel_scat, G['Scatter Density'], 101, G['Scatter Length'], G['Scatter Width'],
+                   G['Scatter Lift'], G['Scatter Droop'], G['Scatter Spread'], 2, -900)
+    join = mk('GeometryNodeJoinGeometry', 800, 0)
+    nt.links.new(pts_s, join.inputs[0])
+    nt.links.new(pts_c, join.inputs[0])
+
+    # ── a straight curve per point, then bent into a drooping tuft ──
+    line = mk('GeometryNodeCurvePrimitiveLine', 800, -400)
+    line.inputs['End'].default_value = (0.0, 0.0, 1.0)
+    res = mk('GeometryNodeResampleCurve', 1000, -400)
+    if hasattr(res, 'mode'):
+        res.mode = 'COUNT'
+    elif 'Mode' in res.inputs:
+        res.inputs['Mode'].default_value = 'Count'
+    L(line, 'Curve', res, 'Curve')
+    nt.links.new(math('ADD', G['Card Segments'], 1.0, 800, -600), res.inputs['Count'])
+    iop = mk('GeometryNodeInstanceOnPoints', 1000, 0)
+    L(join, 'Geometry', iop, 'Points')
+    L(res, 'Curve', iop, 'Instance')
+    real = mk('GeometryNodeRealizeInstances', 1200, 0)
+    L(iop, 'Instances', real, 'Geometry')
+
+    def attr(nm, dt, x, y):
+        a = mk('GeometryNodeInputNamedAttribute', x, y, data_type=dt)
+        a.inputs['Name'].default_value = nm
+        return a.outputs['Attribute']
+
+    sp = mk('GeometryNodeSplineParameter', 1200, -300)
+    t = sp.outputs['Factor']
+    hl = attr('hair_len', 'FLOAT', 1200, -450)
+    p_out = vmath('SCALE', attr('hair_dir', 'FLOAT_VECTOR', 1200, -600), None, 1400, -500,
+                  scale=math('MULTIPLY', hl, t, 1400, -350))
+    t2 = math('MULTIPLY', t, t, 1400, -700)
+    drop = math('MULTIPLY', math('MULTIPLY', attr('hair_droop', 'FLOAT', 1200, -800), hl, 1400, -850), t2, 1600, -750)
+    dropv = mk('ShaderNodeCombineXYZ', 1750, -750)
+    nt.links.new(math('MULTIPLY', drop, -1.0, 1650, -900), dropv.inputs['Z'])
+    newp = vmath('ADD', vmath('ADD', attr('hair_root', 'FLOAT_VECTOR', 1400, -150), p_out, 1650, -300),
+                 dropv.outputs[0], 1850, -400)
+    setp = mk('GeometryNodeSetPosition', 1400, 0)
+    L(real, 'Geometry', setp, 'Geometry')
+    nt.links.new(newp, setp.inputs['Position'])
+
+    # card width = hair_w tapering to Tip Width
+    mixw = math('MULTIPLY_ADD', t, math('SUBTRACT', G['Tip Width'], 1.0, 1600, -1000), 1800, -1000)
+    mixw.node.inputs[2].default_value = 1.0
+    rad = mk('GeometryNodeSetCurveRadius', 1600, 0)
+    L(setp, 'Geometry', rad, 'Curve')
+    nt.links.new(math('MULTIPLY', attr('hair_w', 'FLOAT', 1800, -1150), mixw, 2000, -1050), rad.inputs['Radius'])
+
+    # card faces outward from the trunk
+    sn = mk('GeometryNodeSetCurveNormal', 1800, 0)
+    # normal = sideways around the trunk (Z x hair_dir): the card spans it
+    hd = vmath('NORMALIZE', vmath('CROSS_PRODUCT', (0.0, 0.0, 1.0),
+                                  attr('hair_dir', 'FLOAT_VECTOR', 1500, 300), 1650, 300),
+               None, 1750, 300)
+    if 'Mode' in sn.inputs:                       # Blender 5.x: menu socket
+        sn.inputs['Mode'].default_value = 'Free'
+    else:
+        sn.mode = 'FREE'
+    nt.links.new(hd, sn.inputs['Normal'])
+    L(rad, 'Curve', sn, 'Curve')
+
+    # store the along-card factor + the atlas rect before meshing
+    s_t = mk('GeometryNodeStoreNamedAttribute', 2000, 0, data_type='FLOAT', domain='POINT')
+    s_t.inputs['Name'].default_value = 'hair_t'
+    L(sn, 'Curve', s_t, 'Geometry')
+    nt.links.new(t, s_t.inputs['Value'])
+
+    prof = mk('GeometryNodeCurvePrimitiveLine', 1800, -1300)
+    prof.inputs['Start'].default_value = (-0.5, 0.0, 0.0)
+    prof.inputs['End'].default_value = (0.5, 0.0, 0.0)
+    s_u = mk('GeometryNodeStoreNamedAttribute', 2000, -1300, data_type='FLOAT', domain='POINT')
+    s_u.inputs['Name'].default_value = 'hair_u'
+    L(prof, 'Curve', s_u, 'Geometry')
+    nt.links.new(mk('GeometryNodeSplineParameter', 1800, -1450).outputs['Factor'], s_u.inputs['Value'])
+
+    c2m = mk('GeometryNodeCurveToMesh', 2200, 0)
+    L(s_t, 'Geometry', c2m, 'Curve')
+    L(s_u, 'Geometry', c2m, 'Profile Curve')
+
+    # UV = atlas rect of hair_kind; u across the card, v root (max) -> tip (min)
+    def rect(names, x, y):
+        sw = mk('GeometryNodeIndexSwitch', x, y, data_type='VECTOR')
+        while len(sw.index_switch_items) < 3:
+            sw.index_switch_items.new()
+        nt.links.new(attr('hair_kind', 'INT', x - 200, y + 100), sw.inputs['Index'])
+        for i, n in enumerate(names):
+            nt.links.new(G[n], sw.inputs[i + 1])
+        sxyz = mk('ShaderNodeSeparateXYZ', x + 200, y)
+        nt.links.new(sw.outputs[0], sxyz.inputs[0])
+        return sxyz
+    rmin = rect(("Crown UV A Min", "Crown UV B Min", "Scatter UV Min"), 2200, -600)
+    rmax = rect(("Crown UV A Max", "Crown UV B Max", "Scatter UV Max"), 2200, -900)
+    # u = min.x + hair_u * (max.x - min.x);  v = max.y - hair_t * (max.y - min.y)
+    u = math('MULTIPLY_ADD', attr('hair_u', 'FLOAT', 2300, -400),
+             math('SUBTRACT', rmax.outputs['X'], rmin.outputs['X'], 2400, -500), 2600, -500)
+    nt.links.new(rmin.outputs['X'], u.node.inputs[2])
+    v = math('MULTIPLY_ADD', attr('hair_t', 'FLOAT', 2300, -1100),
+             math('SUBTRACT', rmin.outputs['Y'], rmax.outputs['Y'], 2400, -1000), 2600, -1000)
+    nt.links.new(rmax.outputs['Y'], v.node.inputs[2])
+    uv = mk('ShaderNodeCombineXYZ', 2700, -700)
+    nt.links.new(u, uv.inputs['X']); nt.links.new(v, uv.inputs['Y'])
+    s_uv = mk('GeometryNodeStoreNamedAttribute', 2500, 0, data_type='FLOAT2', domain='CORNER')
+    s_uv.inputs['Name'].default_value = 'UVMap'
+    L(c2m, 'Mesh', s_uv, 'Geometry')
+    L(uv, 'Vector', s_uv, 'Value')
+    smat = mk('GeometryNodeSetMaterial', 2700, 0)
+    L(s_uv, 'Geometry', smat, 'Geometry')
+    nt.links.new(G['Material'], smat.inputs['Material'])
+
+    sw = mk('GeometryNodeSwitch', 3000, 0, input_type='GEOMETRY')
+    nt.links.new(G['Show Curves'], sw.inputs['Switch'])
+    L(smat, 'Geometry', sw, 'False')
+    L(s_t, 'Geometry', sw, 'True')
+    L(sw, 'Output', go, 'Geometry')
+    return ng
+
+
+def _set_input(mod, name, value):
+    for it in mod.node_group.interface.items_tree:
+        if getattr(it, "in_out", "") == "INPUT" and it.name == name:
+            ins = getattr(mod, "properties", None)
+            if ins is not None and hasattr(ins, "inputs"):
+                getattr(ins.inputs, it.identifier).value = value
+            else:
+                mod[it.identifier] = value
+            return
+
+
+def reset_inputs(mod, only_new=False, new_names=()):
+    """Write the group defaults into the modifier (Blender 5.x leaves 0 in
+    sockets added to an existing modifier)."""
+    for name, typ, dflt, _ in _INPUTS:
+        if dflt is None or (only_new and name not in new_names):
+            continue
+        _set_input(mod, name, dflt)
+
+
+def add_palm_hair(trunk, material=None):
+    """Create / refresh '<Trunk>_Hair' growing the hair on trunk."""
+    name = f"{trunk.name}_Hair"
+    obj = bpy.data.objects.get(name)
+    if obj is None:
+        obj = bpy.data.objects.new(name, bpy.data.meshes.new(name))
+        (trunk.users_collection[0] if trunk.users_collection
+         else bpy.context.scene.collection).objects.link(obj)
+    obj.matrix_world = trunk.matrix_world.copy()
+    ng = ensure_group()
+    mod = next((m for m in obj.modifiers if m.type == 'NODES' and m.node_group == ng), None)
+    if mod is None:
+        mod = obj.modifiers.new(MOD, 'NODES')
+        mod.node_group = ng
+        reset_inputs(mod)
+        while obj.modifiers[0] != mod:
+            obj.modifiers.move(list(obj.modifiers).index(mod), 0)
+    _set_input(mod, "Trunk", trunk)
+    if material is not None:
+        _set_input(mod, "Material", material)
+        if material.name not in [s.material.name for s in obj.material_slots if s.material]:
+            obj.data.materials.append(material)
+    return obj
+
+
+class ARANTOOLS_OT_PalmHairAdd(Operator):
+    """Grow palm hair cards on the active (trunk) object: a dense ring of
+tufts under the crown and small tufts along the trunk sides. Creates
+'<Trunk>_Hair' with the 'Palm Hair' Geometry Nodes; the trunk is not changed"""
+    bl_idname = "arantools.palm_hair_add"
+    bl_label = "Add Palm Hair"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        o = context.active_object
+        return o is not None and o.type in {'MESH', 'CURVE'}
+
+    def execute(self, context):
+        mat = bpy.data.materials.get("Palm | Cutout fibres")
+        obj = add_palm_hair(context.active_object, mat)
+        self.report({'INFO'}, f"Palm hair on '{obj.name}'")
+        return {'FINISHED'}
+
+
+class ARANTOOLS_OT_PalmHairRebuild(Operator):
+    """Rebuild the Palm Hair node group from the add-on source (manual node edits are lost)"""
+    bl_idname = "arantools.palm_hair_rebuild"
+    bl_label = "Rebuild Palm Hair Nodes"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        ensure_group(rebuild=True)
+        return {'FINISHED'}
+
+
+_classes = (ARANTOOLS_OT_PalmHairAdd, ARANTOOLS_OT_PalmHairRebuild)
+
+
+def register():
+    for c in _classes:
+        bpy.utils.register_class(c)
+
+
+def unregister():
+    for c in reversed(_classes):
+        bpy.utils.unregister_class(c)

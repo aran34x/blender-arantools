@@ -394,3 +394,21 @@ Key validator checks:
   rewriting.** The encoding spec has been iterated several times based
   on the artist's inspection of the reference asset; the values aren't
   guessable from first principles.
+
+## Data-only mode + palm hair (tree_data_only.py, tree_palm_hair.py)
+
+For READY-MADE trees (hand-modelled trunk + leaves, e.g. the hero palm).
+**Write Tree Data** adds `Tree Data | Trunk` (AranTools_TreeDataTrunk) on the
+Trunk and `Tree Data | Leaves` (AranTools_TreeDataLeaves) on the Leaves
+collection / selected objects, LAST in each stack. They only STORE
+attributes (geometry never changes): same encoding as generated trees
+(UVMap1-3 + 'Attribute'); trunk pivot = origin XY + lowest Z (+ Pivot Offset),
+branch_t = height up to Tip Height, tree_max_z = Tree Height or trunk top.
+Leaves sample the nearest trunk tip (RELATIVE geometry, trunk-space values),
+so leaves may have any transform. **Make Export Mesh** joins trunk + leaves in
+trunk space, renames each part's artist UV to 'UVMap', drops other artist /
+lightmap UVs, canonical order, 'Attribute' active.
+**Add Palm Hair** (active = trunk) creates `<Trunk>_Hair` with AranTools_PalmHair:
+crown-ring tufts under the crown + scatter tufts on the trunk sides, cards UV'd
+onto the 'Palm | Hair Atlas' bundles (V max = root). Rebuild keeps the group
+interface (Blender 5.x zeroes new sockets on existing modifiers: reset_inputs).
