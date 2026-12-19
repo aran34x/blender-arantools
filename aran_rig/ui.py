@@ -18,7 +18,7 @@ STAGE_HINT = {      # short: the N-panel is narrow
     'EDIT': "Place guides. Leaving Edit rebuilds.",
     'SKIN': "Bind meshes and paint weights.",
     'LOOK': "Groups, colours, control shapes.",
-    'ANIMATE': "Settings of the selected control.",
+    'ANIMATE': "Switch limbs between IK and FK.",
     'EXPORT': "Export the character.",
 }
 SIDE_TEXT = {'C': "", 'L': "L", 'R': "R", 'LR': "L + R"}
