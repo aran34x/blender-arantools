@@ -401,12 +401,11 @@ def _draw_animate(layout, context, rig):
             continue
         fk = float(ik["ik_fk_switch"]) >= 0.5
         side = {'.l': "Left ", '.r': "Right "}.get(sfx, "")
-        row = col.row(align=True)
-        name = row.row(align=True)
-        name.label(text=side + limb.get('label', inst.m.name),
-                   icon='RADIOBUT_ON' if limb['ik_ctrl'] in picked else 'RADIOBUT_OFF')
+        # Two fixed halves, so every row lines up: name | IK FK
+        row = col.split(factor=0.5, align=True)
+        row.label(text=side + limb.get('label', inst.m.name),
+                  icon='RADIOBUT_ON' if limb['ik_ctrl'] in picked else 'RADIOBUT_OFF')
         sw = row.row(align=True)
-        sw.scale_x = 0.55
         op = _op(sw, "aranrig.snap", "IK", None, 'NONE', depress=not fk)
         op.to = 'IK'
         op.limb = limb['ik_ctrl']
