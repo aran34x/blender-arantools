@@ -891,6 +891,7 @@ def active_bone_name(rig):
 
 
 _LAST = {}
+_MODE = {}                # rig name -> its mode at the last tick
 PICKING = [False]      # the Pick Parent eyedropper is running
 
 
@@ -900,6 +901,22 @@ def _watch():
     try:
         ctx = bpy.context
         rig = rig_of(ctx)
+        if rig is not None:
+            # Entering Pose Mode opens the Animate view (Look is also a Pose
+            # Mode stage, so it stays).
+            a = rig.aranrig
+            was = _MODE.get(rig.name)
+            _MODE[rig.name] = rig.mode
+            if (rig.mode == 'POSE' and was not in (None, 'POSE')
+                    and a.stage in {'SKIN', 'EXPORT'} and not P.is_busy()):
+                with P.busy():
+                    a.stage = 'ANIMATE'
+                    a.view = 'ANIMATE'
+                from . import groups
+                groups.apply_visibility(rig)
+                for win in ctx.window_manager.windows:
+                    for area in win.screen.areas:
+                        area.tag_redraw()
         if rig is not None and rig.mode in {'EDIT', 'POSE'} and not PICKING[0]:
             name = active_bone_name(rig)
             key = rig.name

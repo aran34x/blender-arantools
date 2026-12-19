@@ -214,9 +214,15 @@ def register():
     for c in classes:
         bpy.utils.register_class(c)
     bpy.types.Object.aranrig = PointerProperty(type=ARANRIG_PG_rig)
+    from . import templates
+    bpy.types.WindowManager.aranrig_template = EnumProperty(
+        name="Start From", description="What the new rig starts with",
+        items=templates.TEMPLATE_ITEMS, default='HUMAN')
 
 
 def unregister():
+    if hasattr(bpy.types.WindowManager, "aranrig_template"):
+        del bpy.types.WindowManager.aranrig_template
     if hasattr(bpy.types.Object, "aranrig"):
         del bpy.types.Object.aranrig
     for c in reversed(classes):

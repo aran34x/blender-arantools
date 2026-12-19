@@ -543,6 +543,22 @@ class ARANRIG_OT_shape_scale(_RigOp, Operator):
         return {'FINISHED'}
 
 
+def all_limbs(rig):
+    """[(module instance, sfx, limb dict)] for every IK / FK limb of the rig."""
+    out = []
+    for m in rig.aranrig.modules:
+        if not m.enabled:
+            continue
+        inst = core.instance(rig, m)
+        if inst is None:
+            continue
+        for sfx in core.sfx_list(m.side):
+            limb = inst.limb(sfx)
+            if limb is not None and limb['ik_ctrl'] in rig.pose.bones:
+                out.append((inst, sfx, limb))
+    return out
+
+
 def limbs_of_selection(context, rig):
     """[(module instance, sfx, limb dict)] for the selected controls."""
     a = rig.aranrig
@@ -571,6 +587,9 @@ class ARANRIG_OT_snap(_RigOp, Operator):
 
     to: EnumProperty(items=[('IK', "IK", "Switch to IK, keeping the pose"),
                             ('FK', "FK", "Switch to FK, keeping the pose")])
+    limb: StringProperty(
+        description="IK control of the limb to switch. Empty: the limbs of the selected controls",
+        options={'SKIP_SAVE'})
 
     @classmethod
     def poll(cls, context):
@@ -579,7 +598,10 @@ class ARANRIG_OT_snap(_RigOp, Operator):
     def execute(self, context):
         rig = core.rig_of(context)
         key = context.scene.tool_settings.use_keyframe_insert_auto
-        limbs = limbs_of_selection(context, rig)
+        if self.limb:
+            limbs = [x for x in all_limbs(rig) if x[2]['ik_ctrl'] == self.limb]
+        else:
+            limbs = limbs_of_selection(context, rig)
         if not limbs:
             self.report({'WARNING'}, "Select a control of an arm, a leg or an IK chain")
             return {'CANCELLED'}

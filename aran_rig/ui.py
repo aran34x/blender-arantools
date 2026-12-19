@@ -195,10 +195,11 @@ def _draw_start(layout, context):
     hint.label(text="Select the character's meshes,")
     hint.label(text="then pick a starting rig.")
     col.separator()
-    grid = layout.column(align=True)
-    grid.scale_y = 1.5
-    for key, label, _d in templates.TEMPLATE_ITEMS:
-        _op(grid, "aranrig.new", "New " + label + " Rig", 'aranrig', 'ARMATURE_DATA').template = key
+    wm = context.window_manager
+    layout.prop(wm, "aranrig_template")
+    row = layout.row()
+    row.scale_y = 1.6
+    _op(row, "aranrig.new", "New Rig", 'aranrig', 'ARMATURE_DATA').template = wm.aranrig_template
     rigs = [ob for ob in context.view_layer.objects if core.is_rig(ob)]
     if rigs:
         layout.separator()
@@ -382,31 +383,41 @@ def _draw_look(layout, context, rig):
 
 
 def _draw_animate(layout, context, rig):
-    _draw_groups(layout, rig, False)
-    limbs = ops.limbs_of_selection(context, rig) if rig.mode == 'POSE' else []
+    """Simple on purpose: one IK | FK switch per limb, then the group eyes."""
+    limbs = ops.all_limbs(rig) if rig.mode == 'POSE' else []
+    picked = {x[2]['ik_ctrl'] for x in ops.limbs_of_selection(context, rig)} \
+        if rig.mode == 'POSE' else set()
     box = layout.box()
-    _label(box, "Selected Control", 'handle', 'BONE_DATA')
+    _label(box, "IK / FK", 'ik_chain', 'CON_KINEMATIC')
     if not limbs:
-        hint = box.column(align=True)
+        hint = box.column()
         hint.active = False
-        pb = context.active_pose_bone
-        if pb is None:
-            hint.label(text="Select a control.")
-        else:
-            hint.label(text=pb.name + " has no extra settings.")
+        hint.label(text="This rig has no IK limbs.")
+    col = box.column(align=True)
+    col.scale_y = 1.25
     for inst, sfx, limb in limbs:
         ik = rig.pose.bones.get(limb['ik_ctrl'])
         if ik is None or "ik_fk_switch" not in ik.keys():
             continue
+        fk = float(ik["ik_fk_switch"]) >= 0.5
         side = {'.l': "Left ", '.r': "Right "}.get(sfx, "")
-        col = box.column(align=True)
-        col.label(text=side + limb.get('label', inst.m.name))
-        col.prop(ik, '["ik_fk_switch"]', text="IK  ◂▸  FK", slider=True)
-    if limbs:
+        row = col.row(align=True)
+        name = row.row(align=True)
+        name.label(text=side + limb.get('label', inst.m.name),
+                   icon='RADIOBUT_ON' if limb['ik_ctrl'] in picked else 'RADIOBUT_OFF')
+        sw = row.row(align=True)
+        sw.scale_x = 0.55
+        op = _op(sw, "aranrig.snap", "IK", None, 'NONE', depress=not fk)
+        op.to = 'IK'
+        op.limb = limb['ik_ctrl']
+        op = _op(sw, "aranrig.snap", "FK", None, 'NONE', depress=fk)
+        op.to = 'FK'
+        op.limb = limb['ik_ctrl']
+    if picked:
         row = box.row(align=True)
-        row.scale_y = 1.3
-        _op(row, "aranrig.snap", "Snap to IK", 'snap_ik', 'CON_KINEMATIC').to = 'IK'
-        _op(row, "aranrig.snap", "Snap to FK", 'snap_fk', 'CON_ROTLIKE').to = 'FK'
+        _op(row, "aranrig.snap", "Selected to IK", 'snap_ik', 'CON_KINEMATIC').to = 'IK'
+        _op(row, "aranrig.snap", "Selected to FK", 'snap_fk', 'CON_ROTLIKE').to = 'FK'
+    _draw_groups(layout, rig, False)
     _draw_view(layout, rig)
 
 
