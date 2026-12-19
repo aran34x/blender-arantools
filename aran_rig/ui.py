@@ -8,7 +8,7 @@ Tools N-panel and by the Aran Tools window. Nothing is written during draw.
 import bpy
 from bpy.types import Menu, UIList
 
-from . import core, modules, ops, shapes, templates
+from . import arp, core, modules, ops, shapes, templates
 from . import props as P
 from .icons import icon
 
@@ -149,6 +149,19 @@ def draw_panel(layout, context):
     a = rig.aranrig
     stage = a.stage if a.stage in STAGE_ICONS else 'EDIT'
 
+    if a.shape_edit_bone:                 # a control shape is open in Edit Mode
+        box = layout.box()
+        _label(box, "Editing a Shape", 'shape', 'MESH_CIRCLE')
+        box.label(text=a.shape_edit_bone, icon='BONE_DATA')
+        hint = box.column(align=True)
+        hint.active = False
+        hint.label(text="Move, scale or redraw its points.")
+        row = box.row(align=True)
+        row.scale_y = 1.6
+        _op(row, "aranrig.shape_apply", "Apply Shape", 'rebuild', 'CHECKMARK').cancel = False
+        row.operator("aranrig.shape_apply", text="Cancel", icon='X').cancel = True
+        return
+
     head = layout.row(align=True)
     _label(head, rig.name, 'aranrig', 'ARMATURE_DATA')
     sub = head.row(align=True)
@@ -166,8 +179,12 @@ def draw_panel(layout, context):
     info.label(text=title)
     hint = info.row()
     hint.active = False
-    hint.label(text=STAGE_HINT[stage])
+    hint.label(text="Kept as Auto-Rig Pro made it." if (a.source == 'ARP' and stage == 'EDIT')
+               else STAGE_HINT[stage])
 
+    if a.source == 'ARP' and stage == 'EDIT':
+        _draw_edit_converted(layout, rig)
+        return
     if stage == 'EDIT' and rig.mode != 'EDIT':
         box = layout.box()
         box.label(text="Edit Mode was left.", icon='INFO')
@@ -187,7 +204,42 @@ def draw_panel(layout, context):
      'ANIMATE': _draw_animate, 'EXPORT': _draw_export}[stage](layout, context, rig)
 
 
+def _draw_edit_converted(layout, rig):
+    a = rig.aranrig
+    box = layout.box()
+    _label(box, "Converted from Auto-Rig Pro", 'aranrig', 'ARMATURE_DATA')
+    col = box.column(align=True)
+    col.active = False
+    col.label(text="Bones, names and mechanics are")
+    col.label(text="Auto-Rig Pro's, kept exactly.")
+    if a.convert_note:
+        chk = box.column(align=True)
+        if a.convert_note.startswith("CHANGED"):
+            chk.alert = True
+            _label(chk, a.convert_note, 'warn', 'ERROR')
+        else:
+            chk.label(text="Checked and unchanged:", icon='CHECKMARK')
+            for part in a.convert_note.split(", "):
+                chk.label(text=part, icon='BLANK1')
+    note = box.column(align=True)
+    note.active = False
+    note.label(text="Proportions can't be edited here yet:")
+    note.label(text="that would rebuild the mechanics.")
+
+
 def _draw_start(layout, context):
+    if arp.looks_like_arp(context.active_object):
+        box = layout.box()
+        _label(box, context.active_object.name, 'aranrig', 'ARMATURE_DATA')
+        hint = box.column(align=True)
+        hint.active = False
+        hint.label(text="This is an Auto-Rig Pro rig.")
+        hint.label(text="Converting keeps every bone, name,")
+        hint.label(text="constraint, driver and animation.")
+        row = box.row()
+        row.scale_y = 1.6
+        _op(row, "aranrig.convert_arp", "Convert to Aran Rig", 'rebuild', 'FILE_REFRESH')
+        layout.separator()
     col = layout.column(align=True)
     _label(col, "Aran Rig", 'aranrig', 'ARMATURE_DATA')
     hint = col.column(align=True)
@@ -363,17 +415,30 @@ def _draw_look(layout, context, rig):
     box = layout.box()
     _label(box, "Control Shape", 'shape', 'MESH_CIRCLE')
     pb = context.active_pose_bone
-    if pb is None or pb.bone.get("ar_role") != 'CTRL':
+    if pb is None or core.role_of(rig, pb.bone) != 'CTRL':
         hint = box.column()
         hint.active = False
         hint.label(text="Select one or more controls.")
         return
+    box.label(text=pb.name, icon='BONE_DATA')
+    row = box.row(align=True)
+    row.scale_y = 1.4
+    _op(row, "aranrig.shape_edit", "Edit Shape", 'shape', 'EDITMODE_HLT')
+    _op(row, "aranrig.shape_mirror", "Mirror", 'mirror', 'MOD_MIRROR')
     row = box.row(align=True)
     cur = shapes.shape_id_of(pb.custom_shape)
-    row.menu("ARANRIG_MT_shapes",
-             text=shapes.SHAPES[cur][0] if cur in shapes.SHAPES else "Shape")
+    if shapes.is_user(pb.custom_shape):
+        text = "Own Shape"
+    else:
+        text = shapes.SHAPES[cur][0] if cur in shapes.SHAPES else "Shape Library"
+    row.menu("ARANRIG_MT_shapes", text=text)
     row.operator("aranrig.shape_scale", text="", icon='REMOVE').factor = 0.8
     row.operator("aranrig.shape_scale", text="", icon='ADD').factor = 1.25
+    head = box.row()
+    head.prop(a, "show_shape_numbers", emboss=False,
+              icon='TRIA_DOWN' if a.show_shape_numbers else 'TRIA_RIGHT')
+    if not a.show_shape_numbers:
+        return
     col = box.column()
     col.use_property_split = True
     col.use_property_decorate = False
@@ -400,10 +465,11 @@ def _draw_animate(layout, context, rig):
         if ik is None or "ik_fk_switch" not in ik.keys():
             continue
         fk = float(ik["ik_fk_switch"]) >= 0.5
-        side = {'.l': "Left ", '.r': "Right "}.get(sfx, "")
+        side = limb.get('side') or {core.SFX_L: "Left ", core.SFX_R: "Right "}.get(sfx, "")
+        name = limb.get('label') or inst.m.name
         # Two fixed halves, so every row lines up: name | IK FK
         row = col.split(factor=0.5, align=True)
-        row.label(text=side + limb.get('label', inst.m.name),
+        row.label(text=side + name,
                   icon='RADIOBUT_ON' if limb['ik_ctrl'] in picked else 'RADIOBUT_OFF')
         sw = row.row(align=True)
         op = _op(sw, "aranrig.snap", "IK", None, 'NONE', depress=not fk)
@@ -425,9 +491,13 @@ def _draw_export(layout, context, rig):
     _label(box, "Export", 'stage_export', 'EXPORT')
     col = box.column(align=True)
     col.active = False
-    col.label(text="The Unreal exporter for Aran Rig")
-    col.label(text="is the next step of this system.")
-    col.label(text="Auto-Rig Pro's export can't read this rig.")
+    if rig.aranrig.source == 'ARP':
+        col.label(text="Converted rigs still export with")
+        col.label(text="Auto-Rig Pro's exporter, as before.")
+    else:
+        col.label(text="The Unreal exporter for Aran Rig")
+        col.label(text="is the next step of this system.")
+        col.label(text="Auto-Rig Pro's export can't read this rig.")
     n = sum(1 for b in rig.data.bones if b.use_deform)
     box.label(text=f"{n} deforming bones will export.", icon='BONE_DATA')
 

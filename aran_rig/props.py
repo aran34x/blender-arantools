@@ -178,6 +178,15 @@ class ARANRIG_PG_group(PropertyGroup):
 
 class ARANRIG_PG_rig(PropertyGroup):
     is_rig: BoolProperty()
+    source: StringProperty(
+        description="'ARP': taken over from Auto-Rig Pro; its bones are never regenerated")
+    convert_note: StringProperty()
+    shape_edit_bone: StringProperty()
+    shape_edit_object: PointerProperty(type=bpy.types.Object)
+    shape_edit_backup: StringProperty()
+    show_shape_numbers: BoolProperty(
+        name="Numbers", default=False,
+        description="Size, offset and rotation of the shape as numbers")
     stage: StringProperty(default='EDIT')
     view: EnumProperty(
         name="View",
@@ -214,6 +223,9 @@ def register():
     for c in classes:
         bpy.utils.register_class(c)
     bpy.types.Object.aranrig = PointerProperty(type=ARANRIG_PG_rig)
+    bpy.types.Object.aranrig_shape_rig = PointerProperty(
+        type=bpy.types.Object,
+        description="The rig this control shape is being edited for")
     from . import templates
     bpy.types.WindowManager.aranrig_template = EnumProperty(
         name="Start From", description="What the new rig starts with",
@@ -223,6 +235,8 @@ def register():
 def unregister():
     if hasattr(bpy.types.WindowManager, "aranrig_template"):
         del bpy.types.WindowManager.aranrig_template
+    if hasattr(bpy.types.Object, "aranrig_shape_rig"):
+        del bpy.types.Object.aranrig_shape_rig
     if hasattr(bpy.types.Object, "aranrig"):
         del bpy.types.Object.aranrig
     for c in reversed(classes):

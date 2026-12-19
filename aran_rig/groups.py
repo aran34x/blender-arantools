@@ -41,7 +41,7 @@ def group_of(rig, bone, mods, classes):
     a = rig.aranrig
     names = group_names(a)
     m = mods.get(bone.get("ar_mod", ""))
-    sub = bone.get("ar_sub", "main")
+    sub = _sub(rig, bone)
     if m is not None and m.group and m.group in names:
         return m.group
     if sub == 'tweak' and _by_key(a, "Tweaks"):
@@ -53,6 +53,13 @@ def group_of(rig, bone, mods, classes):
     if want:
         return want
     return names[0] if names else ""
+
+
+def _sub(rig, bone):
+    if rig.aranrig.source == 'ARP' and "ar_sub" not in bone.keys():
+        from . import arp
+        return arp.sub_of(rig, bone)
+    return bone.get("ar_sub", "main")
 
 
 def _coll(arm, name):
@@ -83,19 +90,25 @@ def apply(rig):
     gcolls = {g.name: _coll(arm, GROUP_PREFIX + g.name) for g in a.groups}
     ours = set(system) | {GROUP_PREFIX + n for n in gcolls}
 
+    converted = a.source == 'ARP'
+    if converted:
+        from . import arp
     for bone in arm.bones:
-        role = bone.get("ar_role", "")
-        sfx = bone.get("ar_sfx", bone.name[-2:])
+        role = core.role_of(rig, bone)
+        if converted and "ar_sfx" not in bone.keys():
+            sfx = arp.side_of(bone.name)
+        else:
+            sfx = bone.get("ar_sfx", core.split_sfx(bone.name)[1])
         target, rgb, lock = None, None, False
-        if bone.name in guides:
+        if bone.name in guides or role == 'GUIDE':
             target = system[GUIDES_COLL]
-            rgb = core.side_color(a, bone.name[-2:])
+            rgb = None if converted else core.side_color(a, core.split_sfx(bone.name)[1])
         elif role == 'CTRL':
             gname = group_of(rig, bone, mods, modules.TYPES)
             target = gcolls.get(gname)
             g = gprops.get(gname)
             rgb = tuple(g.color) if (g is not None and g.use_color) else core.side_color(a, sfx)
-            if bone.get("ar_sub", "main") != 'main':
+            if _sub(rig, bone) != 'main':
                 rgb = _lighten(rgb)
             lock = bool(g.locked) if g is not None else False
         elif role == 'MCH':
@@ -118,6 +131,8 @@ def apply(rig):
     for c in list(arm.collections_all):
         if c.name.startswith(GROUP_PREFIX) and c.name not in ours:
             arm.collections.remove(c)
+        elif converted and c.name not in ours:
+            c.is_visible = False          # Auto-Rig Pro's own: kept, only hidden
     apply_visibility(rig)
 
 

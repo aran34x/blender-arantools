@@ -10,7 +10,7 @@ artist added) is captured before and put back after.
 
 Bones made by the system carry these custom properties on the Bone:
     ar_mod   uid of their module          ar_role  CTRL | MCH | DEF
-    ar_sub   main | tweak | finger        ar_sfx   .l | .r | .x
+    ar_sub   main | tweak | finger        ar_sfx   _l | _r | '' (centre)
 Guides are listed by name in their module (module.guides in guide_names()).
 Constraints made by the system are named "AR ...": anything else on a
 generated bone is the artist's and is kept.
@@ -50,7 +50,31 @@ def is_rig(ob):
 
 def rig_of(context):
     ob = getattr(context, "active_object", None)
-    return ob if is_rig(ob) else None
+    if is_rig(ob):
+        return ob
+    # A control shape being edited (shapes.begin_edit): the panel stays on its rig.
+    owner = getattr(ob, "aranrig_shape_rig", None) if ob is not None else None
+    return owner if is_rig(owner) else None
+
+
+def role_of(rig, bone):
+    """CTRL | MCH | DEF | GUIDE | '' for a bone. Generated bones carry a tag;
+    on a rig converted from Auto-Rig Pro the name decides (arp.role_of)."""
+    role = bone.get("ar_role", "")
+    if role:
+        return role
+    if rig.aranrig.source == 'ARP':
+        from . import arp
+        return arp.role_of(rig, bone)
+    return ''
+
+
+def other_side(rig, name):
+    """Name of the same bone on the other side, or ''."""
+    if rig.aranrig.source == 'ARP':
+        from . import arp
+        return arp.flip_name(name)
+    return flip_name(name)
 
 
 def module_by_uid(a, uid):
@@ -78,8 +102,28 @@ def instance(rig, m):
     return cls(rig, m) if cls else None
 
 
+# Side suffixes of new rigs: Unreal style, nothing for the centre.
+SFX_C, SFX_L, SFX_R = '', '_l', '_r'
+
+
 def sfx_list(side):
-    return {'C': ['.x'], 'L': ['.l'], 'R': ['.r'], 'LR': ['.l', '.r']}[side]
+    return {'C': [SFX_C], 'L': [SFX_L], 'R': [SFX_R], 'LR': [SFX_L, SFX_R]}[side]
+
+
+def split_sfx(name):
+    """(name without side, side suffix) of a bone or guide name."""
+    for s in (SFX_L, SFX_R):
+        if name.endswith(s):
+            return name[:-len(s)], s
+    return name, SFX_C
+
+
+def flip_name(name):
+    """The same bone on the other side, or '' for a centre bone."""
+    body, s = split_sfx(name)
+    if s == SFX_C:
+        return ''
+    return body + (SFX_R if s == SFX_L else SFX_L)
 
 
 def depths(a):
@@ -235,7 +279,7 @@ def _guides_collection(arm):
 
 
 def side_color(a, sfx):
-    return tuple({'.l': a.color_l, '.r': a.color_r}.get(sfx, a.color_c))
+    return tuple({SFX_L: a.color_l, SFX_R: a.color_r}.get(sfx, a.color_c))
 
 
 def _paint(bone, rgb):
@@ -282,7 +326,7 @@ def sync_guides(rig, m, origin=None, direction=None, reposition=False):
             for c in list(b.collections):
                 c.unassign(b)
             coll.assign(b)
-            sfx = s['name'][-2:]
+            sfx = split_sfx(s['name'])[1]
             _paint(b, side_color(a, sfx))
     for s in specs:                       # parents once every guide exists
         b = eb.get(s['name'])
@@ -653,6 +697,8 @@ def rebuild(rig, force=False):
     a = rig.aranrig
     arm = rig.data
     built, failed = [], []
+    if a.source == 'ARP':                 # converted: nothing is ever regenerated
+        return built, failed
     with P.busy():
         sort_modules(a)
         if rig.mode == 'EDIT':            # flush the edit bones, so arm.bones is current
@@ -770,6 +816,10 @@ def set_stage(rig, stage):
     from . import groups
     a = rig.aranrig
     built, failed = [], []
+    if a.source == 'ARP' and stage == 'EDIT':     # nothing to edit: the panel explains
+        with P.busy():
+            a.stage = 'EDIT'
+        return built, failed
     if stage == 'EDIT':
         if rig.mode != 'EDIT':
             a.prev_mode = rig.mode if rig.mode in {'OBJECT', 'POSE'} else 'POSE'

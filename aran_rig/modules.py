@@ -8,9 +8,9 @@ Every kind is one class with the same pieces:
     attach(guide)         the bone another part hangs from when it is parented to that guide
     draw_options / draw_animate    its rows in the panel
 
-Body parts keep Auto-Rig Pro's bone names (c_hand_ik.l, c_spine_01.x,
-forearm_stretch.l ...) so existing actions, weights and the other Aran Tools
-keep working. Custom parts are named after the module.
+Body parts use Auto-Rig Pro's base names with Unreal style sides
+(c_hand_ik_l, c_spine_01, forearm_stretch_l: _l / _r, nothing for the centre).
+Rigs converted from Auto-Rig Pro keep their own names (arp.py). Custom parts are named after the module.
 
 Deform bones only ever hang from deform bones and follow their controls
 through Copy Transforms constraints: the deform bones alone are the clean
@@ -27,7 +27,7 @@ Z = Vector((0.0, 0.0, 1.0))
 
 def _mx(v, sfx):
     v = Vector(v)
-    if sfx == '.r':
+    if sfx == core.SFX_R:
         v.x = -v.x
     return v
 
@@ -212,9 +212,9 @@ class Module:
     # parenting
     def attach(self, guide_name):
         """The bone of this part that a child parented to guide_name hangs from."""
-        if not guide_name or len(guide_name) < 3:
+        if not guide_name:
             return ''
-        sfx, body = guide_name[-2:], guide_name[:-2]
+        body, sfx = core.split_sfx(guide_name)
         tag = self.m.tag
         if tag and body.endswith(tag):
             body = body[:-len(tag)]
@@ -225,7 +225,8 @@ class Module:
 
     def child_slot(self, sfx):
         """Guide a child attaches to when it names none (or one that is gone)."""
-        mine = [g for g in self.stored_guides() if g.endswith(sfx)] or self.stored_guides()
+        mine = [g for g in self.stored_guides() if core.split_sfx(g)[1] == sfx] \
+            or self.stored_guides()
         return mine[-1] if mine else ''
 
     def parent_bone(self, sfx):
@@ -238,11 +239,12 @@ class Module:
         if pinst is None:
             return ROOT_ATTACH
         slot = self.m.parent_slot
-        if slot and sfx in ('.l', '.r') and pm.side == 'LR' and slot[-2:] in ('.l', '.r'):
-            slot = slot[:-2] + sfx
+        sbody, ssfx = core.split_sfx(slot)
+        if slot and sfx != core.SFX_C and pm.side == 'LR' and ssfx != core.SFX_C:
+            slot = sbody + sfx
         guides = pinst.stored_guides()
         if guides and slot not in guides:
-            slot = pinst.child_slot(sfx if pm.side == 'LR' else slot[-2:] if slot else sfx)
+            slot = pinst.child_slot(sfx if pm.side == 'LR' else core.split_sfx(slot)[1] if slot else sfx)
         return pinst.attach(slot) if slot else pinst.root_attach(sfx)
 
     def root_attach(self, sfx):
@@ -309,7 +311,7 @@ class Spine(Module):
 
     def guide_specs(self, G):
         H = G.size
-        root = self.gn("root", ".x")
+        root = self.gn("root", core.SFX_C)
         specs = [_spec(root, (0, 0, .53 * H), (0, 0, .60 * H))]
         old = [g for g in self.stored_guides() if g.startswith("spine_")]
         pts = G.chain_points(old)
@@ -320,7 +322,7 @@ class Spine(Module):
             pts = resample([Vector((0, 0, .60 * H)), Vector((0, 0, .84 * H))], self.m.count)
         prev = root
         for i, base in enumerate(self._names()):
-            name = self.gn(base, ".x")
+            name = self.gn(base, core.SFX_C)
             specs.append(_spec(name, pts[i], pts[i + 1], parent=prev, force=force))
             prev = name
         return specs
@@ -368,10 +370,10 @@ class NeckHead(Module):
             pts = resample([Vector((0, 0, .84 * H)), Vector((0, 0, .89 * H))], self.m.count)
         specs, prev = [], None
         for i, base in enumerate(self._necks()):
-            name = self.gn(base, ".x")
+            name = self.gn(base, core.SFX_C)
             specs.append(_spec(name, pts[i], pts[i + 1], parent=prev, force=force))
             prev = name
-        head = self.gn("head", ".x")
+        head = self.gn("head", core.SFX_C)
         cur = G.get(head)
         if cur is not None and force:
             d = cur.tail - cur.head
@@ -437,7 +439,7 @@ class Arm(Module):
             if lat.length < 1e-6:
                 lat = Vector((0, -1, 0))
             lat.normalize()
-            if sfx == '.r':
+            if sfx == core.SFX_R:
                 lat = -lat
             spread = (0.0, 0.36, 0.12, -0.12, -0.36)
             for f in range(self.m.fingers):
@@ -616,7 +618,7 @@ class Tail(Module):
                            self.m.count)
         specs, prev = [], None
         for i, base in enumerate(self._names()):
-            name = self.gn(base, ".x")
+            name = self.gn(base, core.SFX_C)
             specs.append(_spec(name, pts[i], pts[i + 1], parent=prev, force=force))
             prev = name
         return specs
@@ -671,9 +673,9 @@ class Custom(Module):
         return [(a, b) for a, b in zip(self.all_names(old), self.all_names(new)) if a != b]
 
     def attach(self, guide_name):
-        if not guide_name or len(guide_name) < 3:
+        if not guide_name:
             return ''
-        sfx, body = guide_name[-2:], guide_name[:-2]
+        body, sfx = core.split_sfx(guide_name)
         if body.endswith('_ref'):
             body = body[:-4]
         return f"{body}{sfx}" if self.has_def else f"c_{body}{sfx}"
@@ -690,8 +692,8 @@ class Custom(Module):
         pts = [o + d * (step * i) for i in range(count + 1)]
         if self.m.side == 'LR' and G.origin is None:
             pts = [p + Vector((H * 0.12, 0, 0)) for p in pts]
-        if sfx == '.r' and self.m.side == 'LR':
-            pts = [_mx(p, '.r') for p in pts]
+        if sfx == core.SFX_R and self.m.side == 'LR':
+            pts = [_mx(p, core.SFX_R) for p in pts]
         return pts
 
     def guide_specs(self, G):

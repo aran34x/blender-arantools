@@ -5,7 +5,7 @@ from bpy.props import BoolProperty, EnumProperty, FloatProperty, StringProperty
 from bpy.types import Operator
 from mathutils import Vector
 
-from . import core, groups, modules, shapes, templates
+from . import arp, core, groups, modules, shapes, templates
 from . import props as P
 
 
@@ -68,14 +68,15 @@ def remove_module(rig, m):
         a.active_module = min(a.active_module, len(a.modules) - 1)
 
 
-def mirror_guides(rig, m, src='.l'):
+def mirror_guides(rig, m, src=core.SFX_L):
     """Copy one side's guides onto the other (Edit Mode)."""
     eb = rig.data.edit_bones
-    dst = '.r' if src == '.l' else '.l'
+    dst = core.SFX_R if src == core.SFX_L else core.SFX_L
     for n in m.guides_store.split("\n"):
-        if not n.endswith(src):
+        body, sfx = core.split_sfx(n)
+        if sfx != src:
             continue
-        s, d = eb.get(n), eb.get(n[:-2] + dst)
+        s, d = eb.get(n), eb.get(body + dst)
         if s is None or d is None:
             continue
         d.head = (-s.head.x, s.head.y, s.head.z)
@@ -116,18 +117,19 @@ def new_rig(context, template='HUMAN', height=0.0, name="Rig"):
         slot = part.pop('slot', '')
         pname = part.pop('name', "")
         if slot == 'LAST':
-            slot = core.instance(rig, parent).child_slot('.x')
+            slot = core.instance(rig, parent).child_slot(core.SFX_C)
         m = add_module(rig, type_id, name=pname, parent_uid=parent.uid, parent_slot=slot,
                        **part)
         keys[key] = m.uid
     eb = arm.edit_bones
     for gname, (head, tail) in tpl['guides'].items():
-        sides = [gname] if gname.endswith('.x') else [gname, gname[:-2] + '.r']
+        body, sfx = core.split_sfx(gname)
+        sides = [gname] if sfx == core.SFX_C else [gname, body + core.SFX_R]
         for n in sides:
             b = eb.get(n)
             if b is None:
                 continue
-            sign = -1.0 if n.endswith('.r') else 1.0
+            sign = -1.0 if n != gname else 1.0
             b.head = (head[0] * height * sign, head[1] * height, head[2] * height)
             b.tail = (tail[0] * height * sign, tail[1] * height, tail[2] * height)
             b.roll = 0.0
@@ -248,19 +250,20 @@ class ARANRIG_OT_module_add(_RigOp, Operator):
             if owner is not None:
                 parent, slot = owner, act.name
                 origin, direction = act.tail.copy(), (act.tail - act.head)
-                if act.name.endswith('.l'):
+                abody, asfx = core.split_sfx(act.name)
+                if asfx == core.SFX_L:
                     side = 'LR' if owner.side == 'LR' else 'L'
-                elif act.name.endswith('.r'):
+                elif asfx == core.SFX_R:
                     side = 'LR' if owner.side == 'LR' else 'R'
                     if side == 'LR':            # lay out from the left side
-                        left = rig.data.edit_bones.get(act.name[:-2] + '.l')
+                        left = rig.data.edit_bones.get(abody + core.SFX_L)
                         if left is not None:
                             slot = left.name
                             origin, direction = left.tail.copy(), (left.tail - left.head)
         elif spine is not None and self.type != 'spine':
             inst = core.instance(rig, spine)
             parent = spine
-            slot = inst.gn("root", ".x") if self.type in {'leg', 'tail'} else inst.child_slot('.x')
+            slot = inst.gn("root", core.SFX_C) if self.type in {'leg', 'tail'} else inst.child_slot(core.SFX_C)
         m = add_module(rig, self.type, side=side,
                        parent_uid=parent.uid if parent else "", parent_slot=slot,
                        origin=origin, direction=direction)
@@ -343,7 +346,7 @@ class ARANRIG_OT_module_mirror(_RigOp, Operator):
         if rig.mode != 'EDIT':
             core.set_stage(rig, 'EDIT')
         m = a.modules[a.active_module]
-        src = '.r' if m.side == 'R' else '.l'
+        src = core.SFX_R if m.side == 'R' else core.SFX_L
         with P.busy():
             if m.side != 'LR':
                 m.side = 'LR'
@@ -543,8 +546,90 @@ class ARANRIG_OT_shape_scale(_RigOp, Operator):
         return {'FINISHED'}
 
 
+class ARANRIG_OT_shape_edit(_RigOp, Operator):
+    """Edit the shape of the active control by hand: it opens in Edit Mode, right where it is drawn. The control gets its own copy, so other controls keep theirs"""
+    bl_idname = "aranrig.shape_edit"
+    bl_label = "Edit Shape"
+
+    @classmethod
+    def poll(cls, context):
+        rig = core.rig_of(context)
+        return rig is not None and context.mode == 'POSE' and \
+            context.active_pose_bone is not None and not rig.aranrig.shape_edit_bone
+
+    def execute(self, context):
+        rig = core.rig_of(context)
+        shapes.begin_edit(context, rig, context.active_pose_bone)
+        return {'FINISHED'}
+
+
+class ARANRIG_OT_shape_apply(_RigOp, Operator):
+    """Finish editing the shape and go back to the rig"""
+    bl_idname = "aranrig.shape_apply"
+    bl_label = "Apply Shape"
+
+    cancel: BoolProperty(default=False, options={'SKIP_SAVE'})
+
+    @classmethod
+    def description(cls, context, properties):
+        return "Throw the changes away and go back to the rig" if properties.cancel \
+            else "Finish editing the shape and go back to the rig"
+
+    @classmethod
+    def poll(cls, context):
+        rig = core.rig_of(context)
+        return rig is not None and bool(rig.aranrig.shape_edit_bone)
+
+    def execute(self, context):
+        shapes.end_edit(context, core.rig_of(context), apply=not self.cancel)
+        return {'FINISHED'}
+
+
+class ARANRIG_OT_shape_mirror(_RigOp, Operator):
+    """Copy the shapes of the selected controls onto the same controls of the other side"""
+    bl_idname = "aranrig.shape_mirror"
+    bl_label = "Mirror Shapes"
+
+    @classmethod
+    def poll(cls, context):
+        return core.rig_of(context) is not None and context.mode == 'POSE'
+
+    def execute(self, context):
+        rig = core.rig_of(context)
+        n = shapes.mirror(rig, context.selected_pose_bones or [],
+                          lambda name: core.other_side(rig, name))
+        if not n:
+            self.report({'WARNING'}, "Select left or right controls")
+            return {'CANCELLED'}
+        self.report({'INFO'}, f"Mirrored {n} shape" + ("s" if n != 1 else ""))
+        return {'FINISHED'}
+
+
+class ARANRIG_OT_convert_arp(Operator):
+    """Take over this Auto-Rig Pro rig. Bones, names, constraints, drivers and animation stay exactly as they are; this is checked and reported"""
+    bl_idname = "aranrig.convert_arp"
+    bl_label = "Convert from Auto-Rig Pro"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        return arp.looks_like_arp(context.active_object)
+
+    def execute(self, context):
+        rig = context.active_object
+        same, before, _after = arp.convert(context, rig)
+        if not same:
+            self.report({'ERROR'}, "Converted, but something changed: "
+                        + rig.aranrig.convert_note + ". Undo (Ctrl Z) and report this")
+            return {'FINISHED'}
+        self.report({'INFO'}, "Converted. Checked and unchanged: " + rig.aranrig.convert_note)
+        return {'FINISHED'}
+
+
 def all_limbs(rig):
     """[(module instance, sfx, limb dict)] for every IK / FK limb of the rig."""
+    if rig.aranrig.source == 'ARP':
+        return [(None, '', limb) for limb in arp.limbs(rig)]
     out = []
     for m in rig.aranrig.modules:
         if not m.enabled:
@@ -567,6 +652,9 @@ def limbs_of_selection(context, rig):
     act = rig.data.bones.active
     if act is not None and act not in bones:
         bones.append(act)
+    if a.source == 'ARP':
+        names = {b.name for b in bones}
+        return [x for x in all_limbs(rig) if x[2]['controls'] & names]
     for bone in bones:
         uid, sfx = bone.get("ar_mod", ""), bone.get("ar_sfx", "")
         if not uid or (uid, sfx) in seen:
@@ -606,7 +694,10 @@ class ARANRIG_OT_snap(_RigOp, Operator):
             self.report({'WARNING'}, "Select a control of an arm, a leg or an IK chain")
             return {'CANCELLED'}
         for _inst, _sfx, limb in limbs:
-            modules.snap_limb(rig, limb, self.to, key=key)
+            if limb.get('arp'):
+                arp.snap(rig, limb, self.to, key=key)
+            else:
+                modules.snap_limb(rig, limb, self.to, key=key)
         return {'FINISHED'}
 
 
@@ -649,6 +740,8 @@ classes = (
     ARANRIG_OT_module_mirror, ARANRIG_OT_pick_parent,
     ARANRIG_OT_group_add, ARANRIG_OT_group_remove, ARANRIG_OT_group_move,
     ARANRIG_OT_group_assign, ARANRIG_OT_shape_set, ARANRIG_OT_shape_scale,
+    ARANRIG_OT_shape_edit, ARANRIG_OT_shape_apply, ARANRIG_OT_shape_mirror,
+    ARANRIG_OT_convert_arp,
     ARANRIG_OT_snap, ARANRIG_OT_bind,
 )
 
