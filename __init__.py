@@ -55,6 +55,7 @@ from . import texture_paint
 from . import volume_paint
 from . import skin_simulator
 from . import tools_window
+from . import aran_rig
 import importlib as _importlib
 from . import feather_cards
 _importlib.reload(feather_cards)
@@ -130,6 +131,7 @@ _TOOL_REGISTRY = [
     ('rescale_scene',  'Rescale Scene',          'Rescale everything in the scene by a factor: object positions and the mesh/data inside each object are scaled, while every object keeps its own Scale value. Location animation, light power and viewport framing follow along; modifiers are left as they are. Objects can be marked to skip the rescale', 'SCENE', 'FULLSCREEN_ENTER', '_draw_t_rescale_scene', True),
     ('edge_lining', 'Edge Lining', 'Create surface bands along marked edges and optionally place fasteners along them', 'MODELING', 'MOD_SOLIDIFY', '_draw_t_edge_lining', False),
     ('brick_damage',   'Brick Damage',           'Damage brick and stone walls with one appliable Geometry Nodes modifier. Every mesh island is a brick: random rotation/scale/offset, noise-width bevel and a global noise warp, then OCD 2.5.0\'s exact breakage as the cut', 'MODELING', 'MOD_EXPLODE', '_draw_t_brick_damage', False),
+    ('aran_rig',       'Aran Rig',              'The in-house rigging system. Build a rig from parts (spine, arms, legs, custom bones and chains), place their guides in Edit, and the control rig is regenerated whenever something changes: animation, weights, shapes and your own constraints are kept. Groups replace bone collections and colours', 'ARANRIG', 'OUTLINER_OB_ARMATURE', '_draw_t_aran_rig', True),
     ('select_deform',  'Select Deform Bones',   'Select all bones with the Deform flag enabled',                                    'RIGGING',      'BONE_DATA',          '_draw_t_select_deform',  True),
     ('snap_bones',     'Snap Bones to Empties',  'In Armature Edit Mode, snap the selected bones\' joints to the closest visible empty in the scene', 'RIGGING', 'EMPTY_ARROWS',   '_draw_t_snap_bones',     False),
     ('auto_weights',   'Auto Weights (Selected)','Bind the selected mesh(es) to the armature with Blender\'s Automatic Weights, restricted to the selected bones and/or the selected mesh parts via checkboxes', 'RIGGING', 'MOD_VERTEX_WEIGHT', '_draw_t_auto_weights', False),
@@ -200,6 +202,7 @@ class ARANTOOLS_OT_clear_search(bpy.types.Operator):
 
 _SECTIONS = [
     ('MODELING',  'Modeling',      'EDITMODE_HLT',       'COLORSET_10_VEC', 11),
+    ('ARANRIG',   'Aran Rig',      'OUTLINER_OB_ARMATURE', 'COLORSET_06_VEC', 17),
     ('RIGGING',   'Rig & Weights', 'ARMATURE_DATA',      'COLORSET_11_VEC', 0),
     ('HAIRCARDS', 'Feathers',      'STRANDS',            'COLORSET_01_VEC', 9),
     ('ANIMATION', 'Animation',     'ANIM',               'COLORSET_05_VEC', 6),
@@ -221,6 +224,7 @@ _TOOL_BY_ID = {t[0]: t for t in _TOOL_REGISTRY}
 # own, fewer sections (_SECTIONS); the N-panel keeps the tabs it always had.
 _NPANEL_TABS = [
     ('MODELING',     'Modeling',             'EDITMODE_HLT',       'COLORSET_10_VEC', 11),
+    ('ARANRIG',      'Aran Rig',             'OUTLINER_OB_ARMATURE', 'COLORSET_06_VEC', 16),
     ('RIGGING',      'Rigging',              'ARMATURE_DATA',      'COLORSET_11_VEC', 0),
     ('WEIGHT',       'Weight Tools',         'MOD_VERTEX_WEIGHT',  'COLORSET_02_VEC', 1),
     ('HAIRCARDS',    'Haircards & Feathers', 'STRANDS',            'COLORSET_01_VEC', 9),
@@ -245,6 +249,7 @@ _NPANEL_TOOLS = {
     'ARANENGINE': ['engine_level', 'engine_object', 'engine_send_list', 'engine_collection'],
     'SCENE': ['rescale_scene'],
     'MODELING': ['edge_lining', 'brick_damage'],
+    'ARANRIG': ['aran_rig'],
     'RIGGING': ['select_deform', 'snap_bones', 'auto_weights', 'feather_rigger', 'join_bind', 'weight_pointer', 'island_flatten'],
     'WEIGHT': ['auto_weights', 'smart_transfer', 'sync_vgroups', 'unify_island', 'island_copy', 'contact_flood', 'island_rigid'],
     'ORGANIZATION': ['batch_rig', 'coll_baker', 'mod_sync', 'match_bounds'],
@@ -1511,6 +1516,9 @@ class _ToolDraws:
                      text="Build Multires from High Poly", icon='MOD_MULTIRES')
         layout.label(text="Then bake with method 'From Multires'.", icon='INFO')
 
+    def _draw_t_aran_rig(self, layout, context):
+        aran_rig.ui.draw_panel(layout, context)
+
     def _draw_t_tree(self, layout, context):
         tree_object.draw_tree_panel(layout, context)
 
@@ -2574,6 +2582,7 @@ def register():
     feather_rig.register()
     feather_normals.register()
     feather_body_uv.register()
+    aran_rig.register()
 
     bpy.types.Scene.arantools_active_tab = bpy.props.EnumProperty(
         items=[(sid, "", label, icon, num)
@@ -2639,6 +2648,7 @@ def unregister():
         except Exception:
             pass
     for _mod in (
+        aran_rig,
         scene_rescale,
         skin_simulator,
         volume_paint,

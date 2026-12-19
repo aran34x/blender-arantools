@@ -1,0 +1,644 @@
+"""Aran Rig: operators."""
+
+import bpy
+from bpy.props import BoolProperty, EnumProperty, FloatProperty, StringProperty
+from bpy.types import Operator
+from mathutils import Vector
+
+from . import core, groups, modules, shapes, templates
+from . import props as P
+
+
+# ── blueprint editing (used by the operators and by tests) ─────────────────
+
+def add_module(rig, type_id, name="", side=None, parent_uid="", parent_slot="",
+               origin=None, direction=None, **options):
+    """Add a part to the blueprint and make its guides (rig in Edit Mode)."""
+    a = rig.aranrig
+    cls = modules.TYPES[type_id]
+    with P.busy():
+        m = a.modules.add()
+        m.uid = core.new_uid(a)
+        m.type = type_id
+        m.side = side or cls.default_side
+        base = name or (cls.default_name if cls.custom else cls.label)
+        if cls.custom:
+            base = core.clean_name(base)
+        m.name = core.unique_module_name(a, base, skip=m)
+        m.built_name = m.name
+        if not cls.custom:
+            same = [x for x in a.modules if x.type == type_id and x != m]
+            if same:
+                used = {x.tag for x in same}
+                i = 1
+                while f"_dupli_{i:03d}" in used:
+                    i += 1
+                m.tag = f"_dupli_{i:03d}"
+        m.parent_uid = parent_uid
+        m.parent_slot = parent_slot
+        for k, v in options.items():
+            setattr(m, k, v)
+        uid = m.uid
+        core.sort_modules(a)
+        m = core.module_by_uid(a, uid)
+        if rig.mode == 'EDIT':
+            core.sync_guides(rig, m, origin=origin, direction=direction)
+        a.active_module = core.module_index(a, uid)
+    return core.module_by_uid(a, uid)
+
+
+def remove_module(rig, m):
+    """Remove a part: its guides go now, its bones at the next rebuild. Its
+    children move to its parent."""
+    a = rig.aranrig
+    uid = m.uid
+    with P.busy():
+        for c in core.children_of(a, uid):
+            c.parent_uid = m.parent_uid
+            c.parent_slot = m.parent_slot
+        names = [n for n in m.guides_store.split("\n") if n]
+        if rig.mode == 'EDIT':
+            eb = rig.data.edit_bones
+            for n in names:
+                b = eb.get(n)
+                if b is not None:
+                    eb.remove(b)
+        a.modules.remove(core.module_index(a, uid))
+        core.sort_modules(a)
+        a.active_module = min(a.active_module, len(a.modules) - 1)
+
+
+def mirror_guides(rig, m, src='.l'):
+    """Copy one side's guides onto the other (Edit Mode)."""
+    eb = rig.data.edit_bones
+    dst = '.r' if src == '.l' else '.l'
+    for n in m.guides_store.split("\n"):
+        if not n.endswith(src):
+            continue
+        s, d = eb.get(n), eb.get(n[:-2] + dst)
+        if s is None or d is None:
+            continue
+        d.head = (-s.head.x, s.head.y, s.head.z)
+        d.tail = (-s.tail.x, s.tail.y, s.tail.z)
+        d.roll = -s.roll
+
+
+def new_rig(context, template='HUMAN', height=0.0, name="Rig"):
+    """Create an armature with a blueprint from a template. Ends in Edit."""
+    tpl = templates.TEMPLATES[template]
+    if height <= 0.0:
+        height = 1.8
+        tops = [max((ob.matrix_world @ Vector(c)).z for c in ob.bound_box)
+                for ob in context.selected_objects if ob.type == 'MESH']
+        if tops and max(tops) > 1e-4:
+            height = max(tops)
+    if context.active_object is not None and context.active_object.mode != 'OBJECT':
+        bpy.ops.object.mode_set(mode='OBJECT')
+    arm = bpy.data.armatures.new(name)
+    rig = bpy.data.objects.new(name, arm)
+    context.collection.objects.link(rig)
+    for ob in context.selected_objects:
+        ob.select_set(False)
+    a = rig.aranrig
+    with P.busy():
+        a.is_rig = True
+        a.size = height
+    groups.ensure_defaults(a)
+    arm.display_type = 'OCTAHEDRAL'
+    core.set_mode(rig, 'EDIT')
+    root = add_module(rig, 'root', name="Root")
+    keys = {'root': root.uid}
+    for part in tpl['parts']:
+        part = dict(part)
+        key = part.pop('key')
+        type_id = part.pop('type')
+        parent = core.module_by_uid(a, keys.get(part.pop('parent', 'root'), root.uid))
+        slot = part.pop('slot', '')
+        pname = part.pop('name', "")
+        if slot == 'LAST':
+            slot = core.instance(rig, parent).child_slot('.x')
+        m = add_module(rig, type_id, name=pname, parent_uid=parent.uid, parent_slot=slot,
+                       **part)
+        keys[key] = m.uid
+    eb = arm.edit_bones
+    for gname, (head, tail) in tpl['guides'].items():
+        sides = [gname] if gname.endswith('.x') else [gname, gname[:-2] + '.r']
+        for n in sides:
+            b = eb.get(n)
+            if b is None:
+                continue
+            sign = -1.0 if n.endswith('.r') else 1.0
+            b.head = (head[0] * height * sign, head[1] * height, head[2] * height)
+            b.tail = (tail[0] * height * sign, tail[1] * height, tail[2] * height)
+            b.roll = 0.0
+    with P.busy():
+        a.active_module = 0
+    core.rebuild(rig)                 # so the rig exists from the start
+    core.set_stage(rig, 'EDIT')
+    return rig
+
+
+# ── operators ──────────────────────────────────────────────────────────────
+
+class _RigOp:
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        return core.rig_of(context) is not None
+
+
+def _report(op, built, failed):
+    if failed:
+        op.report({'WARNING'}, "Could not build: " + ", ".join(failed)
+                  + ". See the part list for the reason")
+    elif built:
+        op.report({'INFO'}, f"Rebuilt {len(built)} part" + ("s" if len(built) != 1 else "")
+                  + ": " + ", ".join(built[:6]) + ("…" if len(built) > 6 else ""))
+
+
+class ARANRIG_OT_new(Operator):
+    """Create a new rig from a template and open it in Edit, ready to place its guides. Select the character's meshes first to size the rig to them"""
+    bl_idname = "aranrig.new"
+    bl_label = "New Rig"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    template: EnumProperty(name="Template", items=templates.TEMPLATE_ITEMS, default='HUMAN')
+    height: FloatProperty(
+        name="Height", default=0.0, min=0.0, soft_max=20.0, unit='LENGTH',
+        description="Height of the character. 0 = the height of the selected meshes, or 1.8 m")
+
+    def execute(self, context):
+        new_rig(context, self.template, self.height)
+        return {'FINISHED'}
+
+
+class ARANRIG_OT_stage(_RigOp, Operator):
+    """Switch stage"""
+    bl_idname = "aranrig.stage"
+    bl_label = "Stage"
+
+    stage: EnumProperty(items=P.STAGES)
+
+    @classmethod
+    def description(cls, context, properties):
+        return {k: d for k, _l, d in P.STAGES}.get(properties.stage, "")
+
+    def execute(self, context):
+        rig = core.rig_of(context)
+        built, failed = core.set_stage(rig, self.stage)
+        _report(self, built, failed)
+        return {'FINISHED'}
+
+
+class ARANRIG_OT_rebuild(_RigOp, Operator):
+    """Rebuild the rig from its guides and settings. Normally this happens by itself when you leave Edit"""
+    bl_idname = "aranrig.rebuild"
+    bl_label = "Rebuild"
+
+    everything: BoolProperty(
+        name="Everything", default=False,
+        description="Rebuild every part, changed or not")
+
+    def execute(self, context):
+        rig = core.rig_of(context)
+        a = rig.aranrig
+        was_edit = a.stage == 'EDIT'
+        built, failed = core.rebuild(rig, force=self.everything)
+        if was_edit:
+            core.set_stage(rig, 'EDIT')
+        else:
+            core.set_mode(rig, core.MODE_OF_STAGE.get(a.stage, 'POSE'))
+        _report(self, built, failed)
+        if not built and not failed:
+            self.report({'INFO'}, "Nothing changed")
+        return {'FINISHED'}
+
+
+def _type_items(self, context):
+    return [(k, c.label, c.description) for k, c in modules.TYPES.items() if k != 'root']
+
+
+class ARANRIG_OT_module_add(_RigOp, Operator):
+    """Add a part to the rig. With a guide selected, a custom part starts at its tip and is attached to it"""
+    bl_idname = "aranrig.module_add"
+    bl_label = "Add Part"
+
+    type: EnumProperty(name="Kind", items=_type_items)
+
+    @classmethod
+    def description(cls, context, properties):
+        c = modules.TYPES.get(properties.type)
+        return c.description if c else cls.__doc__
+
+    def execute(self, context):
+        rig = core.rig_of(context)
+        a = rig.aranrig
+        if rig.mode != 'EDIT':
+            core.set_stage(rig, 'EDIT')
+        cls = modules.TYPES[self.type]
+        root = next((m for m in a.modules if m.type == 'root'), None)
+        spine = next((m for m in a.modules if m.type == 'spine'), None)
+        parent, slot, origin, direction = root, "", None, None
+        side = cls.default_side
+        act = rig.data.edit_bones.active
+        owner = core.module_by_uid(a, core.guide_owner_map(rig).get(act.name, "")) \
+            if act is not None else None
+        if cls.custom:
+            if owner is not None:
+                parent, slot = owner, act.name
+                origin, direction = act.tail.copy(), (act.tail - act.head)
+                if act.name.endswith('.l'):
+                    side = 'LR' if owner.side == 'LR' else 'L'
+                elif act.name.endswith('.r'):
+                    side = 'LR' if owner.side == 'LR' else 'R'
+                    if side == 'LR':            # lay out from the left side
+                        left = rig.data.edit_bones.get(act.name[:-2] + '.l')
+                        if left is not None:
+                            slot = left.name
+                            origin, direction = left.tail.copy(), (left.tail - left.head)
+        elif spine is not None and self.type != 'spine':
+            inst = core.instance(rig, spine)
+            parent = spine
+            slot = inst.gn("root", ".x") if self.type in {'leg', 'tail'} else inst.child_slot('.x')
+        m = add_module(rig, self.type, side=side,
+                       parent_uid=parent.uid if parent else "", parent_slot=slot,
+                       origin=origin, direction=direction)
+        core.select_module(rig, core.module_index(a, m.uid))
+        return {'FINISHED'}
+
+
+class ARANRIG_OT_module_remove(_RigOp, Operator):
+    """Remove the selected part: its guides, bones and controls go with it. Parts attached to it move to its parent"""
+    bl_idname = "aranrig.module_remove"
+    bl_label = "Remove Part"
+
+    @classmethod
+    def poll(cls, context):
+        rig = core.rig_of(context)
+        if rig is None:
+            return False
+        a = rig.aranrig
+        return 0 <= a.active_module < len(a.modules) and \
+            a.modules[a.active_module].type != 'root'
+
+    def execute(self, context):
+        rig = core.rig_of(context)
+        a = rig.aranrig
+        if rig.mode != 'EDIT':
+            core.set_stage(rig, 'EDIT')
+        remove_module(rig, a.modules[a.active_module])
+        return {'FINISHED'}
+
+
+class ARANRIG_OT_module_duplicate(_RigOp, Operator):
+    """Make a copy of the selected part next to it, with the same settings"""
+    bl_idname = "aranrig.module_duplicate"
+    bl_label = "Duplicate Part"
+
+    poll = ARANRIG_OT_module_remove.poll
+
+    def execute(self, context):
+        rig = core.rig_of(context)
+        a = rig.aranrig
+        if rig.mode != 'EDIT':
+            core.set_stage(rig, 'EDIT')
+        src = a.modules[a.active_module]
+        inst = core.instance(rig, src)
+        opts = {o: getattr(src, o) for o in inst.options}
+        old = [n for n in src.guides_store.split("\n") if n]
+        vals = dict(side=src.side, parent_uid=src.parent_uid, parent_slot=src.parent_slot,
+                    group=src.group, shape_scale=src.shape_scale, export=src.export)
+        src_name = src.name
+        m = add_module(rig, src.type, name=src_name if not inst.custom else src_name + "_copy",
+                       **vals, **opts)
+        new = [n for n in m.guides_store.split("\n") if n]
+        eb = rig.data.edit_bones
+        shift = Vector((0.0, rig.aranrig.size * 0.08, 0.0))
+        for o, n in zip(old, new):
+            s, d = eb.get(o), eb.get(n)
+            if s is not None and d is not None:
+                d.head, d.tail, d.roll = s.head + shift, s.tail + shift, s.roll
+        core.select_module(rig, core.module_index(a, m.uid))
+        return {'FINISHED'}
+
+
+class ARANRIG_OT_module_mirror(_RigOp, Operator):
+    """Mirror the selected part. A left or right part becomes a mirrored pair; on a pair, the left guides are copied onto the right"""
+    bl_idname = "aranrig.module_mirror"
+    bl_label = "Mirror Part"
+
+    @classmethod
+    def poll(cls, context):
+        rig = core.rig_of(context)
+        if rig is None:
+            return False
+        a = rig.aranrig
+        return 0 <= a.active_module < len(a.modules) and \
+            a.modules[a.active_module].side != 'C'
+
+    def execute(self, context):
+        rig = core.rig_of(context)
+        a = rig.aranrig
+        if rig.mode != 'EDIT':
+            core.set_stage(rig, 'EDIT')
+        m = a.modules[a.active_module]
+        src = '.r' if m.side == 'R' else '.l'
+        with P.busy():
+            if m.side != 'LR':
+                m.side = 'LR'
+                core.sync_guides(rig, m)
+            mirror_guides(rig, m, src)
+        return {'FINISHED'}
+
+
+_PICK = {'on': False}
+
+
+class ARANRIG_OT_pick_parent(_RigOp, Operator):
+    """Attach the selected part to another guide: click this, then click the guide. Esc cancels"""
+    bl_idname = "aranrig.pick_parent"
+    bl_label = "Pick Parent"
+
+    poll = ARANRIG_OT_module_remove.poll
+
+    def invoke(self, context, event):
+        rig = core.rig_of(context)
+        a = rig.aranrig
+        if rig.mode != 'EDIT':
+            core.set_stage(rig, 'EDIT')
+        self.uid = a.modules[a.active_module].uid
+        self.start = core.active_bone_name(rig)
+        _PICK['on'] = True
+        core.PICKING[0] = True
+        context.workspace.status_text_set("Click the guide to attach to.   Esc: cancel")
+        context.window_manager.modal_handler_add(self)
+        return {'RUNNING_MODAL'}
+
+    def _done(self, context):
+        _PICK['on'] = False
+        core.PICKING[0] = False
+        context.workspace.status_text_set(None)
+        for area in context.screen.areas:
+            area.tag_redraw()
+
+    def modal(self, context, event):
+        rig = core.rig_of(context)
+        if rig is None or rig.mode != 'EDIT' or event.type in {'ESC', 'RIGHTMOUSE'}:
+            self._done(context)
+            return {'CANCELLED'}
+        if event.type == 'LEFTMOUSE' and event.value == 'RELEASE':
+            name = core.active_bone_name(rig)
+            owner = core.guide_owner_map(rig).get(name, "")
+            if name and name != self.start and owner:
+                ok = set_parent(rig, self.uid, owner, name)
+                self._done(context)
+                if not ok:
+                    self.report({'WARNING'}, "A part can't be attached to itself or to a part "
+                                             "attached to it")
+                    return {'CANCELLED'}
+                a = rig.aranrig
+                core.select_module(rig, core.module_index(a, self.uid))
+                return {'FINISHED'}
+        return {'PASS_THROUGH'}
+
+
+def set_parent(rig, uid, parent_uid, slot):
+    a = rig.aranrig
+    m = core.module_by_uid(a, uid)
+    if m is None or parent_uid == uid or parent_uid in core.descendants(a, uid):
+        return False
+    with P.busy():
+        m.parent_uid = parent_uid
+        m.parent_slot = slot
+        core.sort_modules(a)
+        a.active_module = core.module_index(a, uid)
+    return True
+
+
+class ARANRIG_OT_group_add(_RigOp, Operator):
+    """Add a group"""
+    bl_idname = "aranrig.group_add"
+    bl_label = "Add Group"
+
+    def execute(self, context):
+        rig = core.rig_of(context)
+        a = rig.aranrig
+        with P.busy():
+            g = a.groups.add()
+            names = {x.name for x in a.groups if x != g}
+            name, i = "Group", 2
+            while name in names:
+                name = f"Group {i}"
+                i += 1
+            g.name = name
+            g.built_name = name
+            a.active_group = len(a.groups) - 1
+        groups.apply(rig)
+        return {'FINISHED'}
+
+
+class ARANRIG_OT_group_remove(_RigOp, Operator):
+    """Remove the selected group. Its controls go back to their default group"""
+    bl_idname = "aranrig.group_remove"
+    bl_label = "Remove Group"
+
+    @classmethod
+    def poll(cls, context):
+        rig = core.rig_of(context)
+        return rig is not None and len(rig.aranrig.groups) > 1
+
+    def execute(self, context):
+        rig = core.rig_of(context)
+        a = rig.aranrig
+        with P.busy():
+            g = a.groups[a.active_group]
+            for m in a.modules:
+                if m.group == g.name:
+                    m.group = ""
+            a.groups.remove(a.active_group)
+            a.active_group = max(0, min(a.active_group, len(a.groups) - 1))
+        groups.apply(rig)
+        return {'FINISHED'}
+
+
+class ARANRIG_OT_group_move(_RigOp, Operator):
+    """Move the selected group up or down the list"""
+    bl_idname = "aranrig.group_move"
+    bl_label = "Move Group"
+
+    up: BoolProperty()
+
+    def execute(self, context):
+        a = core.rig_of(context).aranrig
+        i = a.active_group
+        j = i - 1 if self.up else i + 1
+        if 0 <= j < len(a.groups):
+            with P.busy():
+                a.groups.move(i, j)
+                a.active_group = j
+        return {'FINISHED'}
+
+
+class ARANRIG_OT_group_assign(_RigOp, Operator):
+    """Move the parts of the selected controls to this group"""
+    bl_idname = "aranrig.group_assign"
+    bl_label = "Move to Group"
+
+    group: StringProperty()
+
+    def execute(self, context):
+        rig = core.rig_of(context)
+        a = rig.aranrig
+        uids = set()
+        if rig.mode == 'POSE':
+            for pb in context.selected_pose_bones or []:
+                u = pb.bone.get("ar_mod")
+                if u:
+                    uids.add(u)
+        if not uids and 0 <= a.active_module < len(a.modules):
+            uids.add(a.modules[a.active_module].uid)
+        with P.busy():
+            for u in uids:
+                m = core.module_by_uid(a, u)
+                if m is not None:
+                    m.group = self.group
+        groups.apply(rig)
+        return {'FINISHED'}
+
+
+class ARANRIG_OT_shape_set(_RigOp, Operator):
+    """Give the selected controls this shape"""
+    bl_idname = "aranrig.shape_set"
+    bl_label = "Set Shape"
+
+    shape: EnumProperty(items=shapes.SHAPE_ITEMS)
+
+    @classmethod
+    def poll(cls, context):
+        return core.rig_of(context) is not None and context.mode == 'POSE'
+
+    def execute(self, context):
+        ob = shapes.get(self.shape)
+        for pb in context.selected_pose_bones or []:
+            pb.custom_shape = ob
+            pb.use_custom_shape_bone_size = True
+        return {'FINISHED'}
+
+
+class ARANRIG_OT_shape_scale(_RigOp, Operator):
+    """Make the shapes of the selected controls bigger or smaller"""
+    bl_idname = "aranrig.shape_scale"
+    bl_label = "Scale Shape"
+
+    factor: FloatProperty(default=1.25)
+
+    @classmethod
+    def poll(cls, context):
+        return core.rig_of(context) is not None and context.mode == 'POSE'
+
+    def execute(self, context):
+        for pb in context.selected_pose_bones or []:
+            pb.custom_shape_scale_xyz = [v * self.factor for v in pb.custom_shape_scale_xyz]
+        return {'FINISHED'}
+
+
+def limbs_of_selection(context, rig):
+    """[(module instance, sfx, limb dict)] for the selected controls."""
+    a = rig.aranrig
+    out, seen = [], set()
+    bones = [pb.bone for pb in (context.selected_pose_bones or [])]
+    act = rig.data.bones.active
+    if act is not None and act not in bones:
+        bones.append(act)
+    for bone in bones:
+        uid, sfx = bone.get("ar_mod", ""), bone.get("ar_sfx", "")
+        if not uid or (uid, sfx) in seen:
+            continue
+        seen.add((uid, sfx))
+        m = core.module_by_uid(a, uid)
+        inst = core.instance(rig, m) if m is not None else None
+        limb = inst.limb(sfx) if inst is not None else None
+        if limb is not None:
+            out.append((inst, sfx, limb))
+    return out
+
+
+class ARANRIG_OT_snap(_RigOp, Operator):
+    """Switch the selected limbs between IK and FK without moving them. With Auto Keying on, the switch and the controls are keyed"""
+    bl_idname = "aranrig.snap"
+    bl_label = "Snap IK / FK"
+
+    to: EnumProperty(items=[('IK', "IK", "Switch to IK, keeping the pose"),
+                            ('FK', "FK", "Switch to FK, keeping the pose")])
+
+    @classmethod
+    def poll(cls, context):
+        return core.rig_of(context) is not None and context.mode == 'POSE'
+
+    def execute(self, context):
+        rig = core.rig_of(context)
+        key = context.scene.tool_settings.use_keyframe_insert_auto
+        limbs = limbs_of_selection(context, rig)
+        if not limbs:
+            self.report({'WARNING'}, "Select a control of an arm, a leg or an IK chain")
+            return {'CANCELLED'}
+        for _inst, _sfx, limb in limbs:
+            modules.snap_limb(rig, limb, self.to, key=key)
+        return {'FINISHED'}
+
+
+class ARANRIG_OT_bind(_RigOp, Operator):
+    """Bind the selected meshes to the rig with automatic weights on its deforming bones"""
+    bl_idname = "aranrig.bind"
+    bl_label = "Bind"
+
+    @classmethod
+    def poll(cls, context):
+        return core.rig_of(context) is not None and \
+            any(ob.type == 'MESH' for ob in context.selected_objects)
+
+    def execute(self, context):
+        rig = core.rig_of(context)
+        meshes = [ob for ob in context.selected_objects if ob.type == 'MESH']
+        core.set_mode(rig, 'OBJECT')
+        was = rig.data.pose_position
+        rig.data.pose_position = 'REST'
+        for ob in context.selected_objects:
+            ob.select_set(False)
+        for ob in meshes:
+            ob.select_set(True)
+        rig.select_set(True)
+        context.view_layer.objects.active = rig
+        try:
+            bpy.ops.object.parent_set(type='ARMATURE_AUTO')
+        except RuntimeError as e:
+            rig.data.pose_position = was
+            self.report({'ERROR'}, str(e))
+            return {'CANCELLED'}
+        rig.data.pose_position = was
+        self.report({'INFO'}, f"Bound {len(meshes)} mesh" + ("es" if len(meshes) != 1 else ""))
+        return {'FINISHED'}
+
+
+classes = (
+    ARANRIG_OT_new, ARANRIG_OT_stage, ARANRIG_OT_rebuild,
+    ARANRIG_OT_module_add, ARANRIG_OT_module_remove, ARANRIG_OT_module_duplicate,
+    ARANRIG_OT_module_mirror, ARANRIG_OT_pick_parent,
+    ARANRIG_OT_group_add, ARANRIG_OT_group_remove, ARANRIG_OT_group_move,
+    ARANRIG_OT_group_assign, ARANRIG_OT_shape_set, ARANRIG_OT_shape_scale,
+    ARANRIG_OT_snap, ARANRIG_OT_bind,
+)
+
+
+def register():
+    for c in classes:
+        bpy.utils.register_class(c)
+
+
+def unregister():
+    for c in reversed(classes):
+        try:
+            bpy.utils.unregister_class(c)
+        except Exception:
+            pass
