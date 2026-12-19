@@ -14,11 +14,11 @@ from .icons import icon
 
 STAGE_ICONS = {'EDIT': 'stage_edit', 'SKIN': 'stage_skin', 'LOOK': 'stage_look',
                'ANIMATE': 'stage_animate', 'EXPORT': 'stage_export'}
-STAGE_HINT = {
-    'EDIT': "Place the guides. Leaving Edit rebuilds what changed.",
-    'SKIN': "Bind meshes to the rig and paint weights.",
-    'LOOK': "Groups, colours and control shapes.",
-    'ANIMATE': "Pose the rig. Settings follow the selected control.",
+STAGE_HINT = {      # short: the N-panel is narrow
+    'EDIT': "Place guides. Leaving Edit rebuilds.",
+    'SKIN': "Bind meshes and paint weights.",
+    'LOOK': "Groups, colours, control shapes.",
+    'ANIMATE': "Settings of the selected control.",
     'EXPORT': "Export the character.",
 }
 SIDE_TEXT = {'C': "", 'L': "L", 'R': "R", 'LR': "L + R"}
