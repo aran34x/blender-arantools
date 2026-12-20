@@ -173,6 +173,9 @@ class ARANRIG_PG_module(PropertyGroup):
 class ARANRIG_PG_group(PropertyGroup):
     name: StringProperty(name="Name", update=_group_renamed)
     built_name: StringProperty()
+    arp_coll: StringProperty(
+        description="On a rig converted from Auto-Rig Pro: the Auto-Rig Pro bone collection "
+                    "whose controls this group holds")
     key: StringProperty(
         description="Which default group this is (Body, Tweaks, Fingers, Custom), kept when it "
                     "is renamed")

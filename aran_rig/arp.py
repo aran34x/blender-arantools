@@ -30,6 +30,7 @@ TWEAK_WORDS = ('_bend', 'c_stretch_', '_twist', '_offset', 'c_breast', 'c_p_')
 SIDE = {'.l': core.SFX_L, '.r': core.SFX_R}
 SIDE_LABEL = {'.l': "Left ", '.r': "Right "}
 
+MAIN_COLL = "Main"
 REFERENCE_COLL = "Reference"
 SECONDARY_COLL = "Secondary"
 
@@ -404,6 +405,13 @@ def convert(context, rig, frames=5):
     from . import groups
     before = fingerprint(context, rig, frames)
     a = rig.aranrig
+    # Auto-Rig Pro's collections that hold controls become groups, each as
+    # visible as it was, so the rig looks the same right after converting.
+    seen = []
+    for c in rig.data.collections_all:
+        ctrls = [b for b in c.bones if role_of(rig, b) == 'CTRL']
+        if ctrls:
+            seen.append((c.name, bool(c.is_visible), ctrls))
     top = max((b.tail_local.z for b in rig.data.bones), default=1.8)
     with P.busy():
         a.is_rig = True
@@ -412,6 +420,20 @@ def convert(context, rig, frames=5):
         a.stage = 'ANIMATE'
         a.view = 'ANIMATE'
     groups.ensure_defaults(a)
+    with P.busy():
+        by_key = {g.key: g for g in a.groups}
+        fingers_seen = False
+        for name, visible, ctrls in seen:
+            g = by_key.get({MAIN_COLL: "Body", SECONDARY_COLL: "Tweaks"}.get(name, ""))
+            if g is None:
+                g = a.groups.add()
+                g.name = g.built_name = g.key = name
+            g.arp_coll = name
+            g.visible = visible
+            if visible and any(FINGER_RE.match(b.name) for b in ctrls):
+                fingers_seen = True
+        if "Fingers" in by_key and seen:
+            by_key["Fingers"].visible = fingers_seen
     core.set_stage(rig, 'ANIMATE')
     after = fingerprint(context, rig, frames)
     diff = [k for k in before if before[k] != after.get(k)]
