@@ -223,13 +223,13 @@ class ARANRIG_PG_rig(PropertyGroup):
     active_group: IntProperty()
     color_l: FloatVectorProperty(
         name="Left", subtype='COLOR', size=3, min=0.0, max=1.0,
-        default=(0.93, 0.22, 0.2), update=_group_changed)
+        default=(0.8, 0.432, 0.0), update=_group_changed)       # Auto-Rig Pro's left
     color_r: FloatVectorProperty(
         name="Right", subtype='COLOR', size=3, min=0.0, max=1.0,
-        default=(0.16, 0.48, 1.0), update=_group_changed)
+        default=(0.602, 0.667, 1.0), update=_group_changed)     # Auto-Rig Pro's right
     color_c: FloatVectorProperty(
         name="Centre", subtype='COLOR', size=3, min=0.0, max=1.0,
-        default=(0.98, 0.78, 0.12), update=_group_changed)
+        default=(0.205, 0.86, 0.86), update=_group_changed)     # Auto-Rig Pro's middle
     prev_mode: StringProperty(default='POSE')
     uid_counter: IntProperty()
 

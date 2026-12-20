@@ -130,7 +130,7 @@ def limb_bones(B, chain, end, ctrl_parent, def_parent, ik_ctrl, pole, hint,
     pos = pole_position(chain[0][0].head, mid.head, tip, hint)
     size = (chain[0][0].tail - chain[0][0].head).length
     B.new(pole, head=pos, tail=pos + Z * size * 0.25, parent=world, role='CTRL',
-          shape='diamond', scale=0.8 * scale, lock='RS')
+          shape='sphere', scale=0.6 * scale, lock='RS')
 
 
 def limb_pose(B, chain, end, ik_ctrl, pole, target=None, start_fk=False):
@@ -611,7 +611,7 @@ class Arm(Module):
             avg = sum(((x.tail - x.head) for x in gs), Vector((0, 0, 0))) / count
             B.new(n(f"c_feathers_{sec}", sfx), head=mid, tail=mid + avg * 0.5,
                   roll=gs[count // 2].roll, parent=host, role='CTRL', sub='feather',
-                  shape='diamond', scale=0.5, lock='L')
+                  shape='sphere', scale=0.35, lock='L')
             for i, fg in enumerate(gs):
                 off, ctrl, df = feather_names(n, sec, i, sfx)
                 B.new(off, src=fg, parent=host)

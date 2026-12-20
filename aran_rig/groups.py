@@ -115,8 +115,12 @@ def apply(rig):
             gname = group_of(rig, bone, mods, modules.TYPES)
             target = gcolls.get(gname)
             g = gprops.get(gname)
-            rgb = tuple(g.color) if (g is not None and g.use_color) else core.side_color(a, sfx)
-            if _sub(rig, bone) != 'main':
+            own = g is not None and g.use_color
+            if converted and not own and "ar_role" not in bone.keys():
+                rgb = None                # Auto-Rig Pro's own colour stays
+            else:
+                rgb = tuple(g.color) if own else core.side_color(a, sfx)
+            if rgb is not None and _sub(rig, bone) != 'main':
                 rgb = _lighten(rgb)
             lock = bool(g.locked) if g is not None else False
         elif role == 'MCH':
