@@ -223,6 +223,248 @@ ICONS = {
     'a_window': f'<rect x="6" y="10" width="52" height="44" rx="5" stroke="{W}" stroke-width="5"/><path d="M6 22H58" stroke="{W}" stroke-width="5"/><rect x="14" y="30" width="16" height="16" rx="2" fill="{B}"/><rect x="36" y="30" width="14" height="16" rx="2" fill="{O}"/>',
 }
 
+
+# ── Inside the tools: Blender's stock icons, redrawn ──────────────────────
+# Named  b_<stock icon name, lower case>. ui_kit swaps them in for the stock
+# icon of every button, field and label a tool draws (ui_kit.IconLayout).
+def eye(c=W, pupil=B):
+    return (f'<path d="M4 32C16 12 48 12 60 32C48 52 16 52 4 32Z" stroke="{c}" stroke-width="5"/>'
+            f'<circle cx="32" cy="32" r="8" fill="{pupil}"/>')
+
+
+def arrow(d, c, w=7):
+    return f'<path d="{d}" stroke="{c}" stroke-width="{w}"/>'
+
+
+def mesh(c=W, dot=O):
+    return (f'<path d="M10 50L22 14L54 22L44 54Z M22 14L44 54" stroke="{c}" stroke-width="5"/>'
+            f'<circle cx="10" cy="50" r="5" fill="{dot}"/><circle cx="22" cy="14" r="5" fill="{dot}"/>'
+            f'<circle cx="54" cy="22" r="5" fill="{dot}"/><circle cx="44" cy="54" r="5" fill="{dot}"/>')
+
+
+def wrench(c=B):
+    return (f'<path d="M14 50L36 28" stroke="{c}" stroke-width="9"/>'
+            f'<path d="M34 30A12 12 0 1 0 46 12L42 20L46 26L52 22A12 12 0 0 1 34 30Z" fill="{c}"/>')
+
+
+def clock(c=W, hand=O):
+    return (f'<circle cx="32" cy="32" r="24" stroke="{c}" stroke-width="5"/>'
+            f'<path d="M32 18V32L42 40" stroke="{hand}" stroke-width="6"/>')
+
+
+def curve(c=B, w=6):
+    return f'<path d="M6 50C20 50 22 14 32 14S44 50 58 50" stroke="{c}" stroke-width="{w}"/>'
+
+
+def gear(c=W):
+    return (f'<circle cx="32" cy="32" r="10" stroke="{c}" stroke-width="7"/>'
+            f'<path d="M32 6V16M32 48V58M6 32H16M48 32H58M14 14L21 21M43 43L50 50M14 50L21 43M43 21L50 14" stroke="{c}" stroke-width="7"/>')
+
+
+INNER = {
+    'info': f'<circle cx="32" cy="32" r="24" fill="{B}"/><path d="M32 30V46" stroke="{D}" stroke-width="7"/><circle cx="32" cy="20" r="4.5" fill="{D}"/>',
+    'error': f'<path d="M32 6L60 56H4Z" fill="{R}"/><path d="M32 24V38" stroke="{D}" stroke-width="7"/><circle cx="32" cy="47" r="4" fill="{D}"/>',
+    'warning': f'<path d="M32 6L60 56H4Z" fill="{Y}"/><path d="M32 24V38" stroke="{D}" stroke-width="7"/><circle cx="32" cy="47" r="4" fill="{D}"/>',
+    'checkmark': arrow("M10 34L26 50L54 16", N, 9),
+    'file_tick': f'<path d="M14 6H38L50 18V58H14Z" stroke="{W}" stroke-width="5"/>' + arrow("M22 38L30 46L44 28", N, 6),
+    'add': f'<path d="M32 10V54M10 32H54" stroke="{N}" stroke-width="9"/>',
+    'plus': f'<path d="M32 10V54M10 32H54" stroke="{N}" stroke-width="9"/>',
+    'remove': f'<path d="M10 32H54" stroke="{R}" stroke-width="9"/>',
+    'x': f'<path d="M14 14L50 50M50 14L14 50" stroke="{G}" stroke-width="8"/>',
+    'cancel': f'<circle cx="32" cy="32" r="24" stroke="{R}" stroke-width="6"/><path d="M15 15L49 49" stroke="{R}" stroke-width="6"/>',
+    'trash': f'<path d="M12 16H52M24 16V8H40V16M18 16L21 56H43L46 16" stroke="{R}" stroke-width="6"/>',
+    'file_refresh': f'<path d="M52 32A20 20 0 1 1 44 16" stroke="{B}" stroke-width="7"/><path d="M36 6L46 16L36 24" stroke="{B}" stroke-width="7"/>',
+    'loop_back': f'<path d="M20 12L8 24L20 36" stroke="{W}" stroke-width="7"/><path d="M8 24H38A16 16 0 0 1 38 56H22" stroke="{W}" stroke-width="7"/>',
+    'recover_last': f'<path d="M20 12L8 24L20 36" stroke="{O}" stroke-width="7"/><path d="M8 24H38A16 16 0 0 1 38 56H22" stroke="{O}" stroke-width="7"/>',
+    'loop_forwards': f'<path d="M44 12L56 24L44 36" stroke="{W}" stroke-width="7"/><path d="M56 24H26A16 16 0 0 0 26 56H42" stroke="{W}" stroke-width="7"/>',
+    'forward': arrow("M8 32H52M38 18L52 32L38 46", O, 8),
+    'arrow_leftright': arrow("M6 32H58M18 20L6 32L18 44M46 20L58 32L46 44", W, 6),
+    'export': f'<path d="M14 30V52H50V30" stroke="{W}" stroke-width="7"/>' + arrow("M32 40V8M20 20L32 8L44 20", O),
+    'import': f'<path d="M14 30V52H50V30" stroke="{W}" stroke-width="7"/>' + arrow("M32 6V38M20 26L32 38L44 26", B),
+    'file_folder': f'<path d="M6 16H26L32 24H58V52H6Z" fill="{Y}"/>',
+    'newfolder': f'<path d="M6 16H26L32 24H58V52H6Z" fill="{Y}"/><path d="M32 30V48M23 39H41" stroke="{D}" stroke-width="6"/>',
+    'folder_redirect': f'<path d="M6 16H26L32 24H58V52H6Z" fill="{Y}"/>' + arrow("M20 40H42M34 32L42 40L34 48", D, 6),
+    'file': f'<path d="M14 6H38L50 18V58H14Z" stroke="{W}" stroke-width="5"/><path d="M38 6V18H50" stroke="{W}" stroke-width="5"/>',
+    'file_blank': f'<path d="M14 6H38L50 18V58H14Z" stroke="{G}" stroke-width="5"/>',
+    'hide_off': eye(),
+    'hide_on': f'<path d="M4 32C16 46 48 46 60 32" stroke="{G}" stroke-width="5"/><path d="M14 42L8 50M32 46V54M50 42L56 50" stroke="{G}" stroke-width="5"/>',
+    'restrict_select_off': f'<path d="M16 6L16 50L27 39L35 58L43 54L35 36H50Z" fill="{W}"/>',
+    'restrict_select_on': f'<path d="M16 6L16 50L27 39L35 58L43 54L35 36H50Z" fill="{G}"/>',
+    'restrict_render_off': f'<rect x="6" y="18" width="40" height="32" rx="5" fill="{W}"/><path d="M46 28L58 20V48L46 40Z" fill="{W}"/><circle cx="26" cy="34" r="8" fill="{B}"/>',
+    'render_still': f'<rect x="6" y="18" width="40" height="32" rx="5" fill="{W}"/><path d="M46 28L58 20V48L46 40Z" fill="{W}"/><circle cx="26" cy="34" r="8" fill="{B}"/>',
+    'mesh_data': mesh(),
+    'outliner_ob_mesh': mesh(),
+    'object_data': mesh(W, B),
+    'object_datamode': f'<path d="M10 20L32 8L54 20V44L32 56L10 44Z M10 20L32 32L54 20M32 32V56" stroke="{W}" stroke-width="5"/><circle cx="32" cy="32" r="6" fill="{O}"/>',
+    'cube': f'<path d="M10 20L32 8L54 20V44L32 56L10 44Z M10 20L32 32L54 20M32 32V56" stroke="{W}" stroke-width="5"/>',
+    'mesh_plane': f'<path d="M6 40L26 24H58L38 40Z" stroke="{W}" stroke-width="5"/>',
+    'mesh_cone': f'<path d="M32 6L12 52H52Z" stroke="{W}" stroke-width="5"/><ellipse cx="32" cy="52" rx="20" ry="5" stroke="{W}" stroke-width="5"/>',
+    'mesh_circle': f'<circle cx="32" cy="32" r="22" stroke="{W}" stroke-width="5" stroke-dasharray="10 6"/>',
+    'mesh_cylinder': f'<ellipse cx="32" cy="14" rx="18" ry="7" stroke="{W}" stroke-width="5"/><path d="M14 14V50M50 14V50" stroke="{W}" stroke-width="5"/><path d="M14 50A18 7 0 0 0 50 50" stroke="{W}" stroke-width="5"/>',
+    'vertexsel': f'<path d="M10 54L54 10" stroke="{G}" stroke-width="4"/><circle cx="32" cy="32" r="10" fill="{O}"/>',
+    'edgesel': f'<path d="M10 54L54 10" stroke="{O}" stroke-width="8"/><circle cx="10" cy="54" r="5" fill="{W}"/><circle cx="54" cy="10" r="5" fill="{W}"/>',
+    'bone_data': '',
+    'armature_data': '',
+    'outliner_data_armature': '',
+    'group_bone': '',
+    'linked': f'<path d="M26 38L38 26" stroke="{W}" stroke-width="6"/><rect x="6" y="30" width="24" height="16" rx="8" transform="rotate(-45 18 38)" stroke="{B}" stroke-width="6"/><rect x="34" y="18" width="24" height="16" rx="8" transform="rotate(-45 46 26)" stroke="{B}" stroke-width="6"/>',
+    'unlinked': f'<rect x="6" y="30" width="24" height="16" rx="8" transform="rotate(-45 18 38)" stroke="{G}" stroke-width="6"/><rect x="34" y="18" width="24" height="16" rx="8" transform="rotate(-45 46 26)" stroke="{G}" stroke-width="6"/>',
+    'image_data': f'<rect x="6" y="10" width="52" height="44" rx="5" stroke="{W}" stroke-width="5"/><path d="M8 46L22 32L34 44L44 36L56 46" stroke="{B}" stroke-width="5"/><circle cx="42" cy="22" r="5" fill="{Y}"/>',
+    'image_alpha': f'<rect x="6" y="10" width="52" height="44" rx="5" stroke="{W}" stroke-width="5"/><rect x="12" y="16" width="10" height="10" fill="{G}"/><rect x="32" y="16" width="10" height="10" fill="{G}"/><rect x="22" y="26" width="10" height="10" fill="{G}"/><rect x="42" y="26" width="10" height="10" fill="{G}"/><rect x="12" y="36" width="10" height="10" fill="{G}"/><rect x="32" y="36" width="10" height="10" fill="{G}"/>',
+    'texture': f'<rect x="8" y="8" width="48" height="48" rx="5" fill="{O}"/><path d="M8 24H56M8 40H56M24 8V56M40 8V56" stroke="{D}" stroke-width="4"/>',
+    'node_texture': f'<rect x="8" y="8" width="48" height="48" rx="5" fill="{O}"/><path d="M8 24H56M8 40H56M24 8V56M40 8V56" stroke="{D}" stroke-width="4"/>',
+    'material': f'<circle cx="32" cy="32" r="24" fill="{R}"/><circle cx="24" cy="24" r="8" fill="{W}" opacity="0.7"/>',
+    'color': f'<circle cx="22" cy="24" r="14" fill="{R}"/><circle cx="42" cy="24" r="14" fill="{N}" opacity="0.85"/><circle cx="32" cy="42" r="14" fill="{B}" opacity="0.85"/>',
+    'group_vcol': f'<circle cx="22" cy="24" r="14" fill="{R}"/><circle cx="42" cy="24" r="14" fill="{N}" opacity="0.85"/><circle cx="32" cy="42" r="14" fill="{B}" opacity="0.85"/>',
+    'uv': f'<rect x="8" y="8" width="48" height="48" rx="4" stroke="{G}" stroke-width="4"/><path d="M16 46L26 18L48 26L40 48Z" stroke="{O}" stroke-width="5"/>',
+    'uv_data': f'<rect x="8" y="8" width="48" height="48" rx="4" stroke="{G}" stroke-width="4"/><path d="M16 46L26 18L48 26L40 48Z" stroke="{O}" stroke-width="5"/>',
+    'uv_sync_select': f'<rect x="8" y="8" width="48" height="48" rx="4" stroke="{G}" stroke-width="4"/><path d="M16 46L26 18L48 26L40 48Z" stroke="{B}" stroke-width="5"/>',
+    'time': clock(),
+    'anim': f'<path d="M6 46H58" stroke="{G}" stroke-width="4"/><path d="M14 46L22 38L30 46L22 54Z" fill="{Y}"/><path d="M34 46L42 38L50 46L42 54Z" fill="{Y}"/><path d="M10 30C22 6 42 6 54 30" stroke="{O}" stroke-width="5"/>',
+    'action': f'<path d="M6 46H58" stroke="{G}" stroke-width="4"/><path d="M14 46L22 38L30 46L22 54Z" fill="{Y}"/><path d="M34 46L42 38L50 46L42 54Z" fill="{Y}"/><path d="M10 30C22 6 42 6 54 30" stroke="{O}" stroke-width="5"/>',
+    'keyframe': f'<path d="M32 8L56 32L32 56L8 32Z" fill="{Y}"/>',
+    'keyingset': f'<path d="M24 10L44 30L24 50L4 30Z" fill="{Y}"/><path d="M42 14L60 32L42 50" stroke="{Y}" stroke-width="5"/>',
+    'fcurve': curve(),
+    'ipo_sine': f'<path d="M4 32C14 6 22 6 32 32S50 58 60 32" stroke="{B}" stroke-width="6"/>',
+    'ipo_linear': arrow("M8 54L56 10", B, 6),
+    'ipo_expo': f'<path d="M6 56C34 56 44 40 58 6" stroke="{B}" stroke-width="6"/>',
+    'ipo_bounce': f'<path d="M4 54C10 10 18 10 24 54C28 30 34 30 38 54C40 42 44 42 46 54" stroke="{B}" stroke-width="5"/><circle cx="54" cy="48" r="6" fill="{O}"/>',
+    'play': f'<path d="M18 10L52 32L18 54Z" fill="{N}" stroke="{N}" stroke-width="6"/>',
+    'rec': f'<circle cx="32" cy="32" r="18" fill="{R}"/>',
+    'record_on': f'<circle cx="32" cy="32" r="18" fill="{R}"/>',
+    'pinned': f'<path d="M24 8H40L38 28L48 38H16L26 28Z" fill="{Y}" stroke="{Y}" stroke-width="5"/><path d="M32 38V58" stroke="{Y}" stroke-width="5"/>',
+    'unpinned': f'<path d="M24 8H40L38 28L48 38H16L26 28Z" stroke="{G}" stroke-width="5"/><path d="M32 38V58" stroke="{G}" stroke-width="5"/>',
+    'solo_on': f'<path d="M32 6L39 23L57 24L43 36L48 54L32 44L16 54L21 36L7 24L25 23Z" fill="{Y}"/>',
+    'fake_user_on': f'<path d="M32 54L8 30A13 13 0 0 1 32 14A13 13 0 0 1 56 30Z" fill="{R}"/>',
+    'locked': f'<rect x="12" y="28" width="40" height="28" rx="5" fill="{Y}"/><path d="M20 28V20A12 12 0 0 1 44 20V28" stroke="{Y}" stroke-width="6"/>',
+    'preferences': gear(),
+    'system': gear(G),
+    'modifier': wrench(),
+    'modifier_data': wrench(),
+    'question': f'<circle cx="32" cy="32" r="24" stroke="{G}" stroke-width="5"/><path d="M24 26C24 14 42 16 40 28C39 34 32 34 32 40" stroke="{G}" stroke-width="6"/><circle cx="32" cy="50" r="3.5" fill="{G}"/>',
+    'eyedropper': f'<path d="M12 52L16 40L36 20L44 28L24 48Z" fill="{W}" stroke="{W}" stroke-width="4"/><path d="M34 14L50 30" stroke="{B}" stroke-width="8"/>',
+    'viewzoom': f'<circle cx="26" cy="26" r="16" stroke="{W}" stroke-width="6"/><path d="M38 38L56 56" stroke="{W}" stroke-width="8"/>',
+    'zoom_all': f'<path d="M8 22V8H22M42 8H56V22M56 42V56H42M22 56H8V42" stroke="{W}" stroke-width="6"/><circle cx="32" cy="32" r="8" fill="{B}"/>',
+    'fullscreen_enter': f'<path d="M8 22V8H22M42 8H56V22M56 42V56H42M22 56H8V42" stroke="{O}" stroke-width="6"/>',
+    'view_pan': f'<path d="M32 6V58M6 32H58" stroke="{W}" stroke-width="5"/><path d="M24 14L32 6L40 14M24 50L32 58L40 50M14 24L6 32L14 40M50 24L58 32L50 40" stroke="{W}" stroke-width="5"/>',
+    'duplicate': f'<rect x="20" y="20" width="36" height="36" rx="5" fill="{B}"/><rect x="8" y="8" width="36" height="36" rx="5" stroke="{W}" stroke-width="5"/>',
+    'copydown': f'<rect x="20" y="20" width="36" height="36" rx="5" fill="{B}"/><rect x="8" y="8" width="36" height="36" rx="5" stroke="{W}" stroke-width="5"/>',
+    'mod_mirror': f'<path d="M32 4V60" stroke="{G}" stroke-width="4" stroke-dasharray="6 5"/><path d="M26 14L8 32L26 50Z" fill="{W}"/><path d="M38 14L56 32L38 50Z" stroke="{O}" stroke-width="5"/>',
+    'strands': f'<path d="M12 58C12 40 20 30 20 8M26 58C26 40 34 30 34 8M40 58C40 40 48 30 48 8" stroke="{P}" stroke-width="5"/>',
+    'greasepencil': f'<path d="M44 8L56 20L24 52L10 54L12 40Z" fill="{W}"/><path d="M12 40L24 52" stroke="{N}" stroke-width="5"/>',
+    'outliner_ob_greasepencil': f'<path d="M44 8L56 20L24 52L10 54L12 40Z" fill="{W}"/><path d="M12 40L24 52" stroke="{N}" stroke-width="5"/>',
+    'outliner_data_gp_layer': f'<path d="M6 24L32 12L58 24L32 36Z" fill="{N}"/><path d="M6 36L32 48L58 36" stroke="{W}" stroke-width="5"/>',
+    'outliner_ob_curves': f'<path d="M12 58C12 40 20 30 20 8M26 58C26 40 34 30 34 8M40 58C40 40 48 30 48 8" stroke="{N}" stroke-width="5"/>',
+    'outliner_collection': f'<rect x="8" y="14" width="48" height="40" rx="5" stroke="{W}" stroke-width="5"/><path d="M8 24H56" stroke="{W}" stroke-width="5"/>',
+    'collection_new': f'<rect x="8" y="14" width="48" height="40" rx="5" stroke="{W}" stroke-width="5"/><path d="M32 30V48M23 39H41" stroke="{N}" stroke-width="6"/>',
+    'group': f'<rect x="8" y="14" width="48" height="40" rx="5" stroke="{W}" stroke-width="5"/><path d="M8 24H56" stroke="{W}" stroke-width="5"/>',
+    'orientation_gimbal': f'<circle cx="32" cy="32" r="22" stroke="{R}" stroke-width="5"/><ellipse cx="32" cy="32" rx="22" ry="9" stroke="{N}" stroke-width="5"/><ellipse cx="32" cy="32" rx="9" ry="22" stroke="{B}" stroke-width="5"/>',
+    'orientation_normal': f'<path d="M6 48H58" stroke="{W}" stroke-width="6"/>' + arrow("M32 48V10M22 20L32 10L42 20", B, 6),
+    'object_origin': f'<circle cx="32" cy="32" r="14" stroke="{W}" stroke-width="5"/><circle cx="32" cy="32" r="5" fill="{O}"/>',
+    'empty_arrows': arrow("M14 50V14M14 50H50M14 50L40 24", W, 5) + f'<circle cx="14" cy="50" r="5" fill="{O}"/>',
+    'empty_single_arrow': arrow("M32 56V10M22 20L32 10L42 20", W, 6),
+    'outliner_ob_empty': arrow("M14 50V14M14 50H50M14 50L40 24", W, 5),
+    'snap_face': f'<path d="M6 46L26 30H58L38 46Z" fill="{B}"/>' + arrow("M32 6V30", O, 6),
+    'snap_midpoint': f'<path d="M8 50L56 14" stroke="{W}" stroke-width="5"/><path d="M32 22L42 32L32 42L22 32Z" fill="{O}"/>',
+    'sharpcurve': f'<path d="M6 54L32 10L58 54" stroke="{B}" stroke-width="6"/>',
+    'curve_bezcurve': f'<path d="M8 50C8 18 56 46 56 14" stroke="{B}" stroke-width="6"/><circle cx="8" cy="50" r="5" fill="{O}"/><circle cx="56" cy="14" r="5" fill="{O}"/>',
+    'curve_path': f'<path d="M8 50C24 50 20 14 36 14S56 32 56 32" stroke="{B}" stroke-width="6"/>',
+    'curve_data': curve(),
+    'force_vortex': f'<path d="M32 32m-4 0a4 4 0 1 1 8 0a10 10 0 1 1 -20 0a16 16 0 1 1 32 0a22 22 0 1 1 -44 0" stroke="{B}" stroke-width="5"/>',
+    'force_turbulence': f'<path d="M6 20C18 8 26 32 38 20S56 14 58 20M6 36C18 24 26 48 38 36S56 30 58 36M6 52C18 40 26 64 38 52" stroke="{B}" stroke-width="5"/>',
+    'force_harmonic': f'<path d="M32 4V14M32 50V60" stroke="{W}" stroke-width="5"/><path d="M32 14L46 20L18 26L46 32L18 38L46 44L32 50" stroke="{O}" stroke-width="5"/>',
+    'force_wind': f'<path d="M6 20H40A8 8 0 1 0 32 12M6 34H50A8 8 0 1 1 42 42M6 48H30" stroke="{B}" stroke-width="5"/>',
+    'force_drag': f'<path d="M6 32H42" stroke="{W}" stroke-width="6"/><path d="M42 14V50M52 20V44" stroke="{O}" stroke-width="6"/>',
+    'physics': f'<circle cx="32" cy="22" r="14" fill="{B}"/><path d="M10 56H54" stroke="{W}" stroke-width="5"/><path d="M32 40V50" stroke="{O}" stroke-width="5"/>',
+    'mod_explode': f'<rect x="24" y="24" width="16" height="16" rx="3" fill="{O}"/><rect x="6" y="6" width="12" height="12" rx="3" fill="{W}"/><rect x="46" y="6" width="12" height="12" rx="3" fill="{W}"/><rect x="6" y="46" width="12" height="12" rx="3" fill="{W}"/><rect x="46" y="46" width="12" height="12" rx="3" fill="{W}"/>',
+    'mod_multires': f'<rect x="8" y="8" width="48" height="48" rx="4" stroke="{W}" stroke-width="4"/><path d="M8 24H56M8 40H56M24 8V56M40 8V56" stroke="{B}" stroke-width="3"/>',
+    'mod_particles': f'<circle cx="16" cy="44" r="5" fill="{W}"/><circle cx="30" cy="26" r="5" fill="{O}"/><circle cx="46" cy="40" r="5" fill="{W}"/><circle cx="50" cy="14" r="5" fill="{O}"/><circle cx="20" cy="14" r="4" fill="{G}"/>',
+    'mod_data_transfer': f'<circle cx="14" cy="32" r="10" fill="{B}"/><circle cx="50" cy="32" r="10" stroke="{W}" stroke-width="5"/>' + arrow("M24 32H38M32 26L38 32L32 38", O, 5),
+    'mod_build': f'<rect x="6" y="40" width="16" height="16" fill="{W}"/><rect x="24" y="40" width="16" height="16" fill="{W}"/><rect x="42" y="40" width="16" height="16" fill="{W}"/><rect x="6" y="22" width="16" height="16" fill="{W}"/><rect x="24" y="22" width="16" height="16" fill="{O}"/>',
+    'mod_solidify': f'<path d="M6 30L26 16H58L38 30Z" fill="{W}"/><path d="M6 30V44L38 44L58 30V16" stroke="{O}" stroke-width="5"/><path d="M38 30V44" stroke="{O}" stroke-width="5"/>',
+    'mod_smooth': f'<path d="M4 44C16 20 48 20 60 44" stroke="{B}" stroke-width="7"/>',
+    'mod_decim': f'<path d="M8 52L32 8L56 52Z" stroke="{W}" stroke-width="5"/><path d="M20 30H44" stroke="{O}" stroke-width="5"/>',
+    'mod_wave': f'<path d="M4 32C14 12 22 12 32 32S50 52 60 32" stroke="{B}" stroke-width="6"/>',
+    'mod_vertex_weight': f'<rect x="6" y="20" width="52" height="24" rx="4" fill="{B}"/><rect x="32" y="20" width="26" height="24" rx="4" fill="{R}"/>',
+    'mod_screw': f'<path d="M20 10L44 18L20 26L44 34L20 42L44 50" stroke="{O}" stroke-width="5"/>',
+    'mod_remesh': f'<rect x="8" y="8" width="48" height="48" rx="4" stroke="{W}" stroke-width="4"/><path d="M8 24H56M8 40H56M24 8V56M40 8V56" stroke="{O}" stroke-width="3"/>',
+    'mod_noise': f'<path d="M4 40L12 24L20 44L28 16L36 40L44 28L52 46L60 30" stroke="{B}" stroke-width="5"/>',
+    'mod_dash': f'<path d="M6 32H16M24 32H40M48 32H58" stroke="{W}" stroke-width="7"/>',
+    'mod_array': f'<rect x="4" y="22" width="16" height="20" rx="3" fill="{W}"/><rect x="24" y="22" width="16" height="20" rx="3" fill="{B}"/><rect x="44" y="22" width="16" height="20" rx="3" fill="{B}" opacity="0.6"/>',
+    'shaderfx': f'<path d="M32 6L38 26L58 32L38 38L32 58L26 38L6 32L26 26Z" fill="{P}"/>',
+    'overlay': f'<rect x="6" y="18" width="34" height="34" rx="5" fill="{G}"/><rect x="24" y="8" width="34" height="34" rx="5" stroke="{W}" stroke-width="5"/>',
+    'shading_rendered': f'<circle cx="32" cy="32" r="24" fill="{W}"/><path d="M32 8A24 24 0 0 1 32 56Z" fill="{G}"/>',
+    'sculptmode_hlt': f'<circle cx="26" cy="38" r="20" fill="{O}"/><path d="M38 26L56 8" stroke="{W}" stroke-width="8"/>',
+    'editmode_hlt': mesh(W, O),
+    'brush_data': f'<path d="M44 8L56 20L30 46L18 34Z" fill="{W}"/><path d="M18 36C8 38 12 52 6 56C18 58 28 54 28 46Z" fill="{R}"/>',
+    'shapekey_data': f'<path d="M8 52C8 30 20 12 32 12S56 30 56 52" stroke="{W}" stroke-width="5"/><path d="M8 52H56" stroke="{O}" stroke-width="5"/>',
+    'driver_transform': f'<circle cx="16" cy="48" r="9" fill="{P}"/><path d="M22 42L46 18M36 16H48V28" stroke="{W}" stroke-width="5"/>',
+    'con_kinematic': f'<path d="M10 54L24 24L50 14" stroke="{W}" stroke-width="7"/><circle cx="24" cy="24" r="6" fill="{O}"/><circle cx="50" cy="14" r="6" fill="{B}"/>',
+    'light': f'<circle cx="32" cy="26" r="16" fill="{Y}"/><path d="M24 46H40M26 54H38" stroke="{W}" stroke-width="5"/>',
+    'world': f'<circle cx="32" cy="32" r="24" stroke="{B}" stroke-width="5"/><path d="M8 32H56M32 8C20 20 20 44 32 56C44 44 44 20 32 8" stroke="{B}" stroke-width="4"/>',
+    'preset': f'<path d="M14 8H50V56L32 44L14 56Z" fill="{O}"/>',
+    'auto': f'<path d="M36 4L14 36H30L26 60L50 26H34Z" fill="{Y}"/>',
+    'normals_face': f'<path d="M6 46L26 32H58L38 46Z" fill="{G}"/>' + arrow("M32 40V8M24 16L32 8L40 16", B, 5),
+    'normals_vertex_face': f'<path d="M6 46L26 32H58L38 46Z" fill="{G}"/>' + arrow("M26 32V8M18 16L26 8L34 16", B, 5),
+    'sort_desc': arrow("M14 8V54M6 46L14 54L22 46", W, 5) + f'<path d="M30 14H58M30 28H50M30 42H42" stroke="{W}" stroke-width="5"/>',
+    'sortalpha': f'<path d="M8 50L18 14L28 50M11 38H25" stroke="{W}" stroke-width="5"/>' + arrow("M46 10V54M38 46L46 54L54 46", O, 5),
+    'sortsize': f'<rect x="6" y="40" width="12" height="16" fill="{W}"/><rect x="26" y="26" width="12" height="30" fill="{W}"/><rect x="46" y="10" width="12" height="46" fill="{O}"/>',
+    'select_extend': f'<rect x="6" y="14" width="30" height="30" rx="4" fill="{B}"/><rect x="28" y="20" width="30" height="30" rx="4" fill="{B}" opacity="0.6"/>',
+    'select_subtract': f'<rect x="6" y="14" width="30" height="30" rx="4" fill="{B}"/><rect x="28" y="20" width="30" height="30" rx="4" stroke="{G}" stroke-width="5"/>',
+    'select_intersect': f'<rect x="6" y="14" width="30" height="30" rx="4" stroke="{G}" stroke-width="5"/><rect x="28" y="20" width="30" height="30" rx="4" stroke="{G}" stroke-width="5"/><rect x="28" y="20" width="8" height="24" fill="{B}"/>',
+    'filter': f'<path d="M6 10H58L38 34V54L26 48V34Z" fill="{W}"/>',
+    'con_trackto': f'<circle cx="46" cy="18" r="10" stroke="{O}" stroke-width="5"/><circle cx="46" cy="18" r="3" fill="{O}"/>' + arrow("M10 54L38 26", W, 6),
+    'pause': f'<path d="M22 12V52M42 12V52" stroke="{W}" stroke-width="10"/>',
+    'con_floor': f'<path d="M4 52H60" stroke="{O}" stroke-width="6"/><circle cx="32" cy="30" r="14" fill="{W}"/>',
+    'gp_select_strokes': f'<path d="M8 46C20 14 36 54 56 18" stroke="{N}" stroke-width="6"/>',
+    'hand': f'<path d="M18 34V18A4 4 0 0 1 26 18V30V12A4 4 0 0 1 34 12V30V16A4 4 0 0 1 42 16V32V24A4 4 0 0 1 50 24V40C50 52 42 58 32 58C24 58 18 52 14 44L10 36A4 4 0 0 1 18 34Z" fill="{W}"/>',
+    'curves': f'<path d="M12 58C12 40 20 30 20 8M26 58C26 40 34 30 34 8M40 58C40 40 48 30 48 8" stroke="{N}" stroke-width="5"/>',
+    'outliner_ob_curve': curve(),
+    'driver_distance': f'<circle cx="12" cy="32" r="7" fill="{P}"/><circle cx="52" cy="32" r="7" fill="{P}"/><path d="M20 32H44" stroke="{W}" stroke-width="5" stroke-dasharray="6 5"/>',
+    'group_vertex': f'<path d="M10 50L22 14L54 22L44 54Z" stroke="{G}" stroke-width="4"/><circle cx="10" cy="50" r="6" fill="{R}"/><circle cx="22" cy="14" r="6" fill="{R}"/><circle cx="54" cy="22" r="6" fill="{B}"/><circle cx="44" cy="54" r="6" fill="{B}"/>',
+    'image_plane': f'<path d="M6 46L20 18H58L44 46Z" fill="{W}"/><path d="M14 42L26 30L34 38L42 32L48 42" stroke="{B}" stroke-width="4"/>',
+    'image': f'<rect x="6" y="10" width="52" height="44" rx="5" stroke="{W}" stroke-width="5"/><path d="M8 46L22 32L34 44L44 36L56 46" stroke="{B}" stroke-width="5"/>',
+    'ipo_constant': f'<path d="M6 44H30V20H58" stroke="{B}" stroke-width="6"/>',
+    'linenumbers_on': f'<path d="M10 12V24M8 34H16L8 46H16" stroke="{O}" stroke-width="4"/><path d="M26 18H56M26 40H56" stroke="{W}" stroke-width="5"/>',
+    'mesh_cube': f'<path d="M10 20L32 8L54 20V44L32 56L10 44Z M10 20L32 32L54 20M32 32V56" stroke="{W}" stroke-width="5"/>',
+    'mesh_grid': f'<rect x="8" y="8" width="48" height="48" rx="3" stroke="{W}" stroke-width="4"/><path d="M8 24H56M8 40H56M24 8V56M40 8V56" stroke="{W}" stroke-width="3"/>',
+    'grid': f'<rect x="8" y="8" width="48" height="48" rx="3" stroke="{W}" stroke-width="4"/><path d="M8 24H56M8 40H56M24 8V56M40 8V56" stroke="{W}" stroke-width="3"/>',
+    'mesh_icosphere': f'<circle cx="32" cy="32" r="24" stroke="{W}" stroke-width="5"/><path d="M32 8L14 44H50ZM14 44L32 56L50 44" stroke="{W}" stroke-width="4"/>',
+    'mesh_uvsphere': f'<circle cx="32" cy="32" r="24" stroke="{W}" stroke-width="5"/><ellipse cx="32" cy="32" rx="24" ry="9" stroke="{W}" stroke-width="4"/><ellipse cx="32" cy="32" rx="9" ry="24" stroke="{W}" stroke-width="4"/>',
+    'sphere': f'<circle cx="32" cy="32" r="24" fill="{W}"/><circle cx="24" cy="24" r="7" fill="{B}"/>',
+    'cone': f'<path d="M32 6L12 52H52Z" stroke="{W}" stroke-width="5"/>',
+    'mod_boolean': f'<circle cx="24" cy="32" r="16" fill="{W}"/><circle cx="40" cy="32" r="16" fill="{O}" opacity="0.85"/>',
+    'normals_vertex': f'<path d="M6 46L26 32H58L38 46Z" fill="{G}"/><circle cx="26" cy="32" r="5" fill="{O}"/>' + arrow("M26 32V8M18 16L26 8L34 16", B, 5),
+    'outliner_ob_force_field': f'<circle cx="32" cy="32" r="6" fill="{O}"/><circle cx="32" cy="32" r="16" stroke="{B}" stroke-width="4"/><circle cx="32" cy="32" r="26" stroke="{B}" stroke-width="3" stroke-dasharray="6 5"/>',
+    'outliner_ob_pointcloud': f'<circle cx="16" cy="20" r="6" fill="{N}"/><circle cx="36" cy="14" r="6" fill="{N}"/><circle cx="50" cy="30" r="6" fill="{N}"/><circle cx="26" cy="36" r="6" fill="{N}"/><circle cx="42" cy="50" r="6" fill="{N}"/><circle cx="14" cy="50" r="6" fill="{N}"/>',
+    'particle_point': f'<circle cx="32" cy="32" r="10" fill="{O}"/>',
+    'pivot_median': f'<circle cx="14" cy="16" r="6" fill="{W}"/><circle cx="50" cy="20" r="6" fill="{W}"/><circle cx="30" cy="50" r="6" fill="{W}"/><circle cx="31" cy="28" r="6" fill="{O}"/>',
+    'snap_on': f'<path d="M14 8V32A18 18 0 0 0 50 32V8" stroke="{R}" stroke-width="9"/><path d="M14 8V18M50 8V18" stroke="{W}" stroke-width="9"/>',
+    'solo_off': f'<path d="M32 6L39 23L57 24L43 36L48 54L32 44L16 54L21 36L7 24L25 23Z" stroke="{G}" stroke-width="4"/>',
+    'sorttime': clock(W, B),
+    'speaker': f'<path d="M8 24H20L34 10V54L20 40H8Z" fill="{W}"/><path d="M42 22C48 28 48 36 42 42M48 14C58 24 58 40 48 50" stroke="{B}" stroke-width="5"/>',
+    'tool_settings': gear(),
+    'properties': gear(),
+    'scene_data': f'<path d="M6 48L22 24L34 40L44 28L58 48Z" fill="{W}"/><circle cx="46" cy="14" r="6" fill="{Y}"/>',
+    'scene': f'<path d="M6 48L22 24L34 40L44 28L58 48Z" fill="{W}"/><circle cx="46" cy="14" r="6" fill="{Y}"/>',
+    'tpaint_hlt': f'<path d="M44 8L56 20L30 46L18 34Z" fill="{W}"/><path d="M18 36C8 38 12 52 6 56C18 58 28 54 28 46Z" fill="{O}"/>',
+    'url': f'<circle cx="32" cy="32" r="24" stroke="{B}" stroke-width="5"/><path d="M8 32H56M32 8C20 20 20 44 32 56C44 44 44 20 32 8" stroke="{B}" stroke-width="4"/>',
+    'xray': f'<rect x="6" y="14" width="32" height="32" rx="4" fill="{W}" opacity="0.5"/><rect x="26" y="20" width="32" height="32" rx="4" stroke="{W}" stroke-width="5"/>',
+    'cursor': f'<circle cx="32" cy="32" r="16" stroke="{R}" stroke-width="5" stroke-dasharray="8 5"/><path d="M32 4V20M32 44V60M4 32H20M44 32H60" stroke="{W}" stroke-width="4"/>',
+    'text': f'<path d="M10 12H54M32 12V56" stroke="{W}" stroke-width="8"/>',
+    'output': f'<rect x="6" y="18" width="40" height="32" rx="5" fill="{W}"/><path d="M46 28L58 20V48L46 40Z" fill="{W}"/>',
+    'copy_id': f'<rect x="20" y="20" width="36" height="36" rx="5" fill="{B}"/><rect x="8" y="8" width="36" height="36" rx="5" stroke="{W}" stroke-width="5"/>',
+    'window': f'<rect x="6" y="10" width="52" height="44" rx="5" stroke="{W}" stroke-width="5"/><path d="M6 22H58" stroke="{W}" stroke-width="5"/>',
+    'project': arrow("M6 32H40M28 20L40 32L28 44", O, 6) + f'<path d="M50 10V54" stroke="{W}" stroke-width="6"/>',
+    'user': f'<circle cx="32" cy="20" r="11" fill="{W}"/><path d="M10 58C10 40 54 40 54 58Z" fill="{W}"/>',
+    'mouse_lmb': f'<rect x="16" y="6" width="32" height="52" rx="16" stroke="{W}" stroke-width="5"/><path d="M16 22A16 16 0 0 1 32 6V26H16Z" fill="{O}"/>',
+}
+_BONE = bone(18, 46, 46, 18, W, 8)
+for _n in ('bone_data', 'armature_data', 'outliner_data_armature', 'group_bone'):
+    INNER[_n] = _BONE
+for _n, _b in INNER.items():
+    ICONS['b_' + _n] = _b
+
 here = os.path.dirname(os.path.abspath(__file__))
 for name, body in ICONS.items():
     with open(os.path.join(here, name + ".svg"), "w", encoding="utf-8") as fh:

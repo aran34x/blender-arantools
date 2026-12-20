@@ -320,8 +320,9 @@ def tools_matching(search):
 
 
 def draw_tool(tool, layout, context):
-    """Draw one tool's UI into layout (N-panel)."""
-    getattr(_TOOL_DRAWS, tool[5])(layout, context)
+    """Draw one tool's UI into layout (N-panel). The layout is wrapped so
+    the stock icons inside the tool come out as our own (ui_kit.IconLayout)."""
+    getattr(_TOOL_DRAWS, tool[5])(ui_kit.wrap_layout(layout), context)
 
 
 def tool_open(scene, tool_id):

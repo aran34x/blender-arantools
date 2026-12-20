@@ -1186,6 +1186,14 @@ editor of cards, tools_window.py / tools_cards.py) was removed at his request
   Always go through `ui_kit.ikw(name, fallback)` so a missing icon degrades
   to Blender's. Button icons stay about 16-20 px whatever the button size:
   big clickable picture tiles are not possible in a panel.
+- **Icons inside the tools**: `draw_tool` wraps the layout in
+  `ui_kit.IconLayout`, which swaps every stock icon a tool asks for
+  (`icon='MESH_DATA'`, and the item icons of an expanded enum, redrawn as
+  `prop_enum` buttons) for `icons/b_<stock name lower>.png` when it exists.
+  Tools keep writing Blender's names; to restyle one, draw `b_<name>` in
+  make_icons.py (`INNER`). `_KEEP` lists stock icons left alone (fold arrows,
+  check boxes). Don't type-check layouts (`isinstance(layout, UILayout)`) in
+  tool code: it gets the wrapper.
 - **Shared pieces** in `ui_kit`: `tool_header`, `chips` ("what is missing"
   row), `primary` (main button, one height everywhere: `PRIMARY_SCALE`).
   Tools are being moved onto them section by section; a tool's settings and
