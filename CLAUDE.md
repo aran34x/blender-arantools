@@ -473,3 +473,32 @@ obj.aranrig: modules, groups   +   placed in Edit            →   controls (c_*
   built with Auto-Rig Pro's names, not on a real Auto-Rig Pro rig. Spec: the "Custom rigging system
   specification" doc (phases 2-4 are not built: Unreal exporter, converter
   from Auto-Rig Pro, twist bones, face, retargeting).
+
+# Panels: sections, tiles, icons (ui_kit.py)
+
+Every tool is drawn by one function (`_ToolDraws._draw_t_<tool>`), hosted by
+the N-panel (`ARANTOOLS_PT_main`) and by the Aran Tools window.
+
+- **Sections**: `_SECTIONS` (12) are shared by the N-panel and the window.
+  The N-panel's old 17 tabs are gone; `_OLD_TABS` maps a remembered old tab
+  to its section. `Scene.arantools_active_tab` holds the section id.
+- **N-panel layout**: search row, section strip (2 x 6 icon buttons,
+  `arantools.npanel_section`), pinned tools as folding boxes, then the
+  section's tools as tiles (`arantools.npanel_tool`, two per row, grouped by
+  `_SECTION_GROUPS`, short names in `_TILE_NAMES`) and the open tool(s) under
+  them. A tile click opens that tool and closes the others of the section
+  (`_ALWAYS_OPEN` stay; Ctrl / Shift click keeps the others). A section of
+  one tool, or of small tools only, is drawn open without tiles. The open
+  flag is still `Scene.arantools_open_<tool id>` (every tool has one now).
+- **Icons**: PNGs in `icons/`, written by `icons/src/make_icons.py` and
+  rendered by `icons/src/render_icons.js` (dev only, not shipped). Names:
+  `sec_<section id lower>`, `<tool id>`, `a_<shared action>`. A new tool
+  needs an icon named after its id, else it falls back to its built-in icon.
+  Always go through `ui_kit.ikw(name, fallback)` so a missing icon degrades
+  to Blender's. Button icons stay about 16-20 px whatever the button size:
+  big clickable picture tiles are not possible in a panel.
+- **Shared pieces** in `ui_kit`: `tool_header`, `chips` ("what is missing"
+  row), `primary` (main button, one height everywhere: `PRIMARY_SCALE`).
+  Tools are being moved onto them section by section; a tool's settings and
+  operators never change in that work, only its draw code. Plan and status:
+  the "Aran Tools: icon based UI evaluation" doc.

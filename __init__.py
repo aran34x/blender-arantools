@@ -1,7 +1,7 @@
 bl_info = {
     "name": "Aran Tools",
     "author": "Aran",
-    "version": (0, 2, 10),
+    "version": (0, 2, 11),
     "blender": (3, 0, 0),
     "location": "View3D > Sidebar > Aran Tools",
     "description": "A collection of rigging, weight, organization, animation, and naming tools.",
@@ -54,6 +54,7 @@ from . import scene_rescale
 from . import texture_paint
 from . import volume_paint
 from . import skin_simulator
+from . import ui_kit
 from . import tools_window
 from . import aran_rig
 import importlib as _importlib
@@ -180,8 +181,8 @@ _TOOL_REGISTRY = [
     ('vcol_flow',      'Vertex Color Flow',      'Bake the tangents of a drawn curve (one or many splines) into a vertex color on a mesh, as a flow direction. Smoothable, with a moving-arrow debug view that reads the vertex color', 'BAKING', 'GROUP_VCOL', '_draw_t_vcol_flow', False),
 ]
 
-# Only collapsible (non-small) tools need a BoolProperty
-_OPEN_TOOL_IDS = [entry[0] for entry in _TOOL_REGISTRY if not entry[6]]
+# Every tool has an "open" flag: its tile in the N-panel, its fold when pinned.
+_OPEN_TOOL_IDS = [entry[0] for entry in _TOOL_REGISTRY]
 
 
 class ARANTOOLS_OT_clear_search(bpy.types.Operator):
@@ -219,74 +220,94 @@ _TAB_VALUES = tuple(s[0] for s in _SECTIONS)
 
 _TOOL_BY_ID = {t[0]: t for t in _TOOL_REGISTRY}
 
-# ── The N-panel: its own 14 tabs, every tool drawn in full ──────────────────
-# (id, label, icon, colour icon, enum number). The Aran Tools window has its
-# own, fewer sections (_SECTIONS); the N-panel keeps the tabs it always had.
-_NPANEL_TABS = [
-    ('MODELING',     'Modeling',             'EDITMODE_HLT',       'COLORSET_10_VEC', 11),
-    ('ARANRIG',      'Aran Rig',             'OUTLINER_OB_ARMATURE', 'COLORSET_06_VEC', 16),
-    ('RIGGING',      'Rigging',              'ARMATURE_DATA',      'COLORSET_11_VEC', 0),
-    ('WEIGHT',       'Weight Tools',         'MOD_VERTEX_WEIGHT',  'COLORSET_02_VEC', 1),
-    ('HAIRCARDS',    'Haircards & Feathers', 'STRANDS',            'COLORSET_01_VEC', 9),
-    ('ORGANIZATION', 'Organization',         'OUTLINER',           'COLORSET_06_VEC', 2),
-    ('EXPORT',       'Export',               'EXPORT',             'COLORSET_12_VEC', 3),
-    ('BAKING',       'Baking',               'NORMALS_FACE',       'COLORSET_09_VEC', 4),
-    ('TEXPAINT',     'Texture Paint',        'TPAINT_HLT',         'COLORSET_15_VEC', 14),
-    ('SKINS',        'Skins',                'SHADING_RENDERED',   'COLORSET_02_VEC', 15),
-    ('NAMING',       'Naming',               'SORTALPHA',          'COLORSET_03_VEC', 5),
-    ('ANIMATION',    'Animation',            'ANIM',               'COLORSET_05_VEC', 6),
-    ('TREE',         'Tree Tools',           'OUTLINER_OB_CURVES', 'COLORSET_04_VEC', 7),
-    ('EXTRAS',       'Extras',               'PLUS',               'COLORSET_07_VEC', 8),
-    ('DATABAKE',     'Data Bake',            'GROUP_VCOL',         'COLORSET_08_VEC', 10),
-    ('ARANENGINE',   'Aran Engine',          'WORLD',              'COLORSET_13_VEC', 12),
-    ('SCENE',        'Scene Tools',          'SCENE_DATA',         'COLORSET_14_VEC', 13),
-]
-_NPANEL_TAB_INFO = {t[0]: t for t in _NPANEL_TABS}
-_NPANEL_TAB_VALUES = tuple(t[0] for t in _NPANEL_TABS)
-
-# The tools of every N-panel tab, in the order they are drawn.
-_NPANEL_TOOLS = {
-    'ARANENGINE': ['engine_level', 'engine_object', 'engine_send_list', 'engine_collection'],
-    'SCENE': ['rescale_scene'],
-    'MODELING': ['edge_lining', 'brick_damage'],
-    'ARANRIG': ['aran_rig'],
-    'RIGGING': ['select_deform', 'snap_bones', 'auto_weights', 'feather_rigger', 'join_bind', 'weight_pointer', 'island_flatten'],
-    'WEIGHT': ['auto_weights', 'smart_transfer', 'sync_vgroups', 'unify_island', 'island_copy', 'contact_flood', 'island_rigid'],
-    'ORGANIZATION': ['batch_rig', 'coll_baker', 'mod_sync', 'match_bounds'],
-    'TREE': ['tree'],
-    'EXPORT': ['arp_export', 'export_sets'],
-    'BAKING': ['normal_bake', 'multires_setup', 'decal_projector', 'body_uv'],
-    'TEXPAINT': ['texture_paint', 'volume_paint'],
-    'SKINS': ['skin_simulator'],
-    'NAMING': ['seq_namer', 'bone_renamer'],
-    'ANIMATION': ['anim_org', 'cycle_tool', 'ballistic', 'pose_walk', 'cartoonize', 'spring_smooth', 'inertia_fix', 'jiggle_bake', 'wave_bake', 'mirror_anim', 'noise_bones', 'anim_loop'],
-    'EXTRAS': ['tree_rings', 'primitive_buildings', 'tree_retopo'],
-    'HAIRCARDS': ['feather_cards', 'body_uv'],
-    'DATABAKE': ['vcol_flow'],
+# ── The N-panel: the same 12 sections as the window, tools as tiles ─────────
+# The N-panel used to have 17 tabs of its own. A tab remembered from then
+# opens the section its tools moved to.
+_OLD_TABS = {
+    'WEIGHT': 'RIGGING', 'ORGANIZATION': 'SCENE', 'NAMING': 'SCENE',
+    'EXTRAS': 'TREE', 'DATABAKE': 'BAKING', 'ARANENGINE': 'ENGINE',
 }
-_NPANEL_TAB_OF = {tid: tab for tab, ids in _NPANEL_TOOLS.items() for tid in ids}
 
-# Collapse All leaves these open (the action list stays in sight).
+# Tiles of a section, in named groups. Tools of the section that are in no
+# group follow under "More", so a new tool always shows up.
+_SECTION_GROUPS = {
+    'RIGGING': [
+        ('Bind', ['auto_weights', 'smart_transfer', 'join_bind', 'island_rigid',
+                  'feather_rigger', 'weight_pointer']),
+        ('Weights', ['island_flatten', 'unify_island', 'island_copy', 'contact_flood',
+                     'sync_vgroups']),
+        ('Bones', ['select_deform', 'snap_bones']),
+    ],
+    'ANIMATION': [
+        ('Make Motion', ['cycle_tool', 'pose_walk', 'wave_bake']),
+        ('Polish', ['ballistic', 'cartoonize', 'spring_smooth', 'inertia_fix',
+                    'jiggle_bake', 'noise_bones']),
+        ('Manage', ['anim_org', 'mirror_anim', 'anim_loop']),
+    ],
+    'SCENE': [
+        ('Scene', ['rescale_scene', 'match_bounds', 'mod_sync']),
+        ('Collections', ['batch_rig', 'coll_baker']),
+        ('Naming', ['seq_namer', 'bone_renamer']),
+    ],
+}
+
+# Short names for the tiles (two per row in a narrow sidebar).
+_TILE_NAMES = {
+    'auto_weights': "Auto Weights", 'smart_transfer': "Smart Transfer",
+    'island_rigid': "Rigid by Island", 'weight_pointer': "From Pointer",
+    'island_flatten': "Flatten Islands", 'unify_island': "Unify Islands",
+    'island_copy': "Island Copy", 'contact_flood': "Contact Flood",
+    'sync_vgroups': "Sync Groups", 'select_deform': "Select Deform",
+    'snap_bones': "Snap to Empties", 'anim_org': "Actions",
+    'spring_smooth': "Spring Smooth", 'jiggle_bake': "Jiggle Bake",
+    'wave_bake': "Serpentine Wave", 'anim_loop': "Loop Tools",
+    'mirror_anim': "Mirror Anim", 'batch_rig': "Batch Rig",
+    'match_bounds': "Match Bounds", 'seq_namer': "Sequence Namer",
+    'coll_baker': "Collection Baker", 'normal_bake': "Normal Baker",
+    'multires_setup': "Multires Setup", 'decal_projector': "Texture Projector",
+    'vcol_flow': "Vertex Flow", 'tree_rings': "Ring Spiral",
+    'tree_retopo': "Branch Retopo", 'primitive_buildings': "Buildings",
+    'arp_export': "Batch Export", 'export_sets': "Export Sets",
+    'feather_cards': "Feather Objects", 'body_uv': "Body UV",
+    'engine_object': "Object", 'engine_collection': "Collection",
+}
+
+# Opening another tool leaves these open (the action list stays in sight).
 _ALWAYS_OPEN = {'anim_org'}
 
 
 def npanel_tab(scene):
+    """The N-panel's section."""
     v = getattr(scene, 'arantools_active_tab', '')
-    return v if v in _NPANEL_TAB_INFO else 'HAIRCARDS'
+    return v if v in _SECTION_INFO else 'HAIRCARDS'
 
 
-def npanel_tools(tab):
-    out = [_TOOL_BY_ID[t] for t in _NPANEL_TOOLS.get(tab, ()) if t in _TOOL_BY_ID]
-    # A tool added later without an N-panel tab still shows up somewhere.
-    if tab == 'EXTRAS':
-        out += [t for t in _TOOL_REGISTRY if t[0] not in _NPANEL_TAB_OF]
+def section_groups(section):
+    """[(group name or "", [tool, ...])]: the tiles of a section."""
+    tools = tools_in(section)
+    groups = _SECTION_GROUPS.get(section)
+    if not groups:
+        return [("", tools)]
+    by_id = {t[0]: t for t in tools}
+    out, seen = [], set()
+    for name, ids in groups:
+        ts = [by_id[i] for i in ids if i in by_id]
+        seen.update(t[0] for t in ts)
+        if ts:
+            out.append((name, ts))
+    rest = [t for t in tools if t[0] not in seen]
+    if rest:
+        out.append(("More", rest))
     return out
 
 
+def npanel_tools(section):
+    return [t for _name, ts in section_groups(section) for t in ts]
+
+
 def section_of(scene):
-    """The Aran Tools window's section that goes with the N-panel's tab."""
-    tools = npanel_tools(npanel_tab(scene))
-    return tools[0][3] if tools and tools[0][3] in _SECTION_INFO else _SECTIONS[0][0]
+    """The Aran Tools window's section that goes with the N-panel's."""
+    return npanel_tab(scene)
 
 
 def tools_in(section):
@@ -301,6 +322,16 @@ def tools_matching(search):
 def draw_tool(tool, layout, context):
     """Draw one tool's UI into layout (N-panel and Aran Tools window)."""
     getattr(_TOOL_DRAWS, tool[5])(layout, context)
+
+
+def tool_open(scene, tool_id):
+    return bool(getattr(scene, f'arantools_open_{tool_id}', False))
+
+
+def _redraw_all(context):
+    for win in context.window_manager.windows:
+        for area in win.screen.areas:
+            area.tag_redraw()
 
 
 # ── Tools pinned to the N-panel (the artist's own pick, kept across files) ──
@@ -350,28 +381,117 @@ class ARANTOOLS_OT_npanel_pin(bpy.types.Operator):
                 json.dump({"pins": pins}, fh)
         except OSError:
             pass
-        for win in context.window_manager.windows:
-            for area in win.screen.areas:
-                area.tag_redraw()
+        _redraw_all(context)
         return {'FINISHED'}
 
 
 class ARANTOOLS_OT_npanel_collapse_all(bpy.types.Operator):
-    """Collapse every tool of the N-panel (Animation Organization stays open, so the action list remains in sight)"""
+    """Close every tool of the N-panel"""
     bl_idname = "arantools.npanel_collapse_all"
-    bl_label = "Collapse All"
+    bl_label = "Close All Tools"
     bl_options = {'INTERNAL'}
 
     def execute(self, context):
         scene = context.scene
         for tool_id in _OPEN_TOOL_IDS:
             prop = f'arantools_open_{tool_id}'
-            if tool_id in _ALWAYS_OPEN:
-                continue
             if getattr(scene, prop, False):
                 setattr(scene, prop, False)
         for area in context.screen.areas:
             area.tag_redraw()
+        return {'FINISHED'}
+
+
+class ARANTOOLS_OT_npanel_section(bpy.types.Operator):
+    bl_idname = "arantools.npanel_section"
+    bl_label = "Section"
+    bl_options = {'INTERNAL'}
+
+    section: bpy.props.StringProperty(options={'HIDDEN'})
+
+    @classmethod
+    def description(cls, context, properties):
+        info = _SECTION_INFO.get(properties.section)
+        if info is None:
+            return "Section"
+        names = ", ".join(t[1] for t in tools_in(info[0]))
+        return f"{info[1]}: {names}"
+
+    def execute(self, context):
+        if self.section not in _SECTION_INFO:
+            return {'CANCELLED'}
+        context.scene.arantools_active_tab = self.section
+        _redraw_all(context)
+        return {'FINISHED'}
+
+
+class ARANTOOLS_OT_npanel_tool(bpy.types.Operator):
+    bl_idname = "arantools.npanel_tool"
+    bl_label = "Open Tool"
+    bl_options = {'INTERNAL'}
+
+    tool: bpy.props.StringProperty(options={'HIDDEN'})
+    keep: bpy.props.BoolProperty(options={'HIDDEN', 'SKIP_SAVE'})
+
+    @classmethod
+    def description(cls, context, properties):
+        t = _TOOL_BY_ID.get(properties.tool)
+        if t is None:
+            return "Open this tool"
+        return (f"{t[1]}: {t[2]}.\n"
+                "Click: open this tool (the one that was open closes). "
+                "Ctrl click: open it next to the others")
+
+    def invoke(self, context, event):
+        self.keep = bool(event.ctrl or event.shift)
+        return self.execute(context)
+
+    def execute(self, context):
+        t = _TOOL_BY_ID.get(self.tool)
+        if t is None:
+            return {'CANCELLED'}
+        scene = context.scene
+        prop = f'arantools_open_{t[0]}'
+        opening = not getattr(scene, prop, False)
+        if opening and not self.keep:
+            for other in tools_in(t[3]):
+                if other[0] == t[0] or other[0] in _ALWAYS_OPEN:
+                    continue
+                oprop = f'arantools_open_{other[0]}'
+                if getattr(scene, oprop, False):
+                    setattr(scene, oprop, False)
+        setattr(scene, prop, opening)
+        _redraw_all(context)
+        return {'FINISHED'}
+
+
+class ARANTOOLS_OT_tool_help(bpy.types.Operator):
+    bl_idname = "arantools.tool_help"
+    bl_label = "About This Tool"
+    bl_options = {'INTERNAL'}
+
+    tool: bpy.props.StringProperty(options={'HIDDEN'})
+
+    @classmethod
+    def description(cls, context, properties):
+        t = _TOOL_BY_ID.get(properties.tool)
+        return t[2] if t is not None else "What this tool does"
+
+    def execute(self, context):
+        t = _TOOL_BY_ID.get(self.tool)
+        if t is None:
+            return {'CANCELLED'}
+        lines = ui_kit.wrap(t[2])
+
+        def draw(menu, _context):
+            for line in lines:
+                menu.layout.label(text=line)
+
+        kw = ui_kit.ikw(t[0], t[4])
+        if 'icon' in kw:
+            context.window_manager.popup_menu(draw, title=t[1], icon=kw['icon'])
+        else:
+            context.window_manager.popup_menu(draw, title=t[1])
         return {'FINISHED'}
 
 
@@ -391,101 +511,120 @@ class ARANTOOLS_PT_main(Panel):
         row.prop(scene, 'arantools_search', text="", icon='VIEWZOOM')
         if scene.arantools_search:
             row.operator("arantools.clear_search", text="", icon='X')
-        row.operator("arantools.npanel_collapse_all", text="", icon='TRIA_RIGHT')
-        row.operator("arantools.open_tools_window", text="", icon='WINDOW').tool = ""
+        ui_kit.op(row, "arantools.npanel_collapse_all", "", 'a_close', 'TRIA_RIGHT')
+        ui_kit.op(row, "arantools.open_tools_window", "", 'a_window', 'WINDOW').tool = ""
+        ui_kit.op(row, "arantools.reload_addon", "", 'a_refresh', 'FILE_REFRESH')
 
         search = scene.arantools_search.strip().lower()
         if search:
             self._draw_search(layout, scene, context, search)
             return
 
-        # ── Active section name ───────────────────────────────────────────
-        active_tab = npanel_tab(scene)
-        _sid, tab_name, tab_icon, _color, _num = _NPANEL_TAB_INFO[active_tab]
-        layout.label(text=tab_name, icon=tab_icon)
-        layout.separator(factor=0.5)
+        # ── Section strip: two rows of coloured icons ─────────────────────
+        active = npanel_tab(scene)
+        strip = layout.grid_flow(row_major=True, columns=6, even_columns=True,
+                                 even_rows=True, align=True)
+        strip.scale_y = ui_kit.STRIP_SCALE
+        for sec in _SECTIONS:
+            strip.operator("arantools.npanel_section", text="", depress=(sec[0] == active),
+                           **ui_kit.section_ikw(sec)).section = sec[0]
 
-        main_row = layout.row()
-
-        # ── Vertical icon tabs on the left with color coding ──────────────
-        tab_col = main_row.column(align=True)
-        tab_col.scale_x = 1.3
-        tab_col.scale_y = 1.3
-
-        for tab_value, _label, tab_icon, color_icon, _num in _NPANEL_TABS:
-            row = tab_col.row(align=True)
-            color_sub = row.row()
-            color_sub.scale_x = 0.4
-            color_sub.label(text="", icon=color_icon)
-            row.prop_enum(scene, 'arantools_active_tab', tab_value, text="", icon=tab_icon)
-
-        tab_col.separator()
-        tab_col.operator("arantools.reload_addon", text="", icon='FILE_REFRESH')
-
-        # ── Content area — collapsible tool sections ──────────────────────
-        content_col = main_row.column()
-        # Pinned tools first, whatever the section.
+        # ── Pinned tools first, whatever the section ──────────────────────
         pins = [_TOOL_BY_ID[t] for t in npanel_pins() if t in _TOOL_BY_ID]
         if pins:
-            content_col.label(text="Pinned", icon='SOLO_ON')
+            ui_kit.label(layout, "Pinned", 'a_pin_on', 'SOLO_ON')
             for tool in pins:
-                box, expanded = self._section(content_col, scene, tool[0], tool[1], tool[4], tool[6],
-                                              pinned=True)
+                box, expanded = self._section(layout, scene, tool, pinned=True)
                 if expanded:
                     draw_tool(tool, box, context)
-            content_col.separator()
-            content_col.label(text=tab_name, icon=tab_icon)
+            layout.separator()
         pinned_ids = {t[0] for t in pins}
-        for tool in npanel_tools(active_tab):
-            if tool[0] in pinned_ids:
-                continue
-            box, expanded = self._section(content_col, scene, tool[0], tool[1], tool[4], tool[6])
-            if expanded:
+
+        sec = _SECTION_INFO[active]
+        layout.label(text=sec[1], **ui_kit.section_ikw(sec))
+        groups = [(name, [t for t in ts if t[0] not in pinned_ids])
+                  for name, ts in section_groups(active)]
+        tools = [t for _name, ts in groups for t in ts]
+        if not tools:
+            if pinned_ids:
+                layout.label(text="Every tool of this section is pinned above.")
+            return
+
+        # A section of one tool, or of small tools only: no tiles, all drawn.
+        if len(tools) == 1 or all(t[6] for t in tools):
+            for tool in tools:
+                box = layout.box()
+                ui_kit.tool_header(box, tool, close=False)
                 draw_tool(tool, box, context)
+            return
+
+        # ── Tool tiles ────────────────────────────────────────────────────
+        col = layout.column(align=True)
+        for name, ts in groups:
+            if not ts:
+                continue
+            if name:
+                sub = col.row()
+                sub.enabled = False
+                sub.label(text=name)
+            grid = col.grid_flow(row_major=True, columns=2, even_columns=True,
+                                 even_rows=True, align=True)
+            grid.scale_y = 1.15
+            for tool in ts:
+                grid.operator("arantools.npanel_tool",
+                              text=_TILE_NAMES.get(tool[0], tool[1]),
+                              depress=tool_open(scene, tool[0]),
+                              **ui_kit.tool_ikw(tool)).tool = tool[0]
+            col.separator(factor=0.6)
+
+        # ── The open tool(s) ──────────────────────────────────────────────
+        opened = [t for t in tools if tool_open(scene, t[0])]
+        if not opened:
+            row = layout.row()
+            row.enabled = False
+            row.label(text="Pick a tool above.")
+        for tool in opened:
+            box = layout.box()
+            ui_kit.tool_header(box, tool)
+            draw_tool(tool, box, context)
 
     # ── Helpers ───────────────────────────────────────────────────────────────
 
-    def _section(self, layout, scene, tool_id, label, icon, is_small=False, pinned=False):
-        """Draw a section header. Returns (box, is_expanded).
-
-        Small tools are always expanded with no collapse toggle.
-        Collapsible tools show a tooltip (the tool description) on the toggle.
-        """
+    def _section(self, layout, scene, tool, pinned=False):
+        """A folding box for one tool (pinned tools, search results).
+        Returns (box, is_expanded). Small tools have no fold."""
+        tool_id, label, is_small = tool[0], tool[1], tool[6]
         box = layout.box()
         row = box.row(align=True)
         if is_small:
-            row.label(text=label, icon=icon)
-            if pinned:
-                self._unpin_button(row, tool_id)
-            return box, True
-        prop_name = f'arantools_open_{tool_id}'
-        expanded = getattr(scene, prop_name, True)
-        row.prop(scene, prop_name, text="",
-                 icon='TRIA_DOWN' if expanded else 'TRIA_RIGHT', emboss=False)
-        row.label(text=label, icon=icon)
-        if pinned:
-            self._unpin_button(row, tool_id)
-        return box, expanded
-
-    @staticmethod
-    def _unpin_button(row, tool_id):
+            expanded = True
+        else:
+            prop_name = f'arantools_open_{tool_id}'
+            expanded = getattr(scene, prop_name, True)
+            row.prop(scene, prop_name, text="",
+                     icon='TRIA_DOWN' if expanded else 'TRIA_RIGHT', emboss=False)
+        row.label(text=label, **ui_kit.tool_ikw(tool))
         sub = row.row(align=True)
         sub.alignment = 'RIGHT'
-        sub.operator("arantools.npanel_pin", text="", icon='SOLO_ON',
-                     emboss=False).tool = tool_id
+        ui_kit.op(sub, "arantools.tool_help", "", 'a_help', 'QUESTION', emboss=False).tool = tool_id
+        is_pinned = pinned or npanel_pinned(scene, tool_id)
+        ui_kit.op(sub, "arantools.npanel_pin", "", 'a_pin_on' if is_pinned else 'a_pin',
+                  'SOLO_ON' if is_pinned else 'SOLO_OFF', emboss=False).tool = tool_id
+        return box, expanded
 
     def _draw_search(self, layout, scene, context, search):
         """Draw filtered tools from all sections matching the search term."""
+        order = [s[0] for s in _SECTIONS]
         tools = sorted(tools_matching(search),
-                       key=lambda t: _NPANEL_TAB_VALUES.index(_NPANEL_TAB_OF.get(t[0], 'EXTRAS')))
-        current_tab = None
+                       key=lambda t: order.index(t[3]) if t[3] in order else len(order))
+        current = None
         for tool in tools:
-            tab = _NPANEL_TAB_OF.get(tool[0], 'EXTRAS')
-            if tab != current_tab:
-                current_tab = tab
-                layout.label(text=_NPANEL_TAB_INFO[current_tab][1],
-                             icon=_NPANEL_TAB_INFO[current_tab][2])
-            box, expanded = self._section(layout, scene, tool[0], tool[1], tool[4], tool[6])
+            if tool[3] != current:
+                current = tool[3]
+                sec = _SECTION_INFO.get(current)
+                if sec is not None:
+                    layout.label(text=sec[1], **ui_kit.section_ikw(sec))
+            box, expanded = self._section(layout, scene, tool)
             if expanded:
                 draw_tool(tool, box, context)
         if not tools:
@@ -2489,6 +2628,9 @@ classes = [
     ARANTOOLS_OT_clear_search,
     ARANTOOLS_OT_npanel_pin,
     ARANTOOLS_OT_npanel_collapse_all,
+    ARANTOOLS_OT_npanel_section,
+    ARANTOOLS_OT_npanel_tool,
+    ARANTOOLS_OT_tool_help,
     ARANTOOLS_PT_main,
     ARANTOOLS_AddonPreferences,
 ]
@@ -2504,7 +2646,8 @@ def _load_last_tab():
     try:
         with open(_tab_file(), encoding="utf-8") as fh:
             tab = json.load(fh).get("tab")
-        return tab if tab in _NPANEL_TAB_VALUES else None
+        tab = _OLD_TABS.get(tab, tab)
+        return tab if tab in _SECTION_INFO else None
     except (OSError, ValueError, AttributeError):
         return None
 
@@ -2537,6 +2680,7 @@ def _on_load_post(*_args):
 
 
 def register():
+    ui_kit.register()
     rigging.register()
     auto_weights.register()
     animation.register()
@@ -2586,7 +2730,7 @@ def register():
 
     bpy.types.Scene.arantools_active_tab = bpy.props.EnumProperty(
         items=[(sid, "", label, icon, num)
-               for sid, label, icon, _color, num in _NPANEL_TABS],
+               for sid, label, icon, _color, num in _SECTIONS],
         default=_load_last_tab() or 'HAIRCARDS',
         update=_save_last_tab,
     )
@@ -2694,6 +2838,7 @@ def unregister():
         animation,
         auto_weights,
         rigging,
+        ui_kit,
     ):
         try:
             _mod.unregister()
