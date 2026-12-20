@@ -1,7 +1,7 @@
 bl_info = {
     "name": "Aran Tools",
     "author": "Aran",
-    "version": (0, 2, 12),
+    "version": (0, 2, 13),
     "blender": (3, 0, 0),
     "location": "View3D > Sidebar > Aran Tools",
     "description": "A collection of rigging, weight, organization, animation, and naming tools.",
@@ -521,14 +521,16 @@ class ARANTOOLS_PT_main(Panel):
             self._draw_search(layout, scene, context, search)
             return
 
-        # ── Section strip: two rows of coloured icons ─────────────────────
+        # ── Sections: a column of coloured icons on the left ──────────────
         active = npanel_tab(scene)
-        strip = layout.grid_flow(row_major=True, columns=6, even_columns=True,
-                                 even_rows=True, align=True)
+        main_row = layout.row()
+        strip = main_row.column(align=True)
+        strip.scale_x = ui_kit.STRIP_SCALE
         strip.scale_y = ui_kit.STRIP_SCALE
         for sec in _SECTIONS:
             strip.operator("arantools.npanel_section", text="", depress=(sec[0] == active),
                            **ui_kit.section_ikw(sec)).section = sec[0]
+        layout = main_row.column()
 
         # ── Pinned tools first, whatever the section ──────────────────────
         pins = [_TOOL_BY_ID[t] for t in npanel_pins() if t in _TOOL_BY_ID]
