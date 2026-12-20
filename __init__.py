@@ -1,7 +1,7 @@
 bl_info = {
     "name": "Aran Tools",
     "author": "Aran",
-    "version": (0, 2, 13),
+    "version": (0, 2, 14),
     "blender": (3, 0, 0),
     "location": "View3D > Sidebar > Aran Tools",
     "description": "A collection of rigging, weight, organization, animation, and naming tools.",
@@ -521,15 +521,17 @@ class ARANTOOLS_PT_main(Panel):
             self._draw_search(layout, scene, context, search)
             return
 
-        # ── Sections: a column of coloured icons on the left ──────────────
+        # ── Active section name, then the section column at the top left ──
         active = npanel_tab(scene)
+        sec = _SECTION_INFO[active]
+        layout.label(text=sec[1], **ui_kit.section_ikw(sec))
         main_row = layout.row()
         strip = main_row.column(align=True)
         strip.scale_x = ui_kit.STRIP_SCALE
         strip.scale_y = ui_kit.STRIP_SCALE
-        for sec in _SECTIONS:
-            strip.operator("arantools.npanel_section", text="", depress=(sec[0] == active),
-                           **ui_kit.section_ikw(sec)).section = sec[0]
+        for s_ in _SECTIONS:
+            strip.operator("arantools.npanel_section", text="", depress=(s_[0] == active),
+                           **ui_kit.section_ikw(s_)).section = s_[0]
         layout = main_row.column()
 
         # ── Pinned tools first, whatever the section ──────────────────────
@@ -543,8 +545,8 @@ class ARANTOOLS_PT_main(Panel):
             layout.separator()
         pinned_ids = {t[0] for t in pins}
 
-        sec = _SECTION_INFO[active]
-        layout.label(text=sec[1], **ui_kit.section_ikw(sec))
+        if pins:
+            layout.label(text=sec[1], **ui_kit.section_ikw(sec))
         groups = [(name, [t for t in ts if t[0] not in pinned_ids])
                   for name, ts in section_groups(active)]
         tools = [t for _name, ts in groups for t in ts]
