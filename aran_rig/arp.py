@@ -416,6 +416,7 @@ def convert(context, rig, frames=5):
     with P.busy():
         a.is_rig = True
         a.source = 'ARP'
+        a.export.engine = 'ARP'       # same FBX as before, until the artist switches
         a.size = max(top, 0.001)
         a.stage = 'ANIMATE'
         a.view = 'ANIMATE'

@@ -197,8 +197,65 @@ class ARANRIG_PG_group(PropertyGroup):
         default=(0.95, 0.6, 0.1), update=_group_changed)
 
 
+# ── export setup (used by export.py) ───────────────────────────────────────
+
+class ARANRIG_PG_export_mesh(PropertyGroup):
+    obj: PointerProperty(type=bpy.types.Object)
+    shape_keys: BoolProperty(
+        name="Shape Keys", default=True,
+        description="Export this mesh's shape keys (morph targets)")
+    apply_modifiers: BoolProperty(
+        name="Apply Modifiers", default=True,
+        description="Export this mesh with its modifiers applied. A mesh with shape keys is "
+                    "always exported without them, as Blender can't apply both")
+
+
+class ARANRIG_PG_export_file(PropertyGroup):
+    name: StringProperty(name="File", description="Name of the FBX file, without .fbx")
+    enabled: BoolProperty(name="Export", default=True,
+                          description="Write this file when exporting meshes")
+    meshes: CollectionProperty(type=ARANRIG_PG_export_mesh)
+    active_mesh: IntProperty()
+    subfolder: StringProperty(
+        name="Subfolder", description="Folder inside the export folder. Empty: the export "
+                                      "folder itself")
+
+
+class ARANRIG_PG_export(PropertyGroup):
+    folder: StringProperty(name="Folder", subtype='DIR_PATH',
+                           options={'PATH_SUPPORTS_BLEND_RELATIVE'},
+                           description="Where the FBX files are written")
+    engine: EnumProperty(
+        name="Engine",
+        items=[('ARAN', "Aran Rig", "Aran Rig's own exporter: deforming bones only, no "
+                                    "Auto-Rig Pro needed"),
+               ('ARP', "Auto-Rig Pro", "Auto-Rig Pro's exporter with these files and actions. "
+                                       "Same bone names and hierarchy as your earlier exports")],
+        default='ARAN')
+    files: CollectionProperty(type=ARANRIG_PG_export_file)
+    active_file: IntProperty()
+    units_x100: BoolProperty(
+        name="Unreal Units", default=True,
+        description="Write the character in centimetres (x100) so the skeleton arrives in "
+                    "Unreal with scale 1")
+    root_bone: BoolProperty(
+        name="Root Bone", default=True,
+        description="Put a bone named 'root' at the top of the skeleton. It follows the "
+                    "floor control, which is what Unreal reads as root motion")
+    anim_folder: StringProperty(
+        name="Animations Subfolder", default="Animations",
+        description="Folder inside the export folder for the animation files")
+    anim_prefix: StringProperty(name="Prefix", default="",
+                                description="Put in front of every animation file name")
+    anim_one_file: BoolProperty(
+        name="All in One File", default=False,
+        description="Write every ticked action into one FBX in place of one FBX per action")
+    show_options: BoolProperty(name="Options", default=False)
+
+
 class ARANRIG_PG_rig(PropertyGroup):
     is_rig: BoolProperty()
+    export: PointerProperty(type=ARANRIG_PG_export)
     source: StringProperty(
         description="'ARP': taken over from Auto-Rig Pro; its bones are never regenerated")
     convert_note: StringProperty()
@@ -237,7 +294,8 @@ class ARANRIG_PG_rig(PropertyGroup):
     uid_counter: IntProperty()
 
 
-classes = (ARANRIG_PG_module, ARANRIG_PG_group, ARANRIG_PG_rig)
+classes = (ARANRIG_PG_module, ARANRIG_PG_group, ARANRIG_PG_export_mesh,
+           ARANRIG_PG_export_file, ARANRIG_PG_export, ARANRIG_PG_rig)
 
 
 def register():
