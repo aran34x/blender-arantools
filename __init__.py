@@ -26,6 +26,7 @@ from . import cartoonize
 from . import muscle_sim
 from . import physics_preview
 from . import pose_walk
+from . import kimodo_motion
 from . import naming
 from . import weight_tools
 from . import organization
@@ -41,6 +42,7 @@ from . import tree_blend_geonode
 from . import tree_object
 from . import tree_wood_gen
 from . import tree_lod
+from . import tree_sculpt
 from . import tree_rings
 from . import tree_retopo
 from . import primitive_buildings
@@ -53,7 +55,7 @@ from . import scene_rescale
 from . import texture_paint
 from . import volume_paint
 from . import skin_simulator
-from . import tools_window
+from . import ui_kit
 import importlib as _importlib
 from . import feather_cards
 _importlib.reload(feather_cards)
@@ -156,6 +158,7 @@ _TOOL_REGISTRY = [
     ('anim_org',       'Animation Organization', 'Manage an armature\'s actions: list, create (with Fake User), and auto-set the timeline from a "_NNN" duration suffix', 'ANIMATION', 'ACTION',           '_draw_t_anim_org',       False),
     ('cycle_tool',     'Cycle Tool',             'Build looping run/walk cycles from a few settings: feet, hips, spine, neck, tail and toes, written as minimal keys. Yellow dots mark settings that make the motion jerky (hover them)', 'ANIMATION', 'CON_FLOOR', '_draw_t_cycle_tool', False),
     ('ballistic',      'Physics Pass',           'Make a rough keyed animation physical. Muscle Sim (default): a body with masses and muscles performs your keys - Stiffness, Wobble, per body part; loose parts lag and wobble, landings load the legs, jumps fly on their own momentum, loops come back seamless (Auto-Rig Pro bipeds). Quick: only the hips - balance point over the feet, no falling faster than gravity, jumps on a gravity arc with constant spin. Hover Frames: frames where something else holds the body up (thrusters) keep their keys and timing. Each animation keeps its own settings. One button, runs in the background (Esc cancels); the original is kept and can be restored', 'ANIMATION', 'PHYSICS', '_draw_t_ballistic', False),
+    ('kimodo',         'Prompt to Animation (Kimodo)', 'Type what the character should do and get the motion on your Auto-Rig Pro rig as a new action. Uses NVIDIA Kimodo text-to-motion running as a local server in its own Python (needs an NVIDIA GPU); the motion is retargeted onto the ARP FK controls automatically. Can also retarget a Kimodo BVH file', 'ANIMATION', 'ARMATURE_DATA', '_draw_t_kimodo', False),
     ('pose_walk',      'Pose to Pose',           'Walk between a few key poses: key the whole character in some poses anywhere on the floor (a T pose here, an arms-up pose 6 m away, a turned pose back at the start) and this fills the frames between with steps, turns, arm swing and weight shift, then runs the Physics Pass body on it. The poses are kept and can be restored', 'ANIMATION', 'MOD_DASH', '_draw_t_pose_walk', False),
     ('cartoonize',     'Cartoonize',             'Make keyed animation snappier with one slider: poses hold longer, the moves between them get quicker, each big move leaves fast and settles slowly into the next pose (exponential ease). Optional anticipation and overshoot. The original is kept and can be restored', 'ANIMATION', 'IPO_EXPO', '_draw_t_cartoonize', False),
     ('spring_smooth',  'Spring Smooth Curves',   'Damped-spring resample of selected pose bones\' transform curves. Smooths motion between keyframes while preserving stop points', 'ANIMATION', 'IPO_BOUNCE',     '_draw_t_spring_smooth',  False),
@@ -177,8 +180,8 @@ _TOOL_REGISTRY = [
     ('vcol_flow',      'Vertex Color Flow',      'Bake the tangents of a drawn curve (one or many splines) into a vertex color on a mesh, as a flow direction. Smoothable, with a moving-arrow debug view that reads the vertex color', 'BAKING', 'GROUP_VCOL', '_draw_t_vcol_flow', False),
 ]
 
-# Only collapsible (non-small) tools need a BoolProperty
-_OPEN_TOOL_IDS = [entry[0] for entry in _TOOL_REGISTRY if not entry[6]]
+# Every tool has an "open" flag: its tile in the N-panel, its fold when pinned.
+_OPEN_TOOL_IDS = [entry[0] for entry in _TOOL_REGISTRY]
 
 
 class ARANTOOLS_OT_clear_search(bpy.types.Operator):
@@ -215,72 +218,95 @@ _TAB_VALUES = tuple(s[0] for s in _SECTIONS)
 
 _TOOL_BY_ID = {t[0]: t for t in _TOOL_REGISTRY}
 
-# ── The N-panel: its own 14 tabs, every tool drawn in full ──────────────────
-# (id, label, icon, colour icon, enum number). The Aran Tools window has its
-# own, fewer sections (_SECTIONS); the N-panel keeps the tabs it always had.
-_NPANEL_TABS = [
-    ('MODELING',     'Modeling',             'EDITMODE_HLT',       'COLORSET_10_VEC', 11),
-    ('RIGGING',      'Rigging',              'ARMATURE_DATA',      'COLORSET_11_VEC', 0),
-    ('WEIGHT',       'Weight Tools',         'MOD_VERTEX_WEIGHT',  'COLORSET_02_VEC', 1),
-    ('HAIRCARDS',    'Haircards & Feathers', 'STRANDS',            'COLORSET_01_VEC', 9),
-    ('ORGANIZATION', 'Organization',         'OUTLINER',           'COLORSET_06_VEC', 2),
-    ('EXPORT',       'Export',               'EXPORT',             'COLORSET_12_VEC', 3),
-    ('BAKING',       'Baking',               'NORMALS_FACE',       'COLORSET_09_VEC', 4),
-    ('TEXPAINT',     'Texture Paint',        'TPAINT_HLT',         'COLORSET_15_VEC', 14),
-    ('SKINS',        'Skins',                'SHADING_RENDERED',   'COLORSET_02_VEC', 15),
-    ('NAMING',       'Naming',               'SORTALPHA',          'COLORSET_03_VEC', 5),
-    ('ANIMATION',    'Animation',            'ANIM',               'COLORSET_05_VEC', 6),
-    ('TREE',         'Tree Tools',           'OUTLINER_OB_CURVES', 'COLORSET_04_VEC', 7),
-    ('EXTRAS',       'Extras',               'PLUS',               'COLORSET_07_VEC', 8),
-    ('DATABAKE',     'Data Bake',            'GROUP_VCOL',         'COLORSET_08_VEC', 10),
-    ('ARANENGINE',   'Aran Engine',          'WORLD',              'COLORSET_13_VEC', 12),
-    ('SCENE',        'Scene Tools',          'SCENE_DATA',         'COLORSET_14_VEC', 13),
-]
-_NPANEL_TAB_INFO = {t[0]: t for t in _NPANEL_TABS}
-_NPANEL_TAB_VALUES = tuple(t[0] for t in _NPANEL_TABS)
-
-# The tools of every N-panel tab, in the order they are drawn.
-_NPANEL_TOOLS = {
-    'ARANENGINE': ['engine_level', 'engine_object', 'engine_send_list', 'engine_collection'],
-    'SCENE': ['rescale_scene'],
-    'MODELING': ['edge_lining', 'brick_damage'],
-    'RIGGING': ['select_deform', 'snap_bones', 'auto_weights', 'feather_rigger', 'join_bind', 'weight_pointer', 'island_flatten'],
-    'WEIGHT': ['auto_weights', 'smart_transfer', 'sync_vgroups', 'unify_island', 'island_copy', 'contact_flood', 'island_rigid'],
-    'ORGANIZATION': ['batch_rig', 'coll_baker', 'mod_sync', 'match_bounds'],
-    'TREE': ['tree'],
-    'EXPORT': ['arp_export', 'export_sets'],
-    'BAKING': ['normal_bake', 'multires_setup', 'decal_projector', 'body_uv'],
-    'TEXPAINT': ['texture_paint', 'volume_paint'],
-    'SKINS': ['skin_simulator'],
-    'NAMING': ['seq_namer', 'bone_renamer'],
-    'ANIMATION': ['anim_org', 'cycle_tool', 'ballistic', 'pose_walk', 'cartoonize', 'spring_smooth', 'inertia_fix', 'jiggle_bake', 'wave_bake', 'mirror_anim', 'noise_bones', 'anim_loop'],
-    'EXTRAS': ['tree_rings', 'primitive_buildings', 'tree_retopo'],
-    'HAIRCARDS': ['feather_cards', 'body_uv'],
-    'DATABAKE': ['vcol_flow'],
+# ── The N-panel: the same 12 sections as the window, tools as tiles ─────────
+# The N-panel used to have 17 tabs of its own. A tab remembered from then
+# opens the section its tools moved to.
+_OLD_TABS = {
+    'WEIGHT': 'RIGGING', 'ORGANIZATION': 'SCENE', 'NAMING': 'SCENE',
+    'EXTRAS': 'TREE', 'DATABAKE': 'BAKING', 'ARANENGINE': 'ENGINE',
 }
-_NPANEL_TAB_OF = {tid: tab for tab, ids in _NPANEL_TOOLS.items() for tid in ids}
 
-# Collapse All leaves these open (the action list stays in sight).
+# Tiles of a section, in named groups. Tools of the section that are in no
+# group follow under "More", so a new tool always shows up.
+_SECTION_GROUPS = {
+    'RIGGING': [
+        ('Bind', ['auto_weights', 'smart_transfer', 'join_bind', 'island_rigid',
+                  'feather_rigger', 'weight_pointer']),
+        ('Weights', ['island_flatten', 'unify_island', 'island_copy', 'contact_flood',
+                     'sync_vgroups']),
+        ('Bones', ['select_deform', 'snap_bones']),
+    ],
+    'ANIMATION': [
+        ('Make Motion', ['cycle_tool', 'pose_walk', 'wave_bake', 'kimodo']),
+        ('Polish', ['ballistic', 'cartoonize', 'spring_smooth', 'inertia_fix',
+                    'jiggle_bake', 'noise_bones']),
+        ('Manage', ['anim_org', 'mirror_anim', 'anim_loop']),
+    ],
+    'SCENE': [
+        ('Scene', ['rescale_scene', 'match_bounds', 'mod_sync']),
+        ('Collections', ['batch_rig', 'coll_baker']),
+        ('Naming', ['seq_namer', 'bone_renamer']),
+    ],
+}
+
+# Short names for the tiles (two per row in a narrow sidebar).
+_TILE_NAMES = {
+    'auto_weights': "Auto Weights", 'smart_transfer': "Smart Transfer",
+    'island_rigid': "Rigid by Island", 'weight_pointer': "From Pointer",
+    'island_flatten': "Flatten Islands", 'unify_island': "Unify Islands",
+    'island_copy': "Island Copy", 'contact_flood': "Contact Flood",
+    'sync_vgroups': "Sync Groups", 'select_deform': "Select Deform",
+    'snap_bones': "Snap to Empties", 'anim_org': "Actions",
+    'spring_smooth': "Spring Smooth", 'jiggle_bake': "Jiggle Bake",
+    'wave_bake': "Serpentine Wave", 'anim_loop': "Loop Tools",
+    'mirror_anim': "Mirror Anim", 'batch_rig': "Batch Rig",
+    'match_bounds': "Match Bounds", 'seq_namer': "Sequence Namer",
+    'coll_baker': "Collection Baker", 'normal_bake': "Normal Baker",
+    'multires_setup': "Multires Setup", 'decal_projector': "Texture Projector",
+    'vcol_flow': "Vertex Flow", 'tree_rings': "Ring Spiral",
+    'tree_retopo': "Branch Retopo", 'primitive_buildings': "Buildings",
+    'arp_export': "Batch Export", 'export_sets': "Export Sets",
+    'feather_cards': "Feather Objects", 'body_uv': "Body UV",
+    'engine_object': "Object", 'engine_collection': "Collection",
+    'kimodo': "Prompt to Anim",
+}
+
+# Opening another tool leaves these open (the action list stays in sight).
 _ALWAYS_OPEN = {'anim_org'}
 
 
 def npanel_tab(scene):
+    """The N-panel's section."""
     v = getattr(scene, 'arantools_active_tab', '')
-    return v if v in _NPANEL_TAB_INFO else 'HAIRCARDS'
+    return v if v in _SECTION_INFO else 'HAIRCARDS'
 
 
-def npanel_tools(tab):
-    out = [_TOOL_BY_ID[t] for t in _NPANEL_TOOLS.get(tab, ()) if t in _TOOL_BY_ID]
-    # A tool added later without an N-panel tab still shows up somewhere.
-    if tab == 'EXTRAS':
-        out += [t for t in _TOOL_REGISTRY if t[0] not in _NPANEL_TAB_OF]
+def section_groups(section):
+    """[(group name or "", [tool, ...])]: the tiles of a section."""
+    tools = tools_in(section)
+    groups = _SECTION_GROUPS.get(section)
+    if not groups:
+        return [("", tools)]
+    by_id = {t[0]: t for t in tools}
+    out, seen = [], set()
+    for name, ids in groups:
+        ts = [by_id[i] for i in ids if i in by_id]
+        seen.update(t[0] for t in ts)
+        if ts:
+            out.append((name, ts))
+    rest = [t for t in tools if t[0] not in seen]
+    if rest:
+        out.append(("More", rest))
     return out
 
 
+def npanel_tools(section):
+    return [t for _name, ts in section_groups(section) for t in ts]
+
+
 def section_of(scene):
-    """The Aran Tools window's section that goes with the N-panel's tab."""
-    tools = npanel_tools(npanel_tab(scene))
-    return tools[0][3] if tools and tools[0][3] in _SECTION_INFO else _SECTIONS[0][0]
+    """The Aran Tools window's section that goes with the N-panel's."""
+    return npanel_tab(scene)
 
 
 def tools_in(section):
@@ -294,7 +320,17 @@ def tools_matching(search):
 
 def draw_tool(tool, layout, context):
     """Draw one tool's UI into layout (N-panel and Aran Tools window)."""
-    getattr(_TOOL_DRAWS, tool[5])(layout, context)
+    getattr(_TOOL_DRAWS, tool[5])(ui_kit.wrap_layout(layout), context)
+
+
+def tool_open(scene, tool_id):
+    return bool(getattr(scene, f'arantools_open_{tool_id}', False))
+
+
+def _redraw_all(context):
+    for win in context.window_manager.windows:
+        for area in win.screen.areas:
+            area.tag_redraw()
 
 
 # ── Tools pinned to the N-panel (the artist's own pick, kept across files) ──
@@ -344,28 +380,117 @@ class ARANTOOLS_OT_npanel_pin(bpy.types.Operator):
                 json.dump({"pins": pins}, fh)
         except OSError:
             pass
-        for win in context.window_manager.windows:
-            for area in win.screen.areas:
-                area.tag_redraw()
+        _redraw_all(context)
         return {'FINISHED'}
 
 
 class ARANTOOLS_OT_npanel_collapse_all(bpy.types.Operator):
-    """Collapse every tool of the N-panel (Animation Organization stays open, so the action list remains in sight)"""
+    """Close every tool of the N-panel"""
     bl_idname = "arantools.npanel_collapse_all"
-    bl_label = "Collapse All"
+    bl_label = "Close All Tools"
     bl_options = {'INTERNAL'}
 
     def execute(self, context):
         scene = context.scene
         for tool_id in _OPEN_TOOL_IDS:
             prop = f'arantools_open_{tool_id}'
-            if tool_id in _ALWAYS_OPEN:
-                continue
             if getattr(scene, prop, False):
                 setattr(scene, prop, False)
         for area in context.screen.areas:
             area.tag_redraw()
+        return {'FINISHED'}
+
+
+class ARANTOOLS_OT_npanel_section(bpy.types.Operator):
+    bl_idname = "arantools.npanel_section"
+    bl_label = "Section"
+    bl_options = {'INTERNAL'}
+
+    section: bpy.props.StringProperty(options={'HIDDEN'})
+
+    @classmethod
+    def description(cls, context, properties):
+        info = _SECTION_INFO.get(properties.section)
+        if info is None:
+            return "Section"
+        names = ", ".join(t[1] for t in tools_in(info[0]))
+        return f"{info[1]}: {names}"
+
+    def execute(self, context):
+        if self.section not in _SECTION_INFO:
+            return {'CANCELLED'}
+        context.scene.arantools_active_tab = self.section
+        _redraw_all(context)
+        return {'FINISHED'}
+
+
+class ARANTOOLS_OT_npanel_tool(bpy.types.Operator):
+    bl_idname = "arantools.npanel_tool"
+    bl_label = "Open Tool"
+    bl_options = {'INTERNAL'}
+
+    tool: bpy.props.StringProperty(options={'HIDDEN'})
+    keep: bpy.props.BoolProperty(options={'HIDDEN', 'SKIP_SAVE'})
+
+    @classmethod
+    def description(cls, context, properties):
+        t = _TOOL_BY_ID.get(properties.tool)
+        if t is None:
+            return "Open this tool"
+        return (f"{t[1]}: {t[2]}.\n"
+                "Click: open this tool (the one that was open closes). "
+                "Ctrl click: open it next to the others")
+
+    def invoke(self, context, event):
+        self.keep = bool(event.ctrl or event.shift)
+        return self.execute(context)
+
+    def execute(self, context):
+        t = _TOOL_BY_ID.get(self.tool)
+        if t is None:
+            return {'CANCELLED'}
+        scene = context.scene
+        prop = f'arantools_open_{t[0]}'
+        opening = not getattr(scene, prop, False)
+        if opening and not self.keep:
+            for other in tools_in(t[3]):
+                if other[0] == t[0] or other[0] in _ALWAYS_OPEN:
+                    continue
+                oprop = f'arantools_open_{other[0]}'
+                if getattr(scene, oprop, False):
+                    setattr(scene, oprop, False)
+        setattr(scene, prop, opening)
+        _redraw_all(context)
+        return {'FINISHED'}
+
+
+class ARANTOOLS_OT_tool_help(bpy.types.Operator):
+    bl_idname = "arantools.tool_help"
+    bl_label = "About This Tool"
+    bl_options = {'INTERNAL'}
+
+    tool: bpy.props.StringProperty(options={'HIDDEN'})
+
+    @classmethod
+    def description(cls, context, properties):
+        t = _TOOL_BY_ID.get(properties.tool)
+        return t[2] if t is not None else "What this tool does"
+
+    def execute(self, context):
+        t = _TOOL_BY_ID.get(self.tool)
+        if t is None:
+            return {'CANCELLED'}
+        lines = ui_kit.wrap(t[2])
+
+        def draw(menu, _context):
+            for line in lines:
+                menu.layout.label(text=line)
+
+        kw = ui_kit.ikw(t[0], t[4])
+        if 'icon' in kw:
+            context.window_manager.popup_menu(draw, title=t[1], icon=kw['icon'])
+        else:
+            context.window_manager.popup_menu(draw, title=t[1])
         return {'FINISHED'}
 
 
@@ -385,101 +510,123 @@ class ARANTOOLS_PT_main(Panel):
         row.prop(scene, 'arantools_search', text="", icon='VIEWZOOM')
         if scene.arantools_search:
             row.operator("arantools.clear_search", text="", icon='X')
-        row.operator("arantools.npanel_collapse_all", text="", icon='TRIA_RIGHT')
-        row.operator("arantools.open_tools_window", text="", icon='WINDOW').tool = ""
+        ui_kit.op(row, "arantools.npanel_collapse_all", "", 'a_close', 'TRIA_RIGHT')
+        ui_kit.op(row, "arantools.reload_addon", "", 'a_refresh', 'FILE_REFRESH')
 
         search = scene.arantools_search.strip().lower()
         if search:
             self._draw_search(layout, scene, context, search)
             return
 
-        # ── Active section name ───────────────────────────────────────────
-        active_tab = npanel_tab(scene)
-        _sid, tab_name, tab_icon, _color, _num = _NPANEL_TAB_INFO[active_tab]
-        layout.label(text=tab_name, icon=tab_icon)
-        layout.separator(factor=0.5)
-
+        # ── Active section name, then the section column at the top left ──
+        active = npanel_tab(scene)
+        sec = _SECTION_INFO[active]
+        layout.label(text=sec[1], **ui_kit.section_ikw(sec))
         main_row = layout.row()
+        strip = main_row.column(align=True)
+        strip.scale_x = ui_kit.STRIP_SCALE
+        strip.scale_y = ui_kit.STRIP_SCALE
+        for s_ in _SECTIONS:
+            strip.operator("arantools.npanel_section", text="", depress=(s_[0] == active),
+                           **ui_kit.section_ikw(s_)).section = s_[0]
+        layout = main_row.column()
 
-        # ── Vertical icon tabs on the left with color coding ──────────────
-        tab_col = main_row.column(align=True)
-        tab_col.scale_x = 1.3
-        tab_col.scale_y = 1.3
-
-        for tab_value, _label, tab_icon, color_icon, _num in _NPANEL_TABS:
-            row = tab_col.row(align=True)
-            color_sub = row.row()
-            color_sub.scale_x = 0.4
-            color_sub.label(text="", icon=color_icon)
-            row.prop_enum(scene, 'arantools_active_tab', tab_value, text="", icon=tab_icon)
-
-        tab_col.separator()
-        tab_col.operator("arantools.reload_addon", text="", icon='FILE_REFRESH')
-
-        # ── Content area — collapsible tool sections ──────────────────────
-        content_col = main_row.column()
-        # Pinned tools first, whatever the section.
+        # ── Pinned tools first, whatever the section ──────────────────────
         pins = [_TOOL_BY_ID[t] for t in npanel_pins() if t in _TOOL_BY_ID]
         if pins:
-            content_col.label(text="Pinned", icon='SOLO_ON')
+            ui_kit.label(layout, "Pinned", 'a_pin_on', 'SOLO_ON')
             for tool in pins:
-                box, expanded = self._section(content_col, scene, tool[0], tool[1], tool[4], tool[6],
-                                              pinned=True)
+                box, expanded = self._section(layout, scene, tool, pinned=True)
                 if expanded:
                     draw_tool(tool, box, context)
-            content_col.separator()
-            content_col.label(text=tab_name, icon=tab_icon)
+            layout.separator()
         pinned_ids = {t[0] for t in pins}
-        for tool in npanel_tools(active_tab):
-            if tool[0] in pinned_ids:
-                continue
-            box, expanded = self._section(content_col, scene, tool[0], tool[1], tool[4], tool[6])
-            if expanded:
+
+        if pins:
+            layout.label(text=sec[1], **ui_kit.section_ikw(sec))
+        groups = [(name, [t for t in ts if t[0] not in pinned_ids])
+                  for name, ts in section_groups(active)]
+        tools = [t for _name, ts in groups for t in ts]
+        if not tools:
+            if pinned_ids:
+                layout.label(text="Every tool of this section is pinned above.")
+            return
+
+        # A section of one tool, or of small tools only: no tiles, all drawn.
+        if len(tools) == 1 or all(t[6] for t in tools):
+            for tool in tools:
+                box = layout.box()
+                ui_kit.tool_header(box, tool, close=False)
                 draw_tool(tool, box, context)
+            return
+
+        # ── Tool tiles ────────────────────────────────────────────────────
+        col = layout.column(align=True)
+        for name, ts in groups:
+            if not ts:
+                continue
+            if name:
+                sub = col.row()
+                sub.enabled = False
+                sub.label(text=name)
+            grid = col.grid_flow(row_major=True, columns=2, even_columns=True,
+                                 even_rows=True, align=True)
+            grid.scale_y = 1.15
+            for tool in ts:
+                grid.operator("arantools.npanel_tool",
+                              text=_TILE_NAMES.get(tool[0], tool[1]),
+                              depress=tool_open(scene, tool[0]),
+                              **ui_kit.tool_ikw(tool)).tool = tool[0]
+            col.separator(factor=0.6)
+
+        # ── The open tool(s) ──────────────────────────────────────────────
+        opened = [t for t in tools if tool_open(scene, t[0])]
+        if not opened:
+            row = layout.row()
+            row.enabled = False
+            row.label(text="Pick a tool above.")
+        for tool in opened:
+            box = layout.box()
+            ui_kit.tool_header(box, tool)
+            draw_tool(tool, box, context)
 
     # ── Helpers ───────────────────────────────────────────────────────────────
 
-    def _section(self, layout, scene, tool_id, label, icon, is_small=False, pinned=False):
-        """Draw a section header. Returns (box, is_expanded).
-
-        Small tools are always expanded with no collapse toggle.
-        Collapsible tools show a tooltip (the tool description) on the toggle.
-        """
+    def _section(self, layout, scene, tool, pinned=False):
+        """A folding box for one tool (pinned tools, search results).
+        Returns (box, is_expanded). Small tools have no fold."""
+        tool_id, label, is_small = tool[0], tool[1], tool[6]
         box = layout.box()
         row = box.row(align=True)
         if is_small:
-            row.label(text=label, icon=icon)
-            if pinned:
-                self._unpin_button(row, tool_id)
-            return box, True
-        prop_name = f'arantools_open_{tool_id}'
-        expanded = getattr(scene, prop_name, True)
-        row.prop(scene, prop_name, text="",
-                 icon='TRIA_DOWN' if expanded else 'TRIA_RIGHT', emboss=False)
-        row.label(text=label, icon=icon)
-        if pinned:
-            self._unpin_button(row, tool_id)
-        return box, expanded
-
-    @staticmethod
-    def _unpin_button(row, tool_id):
+            expanded = True
+        else:
+            prop_name = f'arantools_open_{tool_id}'
+            expanded = getattr(scene, prop_name, True)
+            row.prop(scene, prop_name, text="",
+                     icon='TRIA_DOWN' if expanded else 'TRIA_RIGHT', emboss=False)
+        row.label(text=label, **ui_kit.tool_ikw(tool))
         sub = row.row(align=True)
         sub.alignment = 'RIGHT'
-        sub.operator("arantools.npanel_pin", text="", icon='SOLO_ON',
-                     emboss=False).tool = tool_id
+        ui_kit.op(sub, "arantools.tool_help", "", 'a_help', 'QUESTION', emboss=False).tool = tool_id
+        is_pinned = pinned or npanel_pinned(scene, tool_id)
+        ui_kit.op(sub, "arantools.npanel_pin", "", 'a_pin_on' if is_pinned else 'a_pin',
+                  'SOLO_ON' if is_pinned else 'SOLO_OFF', emboss=False).tool = tool_id
+        return box, expanded
 
     def _draw_search(self, layout, scene, context, search):
         """Draw filtered tools from all sections matching the search term."""
+        order = [s[0] for s in _SECTIONS]
         tools = sorted(tools_matching(search),
-                       key=lambda t: _NPANEL_TAB_VALUES.index(_NPANEL_TAB_OF.get(t[0], 'EXTRAS')))
-        current_tab = None
+                       key=lambda t: order.index(t[3]) if t[3] in order else len(order))
+        current = None
         for tool in tools:
-            tab = _NPANEL_TAB_OF.get(tool[0], 'EXTRAS')
-            if tab != current_tab:
-                current_tab = tab
-                layout.label(text=_NPANEL_TAB_INFO[current_tab][1],
-                             icon=_NPANEL_TAB_INFO[current_tab][2])
-            box, expanded = self._section(layout, scene, tool[0], tool[1], tool[4], tool[6])
+            if tool[3] != current:
+                current = tool[3]
+                sec = _SECTION_INFO.get(current)
+                if sec is not None:
+                    layout.label(text=sec[1], **ui_kit.section_ikw(sec))
+            box, expanded = self._section(layout, scene, tool)
             if expanded:
                 draw_tool(tool, box, context)
         if not tools:
@@ -505,33 +652,39 @@ class _ToolDraws:
     def _draw_t_engine_send_list(self, layout, context):
         aran_engine.draw_send_list(layout, context)
 
+    # ── Rig & Weights ─────────────────────────────────────────────────────────
+    # Every tool: "what is missing" chips, settings, then one main button.
+
+    @staticmethod
+    def _active_mesh(context):
+        obj = context.active_object
+        return obj if obj is not None and obj.type == 'MESH' else None
+
     def _draw_t_select_deform(self, layout, context):
-        layout.operator("arantools.select_deform_bones", icon='BONE_DATA')
+        obj = context.active_object
+        has_arm = obj is not None and obj.type == 'ARMATURE'
+        ui_kit.chips(layout, [("Armature active" if has_arm else "Select an armature", has_arm)])
+        ui_kit.primary(layout, "arantools.select_deform_bones", None,
+                       'select_deform', 'BONE_DATA')
 
     def _draw_t_snap_bones(self, layout, context):
         props = context.scene.arantools_snap_bones
         obj = context.active_object
-        col = layout.column(align=True)
-
         in_edit = (obj is not None and obj.type == 'ARMATURE'
                    and obj.mode == 'EDIT')
-        if not in_edit:
-            col.label(text="Enter Armature Edit Mode.", icon='INFO')
+        ui_kit.chips(layout, [("Armature in Edit Mode" if in_edit
+                               else "Enter Armature Edit Mode", in_edit)])
 
+        col = layout.column(align=True)
         col.prop(props, "snap_mode", text="Snap")
         col.separator()
         col.prop(props, "use_max_distance")
         sub = col.row(align=True)
         sub.enabled = props.use_max_distance
         sub.prop(props, "max_distance")
-        col.separator()
 
-        row = col.row()
-        row.scale_y = 1.4
-        row.enabled = in_edit
-        row.operator("arantools.snap_bones_to_empties",
-                     text="Snap to Nearest Empty", icon='SNAP_ON')
-        col.label(text="Snaps to the closest visible empty.", icon='EMPTY_ARROWS')
+        ui_kit.primary(layout, "arantools.snap_bones_to_empties", "Snap to Nearest Empty",
+                       'snap_bones', 'SNAP_ON', enabled=in_edit)
 
     def _draw_t_auto_weights(self, layout, context):
         props = context.scene.arantools_auto_weights
@@ -540,139 +693,155 @@ class _ToolDraws:
         meshes = [o for o in sel if o.type == 'MESH']
         armature = auto_weights.resolve_armature(context, meshes)
 
-        # ── THE BUTTON (top, always visible) ──────────────────────────────
-        run = layout.row()
-        run.scale_y = 1.8
-        run.enabled = bool(meshes) and armature is not None
-        run.operator("arantools.auto_weights_selected",
-                     text="Auto Weights", icon='MOD_VERTEX_WEIGHT')
+        ui_kit.chips(layout, [
+            (f"{len(meshes)} mesh(es) selected" if meshes else "Select mesh(es)", bool(meshes)),
+            (armature.name if armature is not None else "Armature or rigged mesh",
+             armature is not None),
+        ])
 
         col = layout.column(align=True)
-
-        # ── Selection status ──────────────────────────────────────────────
-        if not meshes:
-            col.label(text="Select mesh(es) (+ the armature).", icon='ERROR')
-        elif armature is None:
-            col.label(text="Select the armature, or a rigged mesh.",
-                      icon='ERROR')
-        else:
-            col.label(text=f"{len(meshes)} mesh(es)  →  {armature.name}",
-                      icon='CHECKMARK')
-
-        col.separator()
-
-        # ── Scope checkboxes ──────────────────────────────────────────────
-        col.label(text="Scope:", icon='FILTER')
+        ui_kit.heading(col, "Scope", None, 'FILTER')
         col.prop(props, "only_selected_bones")
-        if props.only_selected_bones:
-            col.label(text="No bones selected = all deform bones.",
-                      icon='BONE_DATA')
         col.prop(props, "only_selected_verts")
-        if props.only_selected_verts:
-            col.label(text="Select verts in Edit Mode to redo the bind.",
-                      icon='INFO')
-            col.label(text="Selected parts are rigged as their own mesh.",
-                      icon='INFO')
-
         col.separator()
         col.prop(props, "contrast", slider=True)
-        col.label(text=">1 sharper / harder, <1 softer blends.", icon='INFO')
 
-        col.separator()
+        ui_kit.primary(layout, "arantools.auto_weights_selected", "Auto Weights",
+                       'auto_weights', 'MOD_VERTEX_WEIGHT',
+                       enabled=bool(meshes) and armature is not None)
+
         box = layout.box()
         bcol = box.column(align=True)
-        bcol.label(text="Remove Groups by Name", icon='GROUP_VERTEX')
+        ui_kit.heading(bcol, "Remove Groups by Name", 'a_trash', 'GROUP_VERTEX')
         bcol.prop(props, "remove_filter", text="Contains")
         bcol.operator("arantools.remove_weight_groups",
                       text="Remove + Renormalize", icon='TRASH')
 
     def _draw_t_feather_rigger(self, layout, context):
         fr = context.scene.arantools_feather_rig
+        has_arm = fr.target_armature is not None
+        items = [("Armature picked" if has_arm else "Pick the armature", has_arm)]
+        if fr.weight_method == 'ARP':
+            has_arp = hasattr(bpy.ops, "arp") and hasattr(bpy.ops.arp, "bind_to_rig")
+            items.append(("Auto-Rig Pro" if has_arp else "Needs Auto-Rig Pro", has_arp))
+        ui_kit.chips(layout, items)
+
         col = layout.column(align=True)
         col.prop(fr, "target_armature")
         col.separator()
-        col.label(text="Matching:", icon='CON_TRACKTO')
+        ui_kit.heading(col, "Matching", None, 'CON_TRACKTO')
         col.prop(fr, "pointer_method", text="Island Pointer")
         col.prop(fr, "bone_target", text="Measure to")
         col.separator()
-        col.label(text="Weighting:", icon='MOD_VERTEX_WEIGHT')
+        ui_kit.heading(col, "Weighting", None, 'MOD_VERTEX_WEIGHT')
         col.prop(fr, "weight_method", text="Method")
         col.prop(fr, "chain_length")
         col.prop(fr, "exclusive_chains")
         col.separator()
-        col.label(text="Bone Filters:", icon='FILTER')
+        ui_kit.heading(col, "Bone Filters", None, 'FILTER')
         col.prop(fr, "use_selected_only")
         col.prop(fr, "filter_include", text="Include")
         col.prop(fr, "filter_exclude", text="Exclude")
-        col.separator()
-        run_row = col.row()
-        run_row.enabled = fr.target_armature is not None
-        run_row.scale_y = 1.4
-        run_row.operator("arantools.rig_feathers", icon='AUTO')
-        if fr.weight_method == 'ARP':
-            col.label(text="Requires Auto-Rig Pro", icon='ERROR')
+
+        ui_kit.primary(layout, "arantools.rig_feathers", None,
+                       'feather_rigger', 'AUTO', enabled=has_arm)
 
     def _draw_t_join_bind(self, layout, context):
         props = context.scene.arantools_adv_rigging
-        col = layout.column(align=True)
-        col.label(text="Step 1 — Join", icon='OBJECT_DATAMODE')
-        col.label(text="Select costume meshes in viewport first", icon='MOUSE_LMB')
+        joinable = sum(1 for o in context.selected_objects
+                       if o.type in {'MESH', 'CURVE', 'SURFACE', 'FONT', 'META'})
+        mesh = self._active_mesh(context)
+
+        box = layout.box()
+        col = box.column(align=True)
+        ui_kit.heading(col, "1  Join", None, 'OBJECT_DATAMODE')
+        ui_kit.chips(col, [(f"{joinable} costume mesh(es) selected" if joinable
+                            else "Select the costume meshes", bool(joinable))])
         col.prop(props, "target_collection", text="Output Collection")
-        col.operator("arantools.join_targets", text="Join Selected into One Mesh", icon='OBJECT_DATAMODE')
-        col.separator()
-        col.label(text="Step 2 — Bind", icon='ARMATURE_DATA')
-        col.label(text="Make the joined mesh active first", icon='MOUSE_LMB')
+        ui_kit.primary(col, "arantools.join_targets", "Join Selected into One Mesh",
+                       'join_bind', 'OBJECT_DATAMODE', enabled=bool(joinable))
+
+        box = layout.box()
+        col = box.column(align=True)
+        ui_kit.heading(col, "2  Bind", None, 'ARMATURE_DATA')
+        ui_kit.chips(col, [
+            ("Joined mesh active" if mesh else "Make the joined mesh active", bool(mesh)),
+            ("Rigged body picked" if props.source_mesh else "Pick the rigged body",
+             bool(props.source_mesh)),
+        ])
         col.prop(props, "source_mesh", text="Rigged Body")
         col.prop(props, "mapping_method", text="Vertex Mapping")
-        col.operator("arantools.bind_and_transfer", text="Bind & Copy Weights", icon='ARMATURE_DATA')
+        ui_kit.primary(col, "arantools.bind_and_transfer", "Bind & Copy Weights",
+                       'a_run', 'ARMATURE_DATA')
 
     def _draw_t_weight_pointer(self, layout, context):
         props = context.scene.arantools_adv_rigging
         col = layout.column(align=True)
         col.prop(props, "sharp_edge_pointer_method", text="Pointer By")
         col.prop(props, "chain_length")
-        col.operator("arantools.weight_from_pointer", icon='CURVE_PATH')
-        col.operator("arantools.direct_arp_bind", icon='LINKED')
+        ui_kit.primary(layout, "arantools.weight_from_pointer", None,
+                       'weight_pointer', 'CURVE_PATH')
+        layout.operator("arantools.direct_arp_bind", icon='LINKED')
 
     def _draw_t_island_flatten(self, layout, context):
         props = context.scene.arantools_island_flatten
         col = layout.column(align=True)
         col.prop(props, "blend", slider=True)
         col.prop(props, "only_selected")
-        col.separator()
-        col.operator("arantools.island_flatten_weights", icon='MOD_SMOOTH')
+        ui_kit.primary(layout, "arantools.island_flatten_weights", None,
+                       'island_flatten', 'MOD_SMOOTH')
 
     def _draw_t_smart_transfer(self, layout, context):
         props = context.scene.arantools_smart_transfer
+        has_src = props.source_mesh is not None
+        ui_kit.chips(layout, [("Source picked" if has_src else "Pick the source mesh", has_src)])
         col = layout.column(align=True)
         col.prop(props, "source_mesh")
         col.prop(props, "interp_mode", text="")
         col.prop(props, "clean_empty")
-        col.operator("arantools.smart_weight_transfer", icon='ARMATURE_DATA')
+        ui_kit.primary(layout, "arantools.smart_weight_transfer", None,
+                       'smart_transfer', 'ARMATURE_DATA')
 
     def _draw_t_sync_vgroups(self, layout, context):
-        layout.label(text="Active mesh must have an armature.", icon='INFO')
-        layout.operator("arantools.sync_vertex_groups", icon='FILE_REFRESH')
+        mesh = self._active_mesh(context)
+        has_arm = mesh is not None and any(
+            m.type == 'ARMATURE' and m.object for m in mesh.modifiers)
+        ui_kit.chips(layout, [
+            ("Mesh active" if mesh else "Select a mesh", bool(mesh)),
+            ("Has an armature" if has_arm else "Mesh needs an armature", has_arm),
+        ])
+        ui_kit.primary(layout, "arantools.sync_vertex_groups", None,
+                       'sync_vgroups', 'FILE_REFRESH')
 
     def _draw_t_unify_island(self, layout, context):
         props = context.scene.arantools_unify_weights
+        mesh = self._active_mesh(context)
+        ok = mesh is not None and bool(mesh.vertex_groups)
+        ui_kit.chips(layout, [("Weighted mesh active" if ok
+                               else "Select a mesh with vertex groups", ok)])
         col = layout.column(align=True)
         col.prop(props, "blend", slider=True)
         col.prop(props, "only_selected")
-        col.operator("arantools.unify_island_weights", icon='FULLSCREEN_ENTER')
+        ui_kit.primary(layout, "arantools.unify_island_weights", None,
+                       'unify_island', 'FULLSCREEN_ENTER')
 
     def _draw_t_island_copy(self, layout, context):
         props = context.scene.arantools_island_copy
+        mesh = self._active_mesh(context)
+        ui_kit.chips(layout, [("Mesh active" if mesh else "Select a mesh", bool(mesh))])
         col = layout.column(align=True)
         col.prop(props, "base_vertex_method", text="Base By")
         if props.base_vertex_method == 'ATTRIBUTE':
             col.prop(props, "base_attribute_name")
         col.prop(props, "blend_factor", slider=True)
         col.prop(props, "only_selected")
-        col.operator("arantools.island_weight_copy", icon='FORWARD')
+        ui_kit.primary(layout, "arantools.island_weight_copy", None,
+                       'island_copy', 'FORWARD')
 
     def _draw_t_contact_flood(self, layout, context):
         props = context.scene.arantools_contact_flood
+        has_src = props.source is not None
+        ui_kit.chips(layout, [("Source picked" if has_src else "Pick the source object", has_src)])
         col = layout.column(align=True)
         col.prop(props, "source")
         col.prop(props, "blend", slider=True)
@@ -684,29 +853,32 @@ class _ToolDraws:
             row = sub.row(align=True)
             row.prop(props, "uv_axis", expand=True)
             row.prop(props, "uv_direction", expand=True)
-        col.operator("arantools.contact_flood", icon='DRIVER_DISTANCE')
+        ui_kit.primary(layout, "arantools.contact_flood", None,
+                       'contact_flood', 'DRIVER_DISTANCE')
 
     def _draw_t_island_rigid(self, layout, context):
         props = context.scene.arantools_island_rigid
+        mesh = self._active_mesh(context)
+        ui_kit.chips(layout, [("Mesh active" if mesh else "Select a mesh", bool(mesh))])
         col = layout.column(align=True)
         col.prop(props, "armature")
-        if props.armature is None:
-            col.label(text="Empty = auto-detect from the active mesh.",
-                      icon='INFO')
         col.separator()
         col.prop(props, "measure", text="")
         col.prop(props, "deform_only")
         col.prop(props, "only_selected")
         col.prop(props, "bind_to_armature")
-        col.separator()
-        row = col.row()
-        row.scale_y = 1.3
-        row.operator("arantools.island_rigid_bind", icon='GROUP_BONE')
-        col.label(text="Each island → weight 1.0 to its nearest bone.",
-                  icon='BONE_DATA')
+        ui_kit.primary(layout, "arantools.island_rigid_bind", None,
+                       'island_rigid', 'GROUP_BONE')
+
+    # ── Scene ─────────────────────────────────────────────────────────────────
 
     def _draw_t_batch_rig(self, layout, context):
         props = context.scene.arantools_rt_props
+        ui_kit.chips(layout, [
+            ("Source" if props.source_collection else "Pick Source", bool(props.source_collection)),
+            ("Ground Truth" if props.gt_collection else "Pick Ground Truth", bool(props.gt_collection)),
+            ("Target" if props.target_collection else "Pick Target", bool(props.target_collection)),
+        ])
         col = layout.column(align=True)
         col.prop(props, "source_collection")
         col.prop(props, "gt_collection")
@@ -715,41 +887,36 @@ class _ToolDraws:
         col.prop(props, "apply_modifiers")
         col.prop(props, "transfer_method", text="")
         col.separator()
-        col.operator("arantools.rt_populate_list", icon='FILE_REFRESH')
+        ui_kit.op(col, "arantools.rt_populate_list", None, 'a_refresh', 'FILE_REFRESH')
         if props.binding_list:
-            layout.label(text="Source -> Ground Truth:")
+            ui_kit.heading(layout, "Source -> Ground Truth")
             layout.template_list(
                 "ARANTOOLS_UL_RT_BindingList", "",
                 props, "binding_list",
                 props, "binding_index",
                 rows=4,
             )
-            row = layout.row()
-            row.enabled = bool(props.target_collection)
-            row.operator("arantools.rt_execute_rigging", icon='PLAY')
-            if not props.target_collection:
-                layout.label(text="Select a Target Collection!", icon='ERROR')
+            ui_kit.primary(layout, "arantools.rt_execute_rigging", None, 'batch_rig', 'PLAY',
+                           enabled=bool(props.target_collection))
 
     def _draw_t_coll_baker(self, layout, context):
         bake_props = context.scene.arantools_bake_scene
+        has_src = bool(bake_props.source_collection)
+        ui_kit.chips(layout, [("Source picked" if has_src else "Pick a Source Collection", has_src)])
         col = layout.column(align=True)
         col.prop(bake_props, "source_collection")
         col.prop(bake_props, "target_collection")
-        if bake_props.source_collection:
-            layout.separator()
+        if has_src:
             mesh_box = layout.box()
-            mesh_box.label(text="Set Target Names:", icon='OUTLINER_OB_MESH')
+            ui_kit.heading(mesh_box, "Target Names", None, 'OUTLINER_OB_MESH')
             for obj in bake_props.source_collection.objects:
                 if obj.type != 'MESH':
                     continue
                 row = mesh_box.row(align=True)
                 row.label(text=obj.name, icon='MESH_DATA')
                 row.prop(obj.arantools_bake_props, "target_name", text="")
-            row = layout.row()
-            row.scale_y = 1.4
-            row.operator("arantools.collection_bake", icon='RENDER_STILL')
-        else:
-            layout.label(text="Select a Source Collection.", icon='INFO')
+        ui_kit.primary(layout, "arantools.collection_bake", None, 'coll_baker', 'RENDER_STILL',
+                       enabled=has_src)
 
     def _draw_t_arp_export(self, layout, context):
         from . import export as _export
@@ -1835,81 +2002,85 @@ class _ToolDraws:
 
     def _draw_t_mod_sync(self, layout, context):
         props = context.scene.arantools_mod_sync
-        col   = layout.column(align=True)
+        loaded = bool(props.modifier_items)
+        ui_kit.chips(layout, [
+            ("Source picked" if props.source_object else "Pick a source object",
+             bool(props.source_object)),
+            (f"{len(props.modifier_items)} modifier(s) saved" if loaded else "Save its stack", loaded),
+        ])
+        col = layout.column(align=True)
 
         # ── Source object ──────────────────────────────────────────────────
-        col.label(text="Source Object:", icon='OBJECT_DATA')
+        ui_kit.heading(col, "Source Object", None, 'OBJECT_DATA')
         row = col.row(align=True)
         row.prop(props, "source_object", text="")
         row.operator("arantools.modsync_save_stack",
                      text="Save Stack", icon='IMPORT')
+
+        if not loaded:
+            return
         col.separator()
 
         # ── Modifier checklist ─────────────────────────────────────────────
-        if props.modifier_items:
-            col.label(text="Modifiers to Copy:", icon='MODIFIER')
-            mod_box = col.box()
-            mod_col = mod_box.column(align=True)
-            for item in props.modifier_items:
-                row = mod_col.row(align=True)
-                row.prop(item, "enabled", text="")
-                row.label(text=item.mod_name, icon='MODIFIER_DATA')
-                row.label(text=item.mod_type)
-            col.separator()
-
-            col.prop(props, "replace_all")
-            col.separator()
-            copy_row = col.row(align=True)
-            copy_row.scale_y = 1.3
-            if props.replace_all:
-                copy_row.operator("arantools.modsync_copy_to_selected",
-                                  text="Replace on Selected", icon='TRASH')
-            else:
-                copy_row.operator("arantools.modsync_copy_to_selected",
-                                  text="Copy to Selected", icon='COPYDOWN')
-        else:
-            col.label(text="Pick a source object, then Save Stack.", icon='INFO')
-
+        ui_kit.heading(col, "Modifiers to Copy", None, 'MODIFIER')
+        mod_box = col.box()
+        mod_col = mod_box.column(align=True)
+        for item in props.modifier_items:
+            row = mod_col.row(align=True)
+            row.prop(item, "enabled", text="")
+            row.label(text=item.mod_name, icon='MODIFIER_DATA')
+            row.label(text=item.mod_type)
         col.separator()
+        col.prop(props, "replace_all")
+
+        if props.replace_all:
+            ui_kit.primary(layout, "arantools.modsync_copy_to_selected",
+                           "Replace on Selected", 'mod_sync', 'TRASH')
+        else:
+            ui_kit.primary(layout, "arantools.modsync_copy_to_selected",
+                           "Copy to Selected", 'mod_sync', 'COPYDOWN')
 
         # ── Last targets / reapply ─────────────────────────────────────────
-        # Only show when a stack is loaded AND targets exist — the button
-        # silently fails without both, so don't show it in a broken state.
-        if props.modifier_items:
-            if props.last_targets:
-                col.label(
-                    text=f"Last selection  ({len(props.last_targets)} object(s)):",
-                    icon='RESTRICT_SELECT_OFF',
+        # Only with a stack loaded AND targets: the button silently fails
+        # without both.
+        if props.last_targets:
+            box = layout.box()
+            tgt_col = box.column(align=True)
+            ui_kit.heading(tgt_col, f"Last selection ({len(props.last_targets)})",
+                           None, 'RESTRICT_SELECT_OFF')
+            for entry in props.last_targets:
+                exists = bpy.data.objects.get(entry.obj_name) is not None
+                tgt_col.label(
+                    text=entry.obj_name,
+                    icon='OBJECT_DATA' if exists else 'ERROR',
                 )
-                tgt_box = col.box()
-                tgt_col = tgt_box.column(align=True)
-                for entry in props.last_targets:
-                    exists = bpy.data.objects.get(entry.obj_name) is not None
-                    tgt_col.label(
-                        text=entry.obj_name,
-                        icon='OBJECT_DATA' if exists else 'ERROR',
-                    )
-                col.separator()
-                col.operator("arantools.modsync_reapply_last", icon='FILE_REFRESH')
-            else:
-                col.label(text="No previous selection saved.", icon='INFO')
+            ui_kit.op(tgt_col, "arantools.modsync_reapply_last", None, 'a_refresh', 'FILE_REFRESH')
 
     def _draw_t_match_bounds(self, layout, context):
-        layout.operator("arantools.match_bounds", icon='OBJECT_ORIGIN')
+        n = len(context.selected_objects)
+        ok = context.active_object is not None and n >= 2
+        ui_kit.chips(layout, [("Active + selected objects" if ok
+                               else "Select objects, the target last", ok)])
+        ui_kit.primary(layout, "arantools.match_bounds", None, 'match_bounds', 'OBJECT_ORIGIN')
 
     def _draw_t_seq_namer(self, layout, context):
         props = context.scene.arantools_seq_namer
+        n = len(context.selected_objects)
+        ui_kit.chips(layout, [(f"{n} object(s) selected" if n else "Select objects", bool(n))])
         col = layout.column(align=True)
         col.prop(props, "base_name", text="Base Name")
         row = col.row(align=True)
         row.prop(props, "padding", text="Digits")
         col.separator()
         col.prop(props, "replace_existing")
-        col.separator()
-        col.operator("arantools.sequence_name_objects", icon='LINENUMBERS_ON')
+        ui_kit.primary(layout, "arantools.sequence_name_objects", None,
+                       'seq_namer', 'LINENUMBERS_ON')
 
     def _draw_t_bone_renamer(self, layout, context):
         scene = context.scene
+        ok = context.mode == 'EDIT_ARMATURE' and context.active_bone is not None
+        ui_kit.chips(layout, [("Bone active in Edit Mode" if ok
+                               else "Armature Edit Mode, a bone active", ok)])
         col = layout.column(align=True)
         col.prop(scene, 'arantools_format', text='Format')
         col.separator()
@@ -1937,10 +2108,10 @@ class _ToolDraws:
         preview = preview.replace('INC', '0' + str(scene.arantools_inc))
         preview_box = col.box()
         preview_box.label(text=preview if preview else "(empty)", icon='BONE_DATA')
-        col.separator()
-        row = col.row(align=True)
-        row.operator("arantools.rename_bone", text='Rename  (Alt+Shift+R)', icon='GREASEPENCIL')
-        col.operator("arantools.reset_counter", text='Reset Counter  (Shift+Y)', icon='LOOP_BACK')
+        ui_kit.primary(layout, "arantools.rename_bone", 'Rename  (Alt+Shift+R)',
+                       'bone_renamer', 'GREASEPENCIL')
+        ui_kit.op(layout, "arantools.reset_counter", 'Reset Counter  (Shift+Y)',
+                  'a_restore', 'LOOP_BACK')
 
     def _draw_t_anim_org(self, layout, context):
         from . import animation as _anim
@@ -2157,6 +2328,9 @@ class _ToolDraws:
 
     def _draw_t_pose_walk(self, layout, context):
         pose_walk.draw_inline(layout, context)
+
+    def _draw_t_kimodo(self, layout, context):
+        kimodo_motion.draw_inline(layout, context)
 
     def _draw_t_cartoonize(self, layout, context):
         cartoonize.draw_inline(layout, context)
@@ -2386,8 +2560,6 @@ def _draw_export_for_unreal_topbar(self, context):
     `object.exportforunreal`) are registered by their respective addons."""
     
     self.layout.separator(factor=0.5)
-    self.layout.operator("arantools.open_tools_window",
-                         text="Aran Tools", icon='TOOL_SETTINGS').tool = ""
 
     checkout_exists = hasattr(bpy.types, "PPTOOLS_OT_checkout_scene") or \
                       "checkout_scene" in dir(getattr(bpy.ops, "pptools", object()))
@@ -2470,9 +2642,13 @@ class ARANTOOLS_AddonPreferences(bpy.types.AddonPreferences):
 
     # Registered by feather_cards.register(), which runs before this class is registered
     feather_look: bpy.props.PointerProperty(type=feather_cards.ARANTOOLS_PG_FeatherLook)
+    # Registered by kimodo_motion.register(), which also runs first
+    kimodo: bpy.props.PointerProperty(type=kimodo_motion.ARANTOOLS_PG_KimodoPrefs)
 
     def draw(self, context):
         feather_cards.draw_feather_look_prefs(self.layout, self.feather_look)
+        self.layout.separator()
+        kimodo_motion.draw_prefs(self.layout, self.kimodo)
 
 
 classes = [
@@ -2480,6 +2656,9 @@ classes = [
     ARANTOOLS_OT_clear_search,
     ARANTOOLS_OT_npanel_pin,
     ARANTOOLS_OT_npanel_collapse_all,
+    ARANTOOLS_OT_npanel_section,
+    ARANTOOLS_OT_npanel_tool,
+    ARANTOOLS_OT_tool_help,
     ARANTOOLS_PT_main,
     ARANTOOLS_AddonPreferences,
 ]
@@ -2495,7 +2674,8 @@ def _load_last_tab():
     try:
         with open(_tab_file(), encoding="utf-8") as fh:
             tab = json.load(fh).get("tab")
-        return tab if tab in _NPANEL_TAB_VALUES else None
+        tab = _OLD_TABS.get(tab, tab)
+        return tab if tab in _SECTION_INFO else None
     except (OSError, ValueError, AttributeError):
         return None
 
@@ -2528,6 +2708,7 @@ def _on_load_post(*_args):
 
 
 def register():
+    ui_kit.register()
     rigging.register()
     auto_weights.register()
     animation.register()
@@ -2542,6 +2723,7 @@ def register():
     muscle_sim.register()
     physics_preview.register()
     pose_walk.register()
+    kimodo_motion.register()
     naming.register()
     weight_tools.register()
     organization.register()
@@ -2556,6 +2738,7 @@ def register():
     tree_blend_geonode.register()
     tree_object.register()
     tree_lod.register()
+    tree_sculpt.register()
     tree_rings.register()
     primitive_buildings.register()
     data_bake.register()
@@ -2575,7 +2758,7 @@ def register():
 
     bpy.types.Scene.arantools_active_tab = bpy.props.EnumProperty(
         items=[(sid, "", label, icon, num)
-               for sid, label, icon, _color, num in _NPANEL_TABS],
+               for sid, label, icon, _color, num in _SECTIONS],
         default=_load_last_tab() or 'HAIRCARDS',
         update=_save_last_tab,
     )
@@ -2606,7 +2789,6 @@ def register():
 
     for cls in classes:
         bpy.utils.register_class(cls)
-    tools_window.register()
 
     # Add the always-accessible Export-for-Unreal button to the topbar.
     _install_topbar_button()
@@ -2621,10 +2803,6 @@ def unregister():
     if _on_load_post in bpy.app.handlers.load_post:
         bpy.app.handlers.load_post.remove(_on_load_post)
     _uninstall_topbar_button()
-    try:
-        tools_window.unregister()
-    except Exception:
-        pass
     for attr in ('arantools_active_tab', 'arantools_search', *[f'arantools_open_{tid}' for tid in _OPEN_TOOL_IDS]):
         if hasattr(bpy.types.Scene, attr):
             try:
@@ -2642,6 +2820,7 @@ def unregister():
         volume_paint,
         texture_paint,
         aran_engine,
+        kimodo_motion,
         pose_walk,
         physics_preview,
         muscle_sim,
@@ -2664,6 +2843,7 @@ def unregister():
         data_bake,
         primitive_buildings,
         tree_rings,
+        tree_sculpt,
         tree_lod,
         tree_object,
         tree_blend_geonode,
@@ -2681,6 +2861,7 @@ def unregister():
         animation,
         auto_weights,
         rigging,
+        ui_kit,
     ):
         try:
             _mod.unregister()
