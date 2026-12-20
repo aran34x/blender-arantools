@@ -501,12 +501,11 @@ def draw_ui(layout, context):
     row.operator("arantools.rescale_set_skip", text="Include Selected", icon='HIDE_OFF').skip = False
     box.operator("arantools.rescale_select_skipped", icon='RESTRICT_SELECT_OFF')
 
-    big = layout.row()
-    big.scale_y = 1.4
-    op = big.operator("arantools.rescale_scene", icon='FULLSCREEN_ENTER',
-                      text=f"Rescale Scene ×{props.factor:g}")
+    from . import ui_kit
+    ui_kit.hint(layout, "Object Scale values and modifiers stay as they are.")
+    op = ui_kit.primary(layout, "arantools.rescale_scene", f"Rescale Scene ×{props.factor:g}",
+                        'rescale_scene', 'FULLSCREEN_ENTER')
     op.factor = 0.0
-    layout.label(text="Object Scale values and modifiers stay as they are", icon='INFO')
 
 
 classes = (

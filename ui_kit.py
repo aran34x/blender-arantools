@@ -7,6 +7,7 @@ few layout pieces every tool is built from, so the tools can't drift apart:
     ikw(name, fallback)   the icon keyword(s) for a layout call
     op / label            operator / label with a custom icon
     tool_header           icon + name, help, pin, close
+    heading / hint        title of a group of settings / one quiet line
     chips                 the "what is missing" row (green = there, yellow = needed)
     primary               the tool's one main button: same height everywhere
 
@@ -51,8 +52,11 @@ def tool_ikw(tool):
     return ikw(tool[0], tool[4])
 
 
-def op(layout, idname, text="", name=None, fallback='NONE', **kw):
-    return layout.operator(idname, text=text, **ikw(name, fallback), **kw)
+def op(layout, idname, text=None, name=None, fallback='NONE', **kw):
+    """Operator button with a custom icon. text=None: the operator's own label."""
+    if text is not None:
+        kw['text'] = text
+    return layout.operator(idname, **ikw(name, fallback), **kw)
 
 
 def label(layout, text, name=None, fallback='NONE'):
@@ -81,11 +85,25 @@ def chips(layout, items):
     return flow
 
 
-def primary(layout, idname, text, name=None, fallback='NONE', **kw):
-    """The tool's main button. Returns the operator's properties."""
+def primary(layout, idname, text=None, name=None, fallback='NONE', enabled=True, **kw):
+    """The tool's main button: always last, always the same height.
+    Returns the operator's properties."""
     row = layout.row(align=True)
     row.scale_y = PRIMARY_SCALE
+    row.enabled = bool(enabled)
     return op(row, idname, text, name, fallback, **kw)
+
+
+def heading(layout, text, name=None, fallback='NONE'):
+    """Title of a group of settings."""
+    layout.label(text=text, **ikw(name, fallback))
+
+
+def hint(layout, text):
+    """One quiet line of explanation (use sparingly: tooltips come first)."""
+    row = layout.row()
+    row.enabled = False
+    row.label(text=text)
 
 
 def wrap(text, width=46):
