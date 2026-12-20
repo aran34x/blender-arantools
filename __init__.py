@@ -551,7 +551,8 @@ class ARANTOOLS_PT_main(Panel):
         if len(tools) == 1 or all(t[6] for t in tools):
             for tool in tools:
                 box = layout.box()
-                ui_kit.tool_header(box, tool, close=False)
+                if len(tools) > 1:      # one tool: the section title names it
+                    ui_kit.tool_header(box, tool, close=False)
                 draw_tool(tool, box, context)
             return
 
