@@ -482,7 +482,7 @@ the N-panel (`ARANTOOLS_PT_main`) and by the Aran Tools window.
 - **Sections**: `_SECTIONS` (12) are shared by the N-panel and the window.
   The N-panel's old 17 tabs are gone; `_OLD_TABS` maps a remembered old tab
   to its section. `Scene.arantools_active_tab` holds the section id.
-- **N-panel layout**: search row, section column on the LEFT (12 icon buttons, he wants them there;
+- **N-panel layout**: search row, section name, then the section column at the TOP LEFT, outside the tool content (he wants it there, top aligned, never centred;
   `arantools.npanel_section`), pinned tools as folding boxes, then the
   section's tools as tiles (`arantools.npanel_tool`, two per row, grouped by
   `_SECTION_GROUPS`, short names in `_TILE_NAMES`) and the open tool(s) under
