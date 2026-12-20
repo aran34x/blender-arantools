@@ -1,7 +1,7 @@
 bl_info = {
     "name": "Aran Tools",
     "author": "Aran",
-    "version": (0, 2, 14),
+    "version": (0, 2, 15),
     "blender": (3, 0, 0),
     "location": "View3D > Sidebar > Aran Tools",
     "description": "A collection of rigging, weight, organization, animation, and naming tools.",
@@ -55,7 +55,6 @@ from . import texture_paint
 from . import volume_paint
 from . import skin_simulator
 from . import ui_kit
-from . import tools_window
 from . import aran_rig
 import importlib as _importlib
 from . import feather_cards
@@ -220,7 +219,7 @@ _TAB_VALUES = tuple(s[0] for s in _SECTIONS)
 
 _TOOL_BY_ID = {t[0]: t for t in _TOOL_REGISTRY}
 
-# ── The N-panel: the same 12 sections as the window, tools as tiles ─────────
+# ── The N-panel: 12 sections, tools as tiles ─────────
 # The N-panel used to have 17 tabs of its own. A tab remembered from then
 # opens the section its tools moved to.
 _OLD_TABS = {
@@ -306,11 +305,6 @@ def npanel_tools(section):
     return [t for _name, ts in section_groups(section) for t in ts]
 
 
-def section_of(scene):
-    """The Aran Tools window's section that goes with the N-panel's."""
-    return npanel_tab(scene)
-
-
 def tools_in(section):
     return [t for t in _TOOL_REGISTRY if t[3] == section]
 
@@ -321,7 +315,7 @@ def tools_matching(search):
 
 
 def draw_tool(tool, layout, context):
-    """Draw one tool's UI into layout (N-panel and Aran Tools window)."""
+    """Draw one tool's UI into layout (N-panel)."""
     getattr(_TOOL_DRAWS, tool[5])(layout, context)
 
 
@@ -513,7 +507,6 @@ class ARANTOOLS_PT_main(Panel):
         if scene.arantools_search:
             row.operator("arantools.clear_search", text="", icon='X')
         ui_kit.op(row, "arantools.npanel_collapse_all", "", 'a_close', 'TRIA_RIGHT')
-        ui_kit.op(row, "arantools.open_tools_window", "", 'a_window', 'WINDOW').tool = ""
         ui_kit.op(row, "arantools.reload_addon", "", 'a_refresh', 'FILE_REFRESH')
 
         search = scene.arantools_search.strip().lower()
@@ -639,8 +632,7 @@ class ARANTOOLS_PT_main(Panel):
 class _ToolDraws:
     """Every tool's UI, as  _draw_t_<tool>(layout, context).
 
-    Not a Panel: the N-panel and the Aran Tools window both draw through
-    draw_tool(), so a tool looks the same wherever it is hosted."""
+    Not a Panel: the N-panel draws them through draw_tool()."""
 
 
     def _draw_t_engine_level(self, layout, context):
@@ -2557,14 +2549,12 @@ _TOPBAR_DRAW_KEY = "arantools_export_for_unreal_topbar_draw"
 
 
 def _draw_export_for_unreal_topbar(self, context):
-    """Always-accessible 'Aran Tools' (opens the tools window), 'Checkout' and 'Export for Unreal' buttons in Blender's topbar.
+    """Always-accessible 'Checkout' and 'Export for Unreal' buttons in Blender's topbar.
 
     They only draw if the underlying operators (`pptools.checkout_scene` and 
     `object.exportforunreal`) are registered by their respective addons."""
     
     self.layout.separator(factor=0.5)
-    self.layout.operator("arantools.open_tools_window",
-                         text="Aran Tools", icon='TOOL_SETTINGS').tool = ""
 
     checkout_exists = hasattr(bpy.types, "PPTOOLS_OT_checkout_scene") or \
                       "checkout_scene" in dir(getattr(bpy.ops, "pptools", object()))
@@ -2790,7 +2780,6 @@ def register():
 
     for cls in classes:
         bpy.utils.register_class(cls)
-    tools_window.register()
 
     # Add the always-accessible Export-for-Unreal button to the topbar.
     _install_topbar_button()
@@ -2805,10 +2794,6 @@ def unregister():
     if _on_load_post in bpy.app.handlers.load_post:
         bpy.app.handlers.load_post.remove(_on_load_post)
     _uninstall_topbar_button()
-    try:
-        tools_window.unregister()
-    except Exception:
-        pass
     for attr in ('arantools_active_tab', 'arantools_search', *[f'arantools_open_{tid}' for tid in _OPEN_TOOL_IDS]):
         if hasattr(bpy.types.Scene, attr):
             try:

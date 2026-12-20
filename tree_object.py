@@ -4161,26 +4161,11 @@ def _wood_junctions(box, props):
     sub.prop(props, "wood_junction_blend")
 
 
-# ============================================================================
-# Aran Tools editor: every group of settings is its own card (tools_window.py)
-# ============================================================================
-
 def _ctx_tree(context):
     obj = active_obj(context)
     if obj is None or obj.type != 'MESH':
         return None
     return tree_of(obj)
-
-
-def _tree_card(fn):
-    """A card that needs the active tree: draw(layout, tree, props, context)."""
-    def draw(layout, context):
-        tree = _ctx_tree(context)
-        if tree is None:
-            layout.label(text="Select the tree.", icon='INFO')
-            return
-        fn(layout, tree, context.scene.arantools_tree_branch, context)
-    return draw
 
 
 def missing_parts(tree):
@@ -4209,66 +4194,6 @@ def _draw_missing(layout, tree):
     return True
 
 
-def _card_main(layout, tree, props, context):
-    if _mv.draw_active(layout, context):
-        return
-    _visibility_row(layout, tree)
-    _draw_tabs(layout, props)
-    missing = _draw_missing(layout, tree)
-    if not missing:
-        row = layout.row()
-        row.scale_y = 1.4
-        row.operator("arantools.tree_make", text="Recalculate",
-                     icon='FILE_REFRESH')
-        row.operator("arantools.tree_rescale", text="Rescale",
-                     icon='FULLSCREEN_ENTER')
-        _mv.draw_button(row)
-    if tree.mode == 'EDIT':
-        layout.label(text="Quick preview until you leave Edit Mode.",
-                     icon='INFO')
-    if missing:
-        pass
-    elif any(find_group_mod(tree, g) for g in _OLD_SKELETON_GROUPS):
-        layout.label(text="Old setup: click Recalculate to upgrade.", icon='ERROR')
-    layout.operator("arantools.tree_validate", icon='CHECKMARK')
-    layout.operator("arantools.tree_new_skeleton", text="New Tree Skeleton", icon='ADD')
-
-
-def _card_skeleton(layout, tree, props, context):
-    _draw_root_row(layout, tree)
-    col = layout.column(align=True)
-    col.prop(props, "base_radius", text="Trunk Radius")
-    col.prop(props, "branch_start")
-    _root_radius_controls(col, props)
-    col = layout.column(align=True)
-    col.prop(props, "preserve_radius")
-    col.prop(props, "preserve_tilt")
-    _skeleton_knobs(layout, tree)
-    _tiers.draw(layout, tree, props)
-
-
-def _card_taper(curve_name):
-    def draw(layout, tree, props, context):
-        node = _tb.get_taper_curve_node(curve_name)
-        if node is None:
-            layout.operator("arantools.tree_ensure_taper_curves",
-                            text="Create Taper Curves", icon='FCURVE')
-            return
-        layout.label(text="X: base → tip   Y: radius multiplier")
-        layout.template_curve_mapping(node, "mapping")
-    return draw
-
-
-def _card_wood(layout, tree, props, context):
-    _wood_shape(layout, props)
-    _wood_materials(layout.box(), tree, props)
-
-
-def _wood_materials(box, tree, props):
-    box.label(text="Materials", icon='MATERIAL')
-    _wood_materials_body(box, tree, props)
-
-
 def _wood_materials_body(box, tree, props):
     col = box.column(align=True)
     col.prop(tree, "arantools_mat_trunk", text="Trunk")
@@ -4277,90 +4202,6 @@ def _wood_materials_body(box, tree, props):
     box.prop(props, "wood_twig_material_below")
 
 
-def _card_leaves(layout, tree, props, context):
-    if _leaf_head(layout, tree, props):
-        _leaf_flutter(layout, tree)
-
-
-def _card_lods(layout, tree, props, context):
-    from . import tree_lod as _lod
-    _lod.draw_lod_box(layout, tree, context, collapsible=False)
-
-
-def _card_advanced(layout, tree, props, context):
-    col = layout.column(align=True)
-    col.operator("arantools.tree_rebuild_all_groups", icon='FILE_REFRESH')
-    col.operator("arantools.tree_fix_uv_order",
-                 text="Fix UV Layer Order (selected)", icon='UV_DATA')
-    col.operator("arantools.tree_remove", icon='TRASH')
-
-
-def window_cards(context):
-    """[(card id, label, draw(layout, context), kind)] for the editor.
-
-    No tree selected: one card with the Make Tree UI. A tree: one card per
-    group of settings, the leaf generator's only once a volume is picked."""
-    tree = _ctx_tree(context)
-    if tree is None:
-        return [("setup", "Tree", draw_tree_panel, '')]
-    cards = [
-        ("main", "Tree", 'OUTLINER_OB_CURVES', _card_main),
-        ("skeleton", "Skeleton", 'BONE_DATA', _card_skeleton),
-        ("taper_trunk", "Taper: Trunk", 'FCURVE', _card_taper(_tb.CURVE_TRUNK)),
-        ("taper_branch", "Taper: Branches", 'FCURVE', _card_taper(_tb.CURVE_BRANCH)),
-        ("taper_root", "Taper: Roots", 'FCURVE', _card_taper(_tb.CURVE_ROOT)),
-        ("wood", "Wood", 'MESH_CYLINDER', _card_wood),
-        ("junctions", "Wood: Junctions", 'MESH_CYLINDER',
-         lambda layout, tree, props, context: _wood_junctions(layout, props)),
-        ("wood_noise", "Wood: Noise", 'MOD_NOISE',
-         lambda layout, tree, props, context: _wood_noise(layout, props)),
-        ("wood_twist", "Wood: Twist & Shape", 'MOD_SCREW',
-         lambda layout, tree, props, context: _wood_twist(layout, props)),
-        ("wood_variety", "Wood: Variety", 'FORCE_TURBULENCE',
-         lambda layout, tree, props, context: _wood_variety(layout, props)),
-        ("wood_knobs", "Wood: Knob Shape", 'MESH_CONE',
-         lambda layout, tree, props, context:
-         _wood_knobs(layout, tree, props)),
-        ("wood_uvs", "Wood: UVs", 'UV',
-         lambda layout, tree, props, context:
-         _wood_uvs(layout, tree, props)),
-        ("wood_sculpt", "Wood: Sculpt", 'SCULPTMODE_HLT',
-         lambda layout, tree, props, context:
-         _sculpt.draw_sculpt(layout, tree, props)),
-        ("leaves", "Leaves", 'OUTLINER_OB_POINTCLOUD', _card_leaves),
-    ]
-    if volume_of(tree) is not None:
-        # Same bodies as the panel's stack blocks, in generator order.
-        kards = ("leaf_cards", "Leaves on Twigs", 'MESH_PLANE',
-                 lambda layout, tree, props, context:
-                 _leaf_cards(layout, props))
-        shapes = ("leaf_card_shapes", "Leaves: Card Shapes & UVs", 'UV',
-                  lambda layout, tree, props, context:
-                  _lc.draw_block(layout, tree, props, context))
-        normals = ("leaf_shading", "Leaves: Normals", 'NORMALS_VERTEX',
-                   lambda layout, tree, props, context:
-                   _leaf_normals(layout, tree, props))
-        guides = ("leaf_guides", "Leaves: Direction", 'ORIENTATION_GIMBAL',
-                  lambda layout, tree, props, context:
-                  _leaf_guides(layout, tree, props))
-        twigs = ("leaf_twigs", "Twigs", 'OUTLINER_OB_CURVES',
-                 lambda layout, tree, props, context:
-                 _leaf_twigs(layout, props))
-        tdir = ("twig_direction", "Twigs: Direction", 'ORIENTATION_GIMBAL',
-                lambda layout, tree, props, context:
-                _twig_direction(layout, tree, props))
-        cards += [twigs, tdir]
-        cards += [kards, shapes, guides, normals]
-    cards += [("lods", "LODs", 'MOD_DECIM', _card_lods),
-              ("advanced", "Advanced", 'PREFERENCES', _card_advanced)]
-    # The main card is pinned: always top left.
-    return [(cid, label, _tree_card(fn), '', {'icon': icon, 'pin': cid == "main"})
-            for cid, label, icon, fn in cards]
-
-
-# ============================================================================
-# Registration
-# ============================================================================
 
 classes = [
     ARANTOOLS_OT_TreeKnobMark,
