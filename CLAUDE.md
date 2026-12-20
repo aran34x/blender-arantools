@@ -1175,8 +1175,9 @@ editor of cards, tools_window.py / tools_cards.py) was removed at his request
   `arantools.npanel_section`), pinned tools as folding boxes, then the
   section's tools as tiles (`arantools.npanel_tool`, two per row, grouped by
   `_SECTION_GROUPS`, short names in `_TILE_NAMES`) and the open tool(s) under
-  them. A tile click opens that tool and closes the others of the section
-  (`_ALWAYS_OPEN` stay; Ctrl / Shift click keeps the others). A section of
+  them. ONE tool open per section (he asked): a tile click opens that tool and
+  closes the others of the section, a second click closes it; the flags stay
+  when the section changes, so each section shows its last used tool again. A section of
   one tool, or of small tools only, is drawn open without tiles. The open
   flag is still `Scene.arantools_open_<tool id>` (every tool has one now).
 - **Icons**: PNGs in `icons/`, written by `icons/src/make_icons.py` and

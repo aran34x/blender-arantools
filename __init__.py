@@ -277,10 +277,6 @@ _TILE_NAMES = {
     'kimodo': "Prompt to Anim",
 }
 
-# Opening another tool leaves these open (the action list stays in sight).
-_ALWAYS_OPEN = {'anim_org'}
-
-
 def npanel_tab(scene):
     """The N-panel's section."""
     v = getattr(scene, 'arantools_active_tab', '')
@@ -432,7 +428,6 @@ class ARANTOOLS_OT_npanel_tool(bpy.types.Operator):
     bl_options = {'INTERNAL'}
 
     tool: bpy.props.StringProperty(options={'HIDDEN'})
-    keep: bpy.props.BoolProperty(options={'HIDDEN', 'SKIP_SAVE'})
 
     @classmethod
     def description(cls, context, properties):
@@ -440,12 +435,8 @@ class ARANTOOLS_OT_npanel_tool(bpy.types.Operator):
         if t is None:
             return "Open this tool"
         return (f"{t[1]}: {t[2]}.\n"
-                "Click: open this tool (the one that was open closes). "
-                "Ctrl click: open it next to the others")
-
-    def invoke(self, context, event):
-        self.keep = bool(event.ctrl or event.shift)
-        return self.execute(context)
+                "Click: open this tool (the one that was open closes; "
+                "click it again to close it)")
 
     def execute(self, context):
         t = _TOOL_BY_ID.get(self.tool)
@@ -454,9 +445,11 @@ class ARANTOOLS_OT_npanel_tool(bpy.types.Operator):
         scene = context.scene
         prop = f'arantools_open_{t[0]}'
         opening = not getattr(scene, prop, False)
-        if opening and not self.keep:
+        # One tool open per section. The flags stay set when the section
+        # changes, so coming back shows the tool that was last used there.
+        if opening:
             for other in tools_in(t[3]):
-                if other[0] == t[0] or other[0] in _ALWAYS_OPEN:
+                if other[0] == t[0]:
                     continue
                 oprop = f'arantools_open_{other[0]}'
                 if getattr(scene, oprop, False):
@@ -582,7 +575,7 @@ class ARANTOOLS_PT_main(Panel):
             col.separator(factor=0.6)
 
         # ── The open tool(s) ──────────────────────────────────────────────
-        opened = [t for t in tools if tool_open(scene, t[0])]
+        opened = [t for t in tools if tool_open(scene, t[0])][:1]   # one at a time
         if not opened:
             row = layout.row()
             row.enabled = False
