@@ -8,7 +8,7 @@ Tools N-panel and by the Aran Tools window. Nothing is written during draw.
 import bpy
 from bpy.types import Menu, UIList
 
-from . import arp, core, modules, ops, shapes, templates
+from . import arp, core, export, modules, ops, shapes, templates
 from . import props as P
 from .icons import icon
 
@@ -501,19 +501,7 @@ def _draw_animate(layout, context, rig):
 
 
 def _draw_export(layout, context, rig):
-    box = layout.box()
-    _label(box, "Export", 'stage_export', 'EXPORT')
-    col = box.column(align=True)
-    col.active = False
-    if rig.aranrig.source == 'ARP':
-        col.label(text="Converted rigs still export with")
-        col.label(text="Auto-Rig Pro's exporter, as before.")
-    else:
-        col.label(text="The Unreal exporter for Aran Rig")
-        col.label(text="is the next step of this system.")
-        col.label(text="Auto-Rig Pro's export can't read this rig.")
-    n = sum(1 for b in rig.data.bones if b.use_deform)
-    box.label(text=f"{n} deforming bones will export.", icon='BONE_DATA')
+    export.draw(layout, context, rig)
 
 
 classes = (ARANRIG_UL_modules, ARANRIG_UL_groups, ARANRIG_MT_add, ARANRIG_MT_new,

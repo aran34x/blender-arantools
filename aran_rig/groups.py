@@ -42,6 +42,14 @@ def group_of(rig, bone, mods, classes):
     names = group_names(a)
     m = mods.get(bone.get("ar_mod", ""))
     sub = _sub(rig, bone)
+    if a.source == 'ARP' and "ar_mod" not in bone.keys():
+        # Converted: a control stays with the Auto-Rig Pro collection it was in.
+        if sub == 'finger' and _by_key(a, "Fingers"):
+            return _by_key(a, "Fingers")
+        mine = {c.name for c in bone.collections}
+        for g in a.groups:
+            if g.arp_coll and g.arp_coll in mine:
+                return g.name
     if m is not None and m.group and m.group in names:
         return m.group
     if sub == 'tweak' and _by_key(a, "Tweaks"):

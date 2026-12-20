@@ -455,6 +455,17 @@ obj.aranrig: modules, groups   +   placed in Edit            →   controls (c_*
   `arp.fingerprint` hashes bones, constraints, drivers, actions and posed
   frames; `convert` compares before / after. Keep that guarantee: any new
   write on a converted rig must stay out of what the fingerprint covers.
+- **Export** (`export.py`, settings in `obj.aranrig.export`, classes in
+  `props.py`): files (name, meshes, per mesh Shape Keys / Apply Modifiers,
+  subfolder), actions ticked with `Action.arantools_export` (shared with the
+  old Batch Export), options per rig. Engine `ARAN` (`write_fbx`): temporary
+  skeleton of the deform bones (`export_bones`), a floor `root` that follows
+  `c_traj` with the rig's own `root` (hips) written as `pelvis`, mesh copies
+  in world space x100, actions baked with numpy onto NLA strips, Blender's FBX
+  exporter; everything temporary is removed and the scene put back (`_Keep`).
+  Engine `ARP` (`write_fbx_arp`, default on converted rigs) drives Auto-Rig
+  Pro's exporter so those files stay what they were. Test: `t9` style round
+  trip (export, import back, compare bones per frame).
 - **Icons**: PNGs in `aran_rig/icons`, drawn by `icons/src/make_icons.py` and
   rendered by `icons/src/render_icons.js` (dev only, not shipped).
 - Headless test: `pip install bpy==5.2.x`, `ops.new_rig(context, 'HUMAN', 1.8)`,
