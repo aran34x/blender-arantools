@@ -394,3 +394,71 @@ Key validator checks:
   rewriting.** The encoding spec has been iterated several times based
   on the artist's inspection of the reference asset; the values aren't
   guessable from first principles.
+
+# Aran Rig (aran_rig/)
+
+The in-house rigging system that replaces Auto-Rig Pro. Its own section in
+the N-panel and the Aran Tools window (`ARANRIG`, tool `aran_rig`, drawn by
+`aran_rig.ui.draw_panel`). Unrelated to the tree tools above.
+
+```
+blueprint on the armature object   guides (bones "*_ref.*")      generated
+obj.aranrig: modules, groups   +   placed in Edit            →   controls (c_*), mechanism,
+(props.py)                                                       deform bones   (core.rebuild)
+```
+
+- **Modules** (`modules.py`): one class per kind of part (root, spine,
+  neck_head, arm, leg, tail; custom: bone, fk_chain, ik_chain, handle,
+  socket). Each has `guide_specs`, `build_bones` (Edit Mode), `build_pose`
+  (Pose Mode), `attach`. Body parts use Auto-Rig Pro's base names with
+  Unreal style sides (`c_hand_ik_l`, `c_spine_01`, `forearm_stretch_l`: `_l` /
+  `_r`, nothing for the centre; `core.SFX_*`, `core.split_sfx`; never slice
+  `name[-2:]`). `ik_fk_switch`: 0 = IK, 1 = FK. The other Aran Tools still
+  look for Auto-Rig Pro's `.l` / `.r` / `.x` names and do not know these yet. Bump a class's
+  `version` to make existing rigs rebuild that kind.
+- **Rebuild** (`core.rebuild`): fingerprint per module (guides + options);
+  only changed modules and the modules attached to them are regenerated.
+  Bone names never change. A bone rebuilt under the same name keeps its pose
+  channel, so the system's own constraints / drivers ("AR ..." names) are
+  cleared and remade and everything else on the bone is the artist's and
+  stays. Generated bones are tagged on the Bone: `ar_mod`, `ar_role`
+  (CTRL / MCH / DEF), `ar_sub`, `ar_sfx`.
+- **Deform bones only hang from deform bones** and follow their controls by
+  Copy Transforms in pose space: the deform bones alone are the export
+  skeleton.
+- **Stages** (`core.set_stage`): Edit | Skin | Look | Animate | Export. Edit =
+  armature Edit Mode with only the guides shown; leaving it rebuilds. Stage
+  buttons are operators (mode switches don't belong in property callbacks).
+- **Groups** (`groups.py`) replace bone collections and colours: `apply()`
+  writes the collections `AR Guides`, `AR Mechanism`, `AR Deform`,
+  `AR:<group>` and the bone colours. Never ask the artist to touch Blender's
+  Bone Collections panel.
+- **Twist bones** (`modules.twist_build` / `twist_pose`, option `twist`):
+  deform children of the segment's deform bone (`arm_twist_01_l`), the Unreal
+  way. Upper segment: a `*_notwist` helper (Damped Track) gives the roll-free
+  orientation, blended in by Copy Rotation; lower segment: Copy Rotation of
+  the hand / foot's local Y. **Feathers** (arm options `feathers_arm` /
+  `_forearm` / `_hand`): per feather an offset bone, a control and a deform
+  bone on the section's deform bone; `c_feathers_<section>` turns a row,
+  `feathers_fold` on `c_shoulder` closes each row onto its first feather.
+  Feather controls have `ar_sub = 'feather'` and their own group.
+- **Control shapes** (`shapes.py`): library shapes are shared objects
+  `ars_<id>`. Edit Shape (`begin_edit`) gives the control its own
+  `ars_user_<bone>` copy, links it into the scene at `shape_matrix` and opens
+  it in Edit Mode; `Object.aranrig_shape_rig` keeps the panel on the rig
+  meanwhile (`core.rig_of`). Apply / Cancel = `end_edit`; Mirror flips X.
+- **Converted Auto-Rig Pro rigs** (`arp.py`, `aranrig.source == 'ARP'`):
+  nothing is regenerated and nothing is written on bones (no `ar_*` tags):
+  roles, sides and limbs come from Auto-Rig Pro's names (`core.role_of`,
+  `arp.limbs`, `arp.snap`). `rebuild` returns at once, Edit only shows a note.
+  Only display changes (our collections added, theirs hidden, colours).
+  `arp.fingerprint` hashes bones, constraints, drivers, actions and posed
+  frames; `convert` compares before / after. Keep that guarantee: any new
+  write on a converted rig must stay out of what the fingerprint covers.
+- **Icons**: PNGs in `aran_rig/icons`, drawn by `icons/src/make_icons.py` and
+  rendered by `icons/src/render_icons.js` (dev only, not shipped).
+- Headless test: `pip install bpy==5.2.x`, `ops.new_rig(context, 'HUMAN', 1.8)`,
+  `core.set_stage(rig, 'ANIMATE')`. The converter was only ever run on a stand-in
+  built with Auto-Rig Pro's names, not on a real Auto-Rig Pro rig. Spec: the "Custom rigging system
+  specification" doc (phases 2-4 are not built: Unreal exporter, converter
+  from Auto-Rig Pro, twist bones, face, retargeting).
