@@ -229,6 +229,10 @@ def _dockable(node):
 _ICONS = set()
 
 
+def _ui():
+    return _pkg().ui_kit
+
+
 def _icon(name):
     if not _ICONS:
         _ICONS.update(bpy.types.UILayout.bl_rna.functions['operator']
@@ -243,9 +247,11 @@ def _draw_card_header(layout, node, closed, tree):
     row = layout.box().row(align=True)
     left = row.row()
     left.alignment = 'LEFT'
-    left.operator("arantools.window_card_toggle", text=node.title or " ",
-                  icon=_icon(node.icon), emboss=False).card = key
     t = _pkg()._TOOL_BY_ID.get(node.tool)
+    # A card that carries its tool's icon shows the tool's custom icon.
+    own = node.tool if t is not None and node.icon == t[4] else None
+    left.operator("arantools.window_card_toggle", text=node.title or " ",
+                  emboss=False, **_ui().ikw(own, _icon(node.icon))).card = key
     grip = row.row()
     grip.enabled = False
     grip.label(text=t[1] if t is not None and t[1] != node.title else "")
@@ -371,7 +377,7 @@ def _cards_of(tool_id, context, write=False):
 def _goto_op(layout, text, icon, tool_id, scale=2.0):
     col = layout.column()
     col.scale_y = scale
-    op = col.operator("arantools.window_add", text=text, icon=icon)
+    op = col.operator("arantools.window_add", text=text, **_ui().ikw(tool_id, icon))
     op.tool = tool_id
     op.keep = True
 
@@ -1516,7 +1522,10 @@ def _header_draw(self, context):
     names = width > 900                   # names only where there is room
     row = layout.row(align=True)
     for sid, label, icon, _color, _num in pkg._SECTIONS:
-        row.prop_enum(tree, "section", sid, text=label if names else "", icon=icon)
+        if _ui().icon('sec_' + sid.lower()):      # the item carries the custom icon
+            row.prop_enum(tree, "section", sid, text=label if names else "")
+        else:
+            row.prop_enum(tree, "section", sid, text=label if names else "", icon=icon)
 
     layout.separator_spacer()
     row = layout.row(align=True)
@@ -1788,7 +1797,7 @@ def _stop_timer():
 
 def register():
     pkg = _pkg()
-    _SECTION_ITEMS[:] = [(sid, label, label, icon, i)
+    _SECTION_ITEMS[:] = [(sid, label, label, _ui().icon('sec_' + sid.lower()) or icon, i)
                          for i, (sid, label, icon, _color, _num) in enumerate(pkg._SECTIONS)]
     for c in _classes:
         bpy.utils.register_class(c)

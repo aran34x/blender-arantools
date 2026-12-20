@@ -32,6 +32,7 @@ paths_exclude_pattern = [
   "/.claude/",
   "/CLAUDE.md",
   "/aran_rig/icons/src/",
+  "/icons/src/",
   "/DISTRIBUTING.md",
   "*.bat",
   "*.blend",
