@@ -80,11 +80,9 @@ def _gradient(tree, branch, centers, span):
     return .5 * (high.astype(float) + f)
 
 
-def paint(tree, me, rgba):
-    """Write one constant tint per card, including crossed quads and UV splits."""
+def card_branches(tree, me):
+    """(card per loop, branch id per card, card centres, loop vertex index)."""
     count = len(me.polygons)
-    if not count or not len(me.loops):
-        return
     face = np.arange(count, dtype=np.int32)
     cards = me.attributes.get("card_id")
     if cards and cards.domain == 'FACE':
@@ -110,6 +108,53 @@ def paint(tree, me, rgba):
             ids[missing] = _nearest(tree, centers[missing])
     else:
         ids = _nearest(tree, centers)
+    return card, ids, centers, vi, xyz
+
+
+def branch_random(ids, salt=0xB4A):
+    """0..1 per branch id, stable: pruning one branch keeps the others."""
+    unique, inverse = np.unique(ids, return_inverse=True)
+    return np.array([np.random.default_rng([salt, int(i)]).random()
+                     for i in unique])[inverse]
+
+
+def _reserve_uvs(me, key, upto):
+    """UVMap1..upto-1 placeholders so UVMap<upto> lands at its index."""
+    owned = int(me.get(key, 0))
+    for i in range(1, upto + 1):
+        name = f"UVMap{i}"
+        if not me.uv_layers.get(name):
+            me.uv_layers.new(name=name, do_init=False)
+            owned |= 1 << i
+    me[key] = owned
+    return owned
+
+
+def write_branch_uv(tree, me):
+    """UVMap6 = the branch each leaf card grew from, on EVERY generated tree:
+    U = a random 0..1 per branch (randomise colour per branch in the
+    shader), V = the branch's order 0..1. One value for the whole card."""
+    if not len(me.polygons) or not len(me.loops):
+        return
+    card, ids, *_ = card_branches(tree, me)
+    rnd = branch_random(ids)
+    unique, inverse = np.unique(ids, return_inverse=True)
+    order = inverse / max(len(unique) - 1, 1)
+    owned = _reserve_uvs(me, "aran_branch_uv", 6)
+    if not owned & (1 << 6):
+        return          # an artist's own UVMap6: leave it
+    uv = np.column_stack((rnd, order)).astype(np.float32)
+    me.uv_layers["UVMap6"].uv.foreach_set("vector", uv[card].ravel())
+    me.uv_layers.active_index = 0
+    me.uv_layers[0].active_render = True
+
+
+def paint(tree, me, rgba):
+    """Write one constant tint per card, including crossed quads and UV splits."""
+    count = len(me.polygons)
+    if not count or not len(me.loops):
+        return
+    card, ids, centers, vi, xyz = card_branches(tree, me)
     seed = tree.aran_autumn_seed
     unique, inverse = np.unique(ids, return_inverse=True)
     # Hash branch IDs independently so pruning one branch does not reshuffle
@@ -134,6 +179,10 @@ def paint(tree, me, rgba):
         if not me.uv_layers.get(name):
             me.uv_layers.new(name=name, do_init=False)
             owned |= 1 << i
+    br = int(me.get("aran_branch_uv", 0))
+    if br & (1 << 5):                      # a branch-UV placeholder: autumn takes it
+        owned |= 1 << 5
+        me["aran_branch_uv"] = br & ~(1 << 5)
     me["aran_autumn_uv"] = owned
     if not owned & (1 << 5):
         return  # Do not overwrite an artist's existing UV5.
@@ -145,10 +194,15 @@ def paint(tree, me, rgba):
 
 def clear(me):
     if me.get("aran_autumn_uv"):
+        keep = me.uv_layers.get("UVMap6") is not None     # branch UV needs the slots
         for i in range(5, 0, -1):
             layer = me.uv_layers.get(f"UVMap{i}")
             if layer and int(me["aran_autumn_uv"]) & (1 << i):
-                me.uv_layers.remove(layer)
+                if keep:
+                    layer.uv.foreach_set("vector", np.zeros(len(layer.data) * 2, np.float32))
+                    me["aran_branch_uv"] = int(me.get("aran_branch_uv", 0)) | (1 << i)
+                else:
+                    me.uv_layers.remove(layer)
         del me["aran_autumn_uv"]
 
 

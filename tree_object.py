@@ -1259,6 +1259,8 @@ def _leaf_color_update(tree, context=None):
         _autumn.clear(me)
         attr = me.color_attributes["LeafColor"]
     attr.data.foreach_set("color", rgba.ravel())
+    _autumn.write_branch_uv(tree, me)
+    attr = me.color_attributes["LeafColor"]
     _autumn.export_settings(tree, lv)
     me.update()
     if not (autumn or tree.is_property_set("arantools_leaf_color") or
@@ -1402,6 +1404,10 @@ def _refresh_cards(tree, src, props, sig):
 _last_sig = {}   # skeleton session_uid → signature of the last build
 _pending = {}    # skeleton session_uid → time of the last preview build
 _SETTLE = 0.24   # s without changes before the full (connected) build
+# Idle look interval of the watcher: an idle look costs well under a
+# millisecond, so it looks often (the first update of a drag used to wait
+# up to a quarter second).
+_IDLE = 0.1
 _DIRTY = "dirty"  # _last_sig value forcing a rebuild (left Edit Mode)
 _last_active = None   # for syncing the tab with viewport selection
 
@@ -1500,14 +1506,51 @@ def _signature(obj, props, range_keys=None):
             hash(cards))
 
 
-_scene_stamp = [0]     # bumped by every depsgraph update / frame change
-_vol_sig_cache = {}    # volume session_uid → (stamp, geometry signature)
+_scene_stamp = [0]     # bumped by every frame change / unclear update
+_id_stamp = {}         # session_uid → stamp of the last depsgraph update
+#                        that re-evaluated that object / datablock
+_vol_sig_cache = {}    # volume session_uid → (stamps, geometry signature)
 _STAMP_KEY = "arantools_tree_scene_stamp"
 
 
 @bpy.app.handlers.persistent
-def _bump_scene_stamp(*_args):
+def _bump_scene_stamp(_scene=None, depsgraph=None, *_args):
+    """Note what changed. A depsgraph update lists the datablocks it
+    re-evaluated — an object whose modifiers read ANOTHER changed object
+    is listed too — so only those are marked: the tree's own rebuilds
+    (the Wood and the Leaves change on every drag update) no longer make
+    the watcher evaluate and hash the whole leaf volume again each time.
+    A frame change, or an update that lists nothing, marks everything."""
     _scene_stamp[0] += 1
+    stamp = _scene_stamp[0]
+    ids = None
+    try:
+        if depsgraph is not None:
+            ids = [u.id.original.session_uid for u in depsgraph.updates]
+    except Exception:
+        ids = None
+    if not ids:
+        _id_stamp.clear()
+        _id_stamp[None] = stamp        # "everything, as of this stamp"
+        return
+    if len(_id_stamp) > 4096:
+        _id_stamp.clear()
+        _id_stamp[None] = stamp
+    for uid in ids:
+        _id_stamp[uid] = stamp
+
+
+@bpy.app.handlers.persistent
+def _bump_frame_stamp(*_args):
+    _bump_scene_stamp()
+
+
+def _changed_stamp(obj):
+    """Stamp of the last change that could have touched obj's evaluated
+    geometry."""
+    data = getattr(obj, "data", None)
+    return max(_id_stamp.get(None, 0), _id_stamp.get(obj.session_uid, 0),
+               _id_stamp.get(data.session_uid, 0) if data is not None else 0)
 
 
 def _volume_geometry_sig(vol):
@@ -1525,7 +1568,13 @@ def _volume_geometry_sig(vol):
         return b""
     # (No handler — e.g. unregistered — means no stamps: always look.)
     watching = _bump_scene_stamp in bpy.app.handlers.depsgraph_update_post
-    stamp = _scene_stamp[0]
+    try:
+        tracked = vol.evaluated_get(dg).is_evaluated
+    except Exception:
+        tracked = False
+    # (A volume the depsgraph doesn't hold — excluded collection, disabled
+    # in viewports — is never listed in an update: any change counts.)
+    stamp = _changed_stamp(vol) if tracked else _scene_stamp[0]
     hit = _vol_sig_cache.get(vol.session_uid)
     if watching and hit is not None and hit[0] == stamp:
         return hit[1]
@@ -1701,7 +1750,8 @@ def _watch():
             props = ctx.scene.arantools_tree_branch
             if kind == 'WOOD' and props.tree_tab == 'TWIGS':
                 kind = None             # the twigs live in the wood
-            if kind is not None and props.tree_tab != kind:
+            if kind is not None and props.tree_tab != kind \
+                    and props.tree_tab != 'DEBUG':
                 props.tree_tab = kind
                 for win in ctx.window_manager.windows:
                     for area in win.screen.areas:
@@ -1723,7 +1773,7 @@ def _watch():
             _redraw(ctx)
         editing = tree.mode == 'EDIT'
         if editing and active != tree:
-            return 0.25
+            return _IDLE
         guide_edit = (active is not None and active.mode != 'OBJECT'
                       and active == guides_of(tree))
         if guide_edit and active.mode == 'EDIT' and active.type == 'CURVE':
@@ -1735,7 +1785,7 @@ def _watch():
             guide_edit = True
         if (not editing and not guide_edit and active is not None
                 and active.mode != 'OBJECT'):
-            return 0.25
+            return _IDLE
         props = ctx.scene.arantools_tree_branch
         # Branch Tiers sliders: redraw the generated branches first, the
         # changed skeleton is then picked up like any edit.
@@ -1811,7 +1861,7 @@ def _watch():
         return 0.05
     except Exception as e:  # never let the timer die
         print("arantools tree watcher:", e)
-    return 0.25
+    return _IDLE
 
 
 def _redraw(ctx):
@@ -1834,7 +1884,7 @@ def _start_watcher():
     _remove_stamp_handlers()
     ns[_STAMP_KEY] = _bump_scene_stamp
     bpy.app.handlers.depsgraph_update_post.append(_bump_scene_stamp)
-    bpy.app.handlers.frame_change_post.append(_bump_scene_stamp)
+    bpy.app.handlers.frame_change_post.append(_bump_frame_stamp)
     bpy.app.handlers.save_pre.append(_finish_preview)
 
 
@@ -1847,9 +1897,11 @@ def _remove_stamp_handlers():
     for lst in (bpy.app.handlers.depsgraph_update_post,
                 bpy.app.handlers.frame_change_post):
         for fn in [f for f in lst if f is old
-                   or getattr(f, "__name__", "") == "_bump_scene_stamp"]:
+                   or getattr(f, "__name__", "") in ("_bump_scene_stamp",
+                                                     "_bump_frame_stamp")]:
             lst.remove(fn)
     _vol_sig_cache.clear()
+    _id_stamp.clear()
 
 
 def _stop_watcher():
@@ -2189,7 +2241,7 @@ class ARANTOOLS_OT_TreeToggleTree(Operator):
 
     def execute(self, context):
         tree = bpy.data.objects.get(self.tree_name)
-        if not is_tree(tree):
+        if not (is_tree(tree) or (tree and tree.get("arantools_data_trunk"))):
             self.report({'WARNING'}, "That tree is gone")
             return {'CANCELLED'}
         hide = not tree_hidden(context, tree)
@@ -2294,7 +2346,7 @@ class ARANTOOLS_OT_TreeSelectPart(Operator):
     part: bpy.props.EnumProperty(items=(
         ('SKELETON', "Skeleton", ""), ('WOOD', "Wood", ""),
         ('TWIGS', "Twigs", ""), ('LEAVES', "Leaves", ""),
-        ('LODS', "LODs", "")))
+        ('LODS', "LODs", ""), ('DEBUG', "Debug", "")))
 
     @classmethod
     def description(cls, context, properties):
@@ -2306,6 +2358,8 @@ class ARANTOOLS_OT_TreeSelectPart(Operator):
                      "(selects the wood, which holds them)",
             'LEAVES': "Leaves: leaf volume and cards (selects the leaves)",
             'LODS': "LODs: build and lay out the LOD meshes",
+            'DEBUG': "Debug: the wind data (UVs, vertex colour, pivots) of "
+                     "every tree in the scene",
         }[properties.part]
 
     @classmethod
@@ -2319,7 +2373,7 @@ class ARANTOOLS_OT_TreeSelectPart(Operator):
         target = {'SKELETON': tree, 'WOOD': wood_of(tree),
                   'TWIGS': wood_of(tree),
                   'LEAVES': leaves_obj_of(tree),
-                  'LODS': None}[self.part]
+                  'LODS': None, 'DEBUG': None}[self.part]
         if self.part in ('WOOD', 'TWIGS'):
             # What is on screen: the Wood, or its one-part view.
             target = wood_shown_obj(tree)
@@ -2790,7 +2844,17 @@ TABS = (('SKELETON', "Skeleton", 'BONE_DATA'),
         ('WOOD', "Wood", 'MESH_CYLINDER'),
         ('TWIGS', "Twigs", 'OUTLINER_OB_CURVES'),
         ('LEAVES', "Leaves", 'OUTLINER_OB_POINTCLOUD'),
-        ('LODS', "LODs", 'MOD_DECIM'))
+)
+
+# Top row for every tree (generated or from manual meshes)
+MODES = (('EDIT', "Edit", 'EDITMODE_HLT'), ('EXPORT', "Export", 'EXPORT'),
+         ('DEBUG', "Debug", 'VIEWZOOM'))
+
+
+def draw_mode_row(layout, props):
+    row = layout.row(align=True)
+    row.scale_y = 1.45
+    row.prop(props, "tree_mode", expand=True)
 
 
 def part_kind(obj):
@@ -3426,20 +3490,42 @@ def _tree_icon(tree):
 def _draw_tree_list(layout, context):
     """Trees in the scene: a name field (renames the tree, its parts and
     its collection) and a button that selects it."""
+    from . import tree_data_only as _do
     trees = [o for o in context.scene.objects if is_tree(o)]
+    ready = sorted((o for o in context.scene.objects if o.get("arantools_data_trunk")),
+                   key=lambda o: o.name)
+    dbg = context.scene.arantools_tree_data
     box = layout.box()
     head = box.row()
-    head.label(text=f"Trees ({len(trees)})", icon='OUTLINER_OB_CURVES')
+    head.label(text=f"Trees ({len(trees) + len(ready)})", icon='OUTLINER_OB_CURVES')
+    head.prop(dbg, "show_debug", text="", icon='VIEWZOOM')
     if trees:
         total = sum(tree_vert_counts(t)[0] for t in trees)
         sub = head.row()
         sub.alignment = 'RIGHT'
         sub.active = False
         sub.label(text=f"{total:,} verts")
-    if not trees:
+    if not trees and not ready:
         box.label(text="No trees yet: New Tree below.")
         return
     col = box.column(align=True)
+    for t in ready:
+        row = col.row(align=True)
+        hidden = tree_hidden(context, t)
+        name = row.row(align=True)
+        name.active = not hidden
+        name.prop(t, "name", text="", icon=_tree_icon(t))
+        cnt = row.row(align=True)
+        cnt.alignment = 'RIGHT'
+        cnt.active = not hidden
+        cnt.label(text=f"manual, {len(_do.leaves_of(t))} leaves")
+        row.operator("arantools.tree_toggle_tree", text="",
+                     icon='HIDE_ON' if hidden else 'HIDE_OFF',
+                     depress=not hidden).tree_name = t.name
+        row.operator("arantools.tree_debug_select", text="",
+                     icon='RESTRICT_SELECT_OFF').name = t.name
+        row.operator("arantools.tree_data_remove", text="",
+                     icon='TRASH').tree_name = t.name
     for t in sorted(trees, key=lambda o: o.name):
         row = col.row(align=True)
         hidden = tree_hidden(context, t)
@@ -3457,6 +3543,9 @@ def _draw_tree_list(layout, context):
                      icon='RESTRICT_SELECT_OFF').tree_name = t.name
         row.operator("arantools.tree_delete", text="",
                      icon='TRASH').tree_name = t.name
+    if dbg.show_debug:
+        from . import tree_debug as _dbg
+        _dbg.draw(box.column(), context)
 
 
 def _nothing_selected(context, obj):
@@ -3478,7 +3567,16 @@ def draw_tree_panel(layout, context):
     obj = active_obj(context)
     props = context.scene.arantools_tree_branch
 
+    # Ready-made tree (trunk / leaves of one): its own tabs
+    from . import tree_data_only as _do
+    ready = _do.data_trunk_of(obj)
+    if ready is not None:
+        _do.draw_ready_tree(layout, context, ready)
+        return
+
     if obj is None or obj.type != 'MESH' or _nothing_selected(context, obj):
+        if obj is not None and not _nothing_selected(context, obj):
+            _do.draw_make(layout, context)
         _draw_tree_list(layout, context)
         row = layout.row()
         row.scale_y = 1.8
@@ -3503,6 +3601,7 @@ def draw_tree_panel(layout, context):
                                text=f"Grow Leaves Here for '{t.name}'",
                                icon='LINKED').tree_name = t.name
                 col.separator()
+            _do.draw_make(col, context)
             row = col.row()
             row.scale_y = 1.4
             row.operator("arantools.tree_make", text="Make New Tree",
@@ -3532,10 +3631,22 @@ def draw_tree_panel(layout, context):
 
     # ── Tree: show / hide each part, then tabs ───────────────────────────
     _visibility_row(layout, tree)
+    draw_mode_row(layout, props)
+    if props.tree_mode == 'EXPORT':
+        _lod.draw_lod_box(layout, tree, context, collapsible=False)
+        layout.separator()
+        layout.operator("arantools.tree_validate", icon='CHECKMARK')
+        return
+    if props.tree_mode == 'DEBUG':
+        from . import tree_debug as _dbg
+        _dbg.draw(layout, context, only=tree.name)
+        return
     _draw_tabs(layout, props)
     tab = props.tree_tab
+    if tab in ('LODS', 'DEBUG'):            # old panel state: now modes
+        tab = 'SKELETON'
     missing = _draw_missing(layout, tree)
-    if tab != 'LODS':
+    if True:
         if not missing:
             row = layout.row(align=True)
             row.operator("arantools.tree_make", text="Recalculate",
@@ -3575,10 +3686,6 @@ def draw_tree_panel(layout, context):
     elif tab == 'LEAVES':
         _draw_leaves_box(layout, tree, props, context)
 
-    else:   # LODS
-        _lod.draw_lod_box(layout, tree, context, collapsible=False)
-        layout.separator()
-        layout.operator("arantools.tree_validate", icon='CHECKMARK')
 
 
 def _wood_shape(layout, props):

@@ -33,7 +33,7 @@ TREE_KEY = "arantools_tree"
 _VERSION = 1
 
 # Scene properties that are panel state, not settings of a tree.
-_SHARED = {"tree_tab"}
+_SHARED = {"tree_tab", "tree_mode"}
 # (skel_view_*: how the skeleton is drawn in Edit Mode, the same for
 # every tree.)
 _SHARED_PREFIXES = ("ui_", "show_", "skel_view_")

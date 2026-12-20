@@ -375,7 +375,7 @@ along the chosen axis"""
             spacing = max(size, 0.1) * 1.25
         for i, o in enumerate(made):
             off = Vector((0, 0, 0))
-            off[ax] = spacing * i
+            off[ax] = spacing * (i + 1)   # LOD0 sits one step away: the editing tree stays free
             o.matrix_world = Matrix.Translation(off) @ o.matrix_world
 
         for o in context.selected_objects:
