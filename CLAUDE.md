@@ -398,7 +398,7 @@ Key validator checks:
 # Aran Rig (aran_rig/)
 
 The in-house rigging system that replaces Auto-Rig Pro. Its own section in
-the N-panel and the Aran Tools window (`ARANRIG`, tool `aran_rig`, drawn by
+the N-panel (`ARANRIG`, tool `aran_rig`, drawn by
 `aran_rig.ui.draw_panel`). Unrelated to the tree tools above.
 
 ```
@@ -477,9 +477,11 @@ obj.aranrig: modules, groups   +   placed in Edit            →   controls (c_*
 # Panels: sections, tiles, icons (ui_kit.py)
 
 Every tool is drawn by one function (`_ToolDraws._draw_t_<tool>`), hosted by
-the N-panel (`ARANTOOLS_PT_main`) and by the Aran Tools window.
+the N-panel (`ARANTOOLS_PT_main`). The separate Aran Tools window (node
+editor of cards, tools_window.py / tools_cards.py) was removed at his request
+(Dec 20 2026): he only uses the N-panel. Don't bring it back.
 
-- **Sections**: `_SECTIONS` (12) are shared by the N-panel and the window.
+- **Sections**: `_SECTIONS` (12).
   The N-panel's old 17 tabs are gone; `_OLD_TABS` maps a remembered old tab
   to its section. `Scene.arantools_active_tab` holds the section id.
 - **N-panel layout**: search row, section name, then the section column at the TOP LEFT, outside the tool content (he wants it there, top aligned, never centred;
