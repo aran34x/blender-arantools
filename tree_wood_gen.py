@@ -1247,6 +1247,19 @@ def generate(skel_obj, root_index, cfg, twigs=None):
     if curved:
         co = list(co)
 
+    # Roots (and anything growing off them) are part of the trunk for the
+    # wind: trunk pivot, trunk colour, so they never sway like branches.
+    rootset = set(sk.get("root_ids") or ())
+    for rb in branches:
+        if rb["parent_id"] in rootset:
+            rootset.add(rb["id"])
+    tv0 = branches[0]["vert_indices"][0]
+    for rb in branches:
+        if rb["parent_id"] < 0 and rb["id"] not in rootset:
+            tv0 = rb["vert_indices"][0]
+            break
+    trunk_pivot = (sk["bx"][tv0], sk["by"][tv0], sk["bz"][tv0])
+
     items = []
     for b in branches:
         if b["id"] in pruned:
@@ -1289,6 +1302,7 @@ def generate(skel_obj, root_index, cfg, twigs=None):
                 elif pk > 0:
                     pdir = (co[j] - co[chain[pk - 1]]).normalized()
         v0 = b["vert_indices"][0]
+        is_root = b["id"] in rootset
         items.append({"id": b["id"], "depth": b["depth"], "path": path,
                       "parent": (pb["id"] if has_parent and pb is not None
                                  else -1),
@@ -1306,7 +1320,8 @@ def generate(skel_obj, root_index, cfg, twigs=None):
                                    else (co[b["vert_indices"][-1]]
                                          - co[b["knob"]]).length),
                       "twm": _twist_profile(b, sk),
-                      "pivot": (sk["bx"][v0], sk["by"][v0], sk["bz"][v0])})
+                      "pivot": (trunk_pivot if is_root else
+                                (sk["bx"][v0], sk["by"][v0], sk["bz"][v0]))})
 
     # ── Twigs from the leaves planner ─────────────────────────────────
     next_id = len(branches)
@@ -1852,6 +1867,7 @@ def generate(skel_obj, root_index, cfg, twigs=None):
         ranges.append((bid, v_first, A.n_v, S))
 
     g = _assemble(A, cfg, a_scale, noise_f)
+    g["root_branches"] = np.asarray(sorted(rootset - pruned), dtype=np.int32)
     g.update({
         "n_branches": len(items),
         "n_skeleton_branches": len(branches),   # higher ids are twigs
@@ -2418,6 +2434,9 @@ def write_mesh(mesh, g):
     col[:, 0] = BRANCH_R
     col[:, 3] = per_loop("branch_t")
     col[np.asarray(pt["branch_depth"])[loop_v] == 0] = TRUNK_COLOR
+    rb = g.get("root_branches")
+    if rb is not None and len(rb):
+        col[np.isin(np.asarray(pt["branch_id"])[loop_v], rb)] = TRUNK_COLOR
     uv4 = g["uv4"].astype(np.float32).ravel()
     # Creation order = TexCoord index in Unreal. UVMap4 = sculpt atlas.
     for name, data in (("UVMap", uv0), ("UVMap1", uv1.ravel()),
@@ -2517,6 +2536,9 @@ def _restamp_encoding(mesh, g, max_z):
         col[:, 1:3] = 0.0
         col[:, 3] = np.clip(col[:, 3], 0.0, 1.0)
         col[c[:, 3] == 0] = TRUNK_COLOR
+        rb = g.get("root_branches")
+        if rb is not None and len(rb):
+            col[np.isin(np.repeat(fb, lt), rb)] = TRUNK_COLOR
         ca.data.foreach_set("color", col.ravel())
     za = mesh.attributes.get("branch_base_z_face")
     if za is not None and za.domain == 'FACE':

@@ -1259,6 +1259,8 @@ def _leaf_color_update(tree, context=None):
         _autumn.clear(me)
         attr = me.color_attributes["LeafColor"]
     attr.data.foreach_set("color", rgba.ravel())
+    _autumn.write_branch_uv(tree, me)
+    attr = me.color_attributes["LeafColor"]
     _autumn.export_settings(tree, lv)
     me.update()
     if not (autumn or tree.is_property_set("arantools_leaf_color") or
@@ -1701,7 +1703,8 @@ def _watch():
             props = ctx.scene.arantools_tree_branch
             if kind == 'WOOD' and props.tree_tab == 'TWIGS':
                 kind = None             # the twigs live in the wood
-            if kind is not None and props.tree_tab != kind:
+            if kind is not None and props.tree_tab != kind \
+                    and props.tree_tab != 'DEBUG':
                 props.tree_tab = kind
                 for win in ctx.window_manager.windows:
                     for area in win.screen.areas:
@@ -2189,7 +2192,7 @@ class ARANTOOLS_OT_TreeToggleTree(Operator):
 
     def execute(self, context):
         tree = bpy.data.objects.get(self.tree_name)
-        if not is_tree(tree):
+        if not (is_tree(tree) or (tree and tree.get("arantools_data_trunk"))):
             self.report({'WARNING'}, "That tree is gone")
             return {'CANCELLED'}
         hide = not tree_hidden(context, tree)
@@ -2294,7 +2297,7 @@ class ARANTOOLS_OT_TreeSelectPart(Operator):
     part: bpy.props.EnumProperty(items=(
         ('SKELETON', "Skeleton", ""), ('WOOD', "Wood", ""),
         ('TWIGS', "Twigs", ""), ('LEAVES', "Leaves", ""),
-        ('LODS', "LODs", "")))
+        ('LODS', "LODs", ""), ('DEBUG', "Debug", "")))
 
     @classmethod
     def description(cls, context, properties):
@@ -2306,6 +2309,8 @@ class ARANTOOLS_OT_TreeSelectPart(Operator):
                      "(selects the wood, which holds them)",
             'LEAVES': "Leaves: leaf volume and cards (selects the leaves)",
             'LODS': "LODs: build and lay out the LOD meshes",
+            'DEBUG': "Debug: the wind data (UVs, vertex colour, pivots) of "
+                     "every tree in the scene",
         }[properties.part]
 
     @classmethod
@@ -2319,7 +2324,7 @@ class ARANTOOLS_OT_TreeSelectPart(Operator):
         target = {'SKELETON': tree, 'WOOD': wood_of(tree),
                   'TWIGS': wood_of(tree),
                   'LEAVES': leaves_obj_of(tree),
-                  'LODS': None}[self.part]
+                  'LODS': None, 'DEBUG': None}[self.part]
         if self.part in ('WOOD', 'TWIGS'):
             # What is on screen: the Wood, or its one-part view.
             target = wood_shown_obj(tree)
@@ -2790,7 +2795,17 @@ TABS = (('SKELETON', "Skeleton", 'BONE_DATA'),
         ('WOOD', "Wood", 'MESH_CYLINDER'),
         ('TWIGS', "Twigs", 'OUTLINER_OB_CURVES'),
         ('LEAVES', "Leaves", 'OUTLINER_OB_POINTCLOUD'),
-        ('LODS', "LODs", 'MOD_DECIM'))
+)
+
+# Top row for every tree (generated or from manual meshes)
+MODES = (('EDIT', "Edit", 'EDITMODE_HLT'), ('EXPORT', "Export", 'EXPORT'),
+         ('DEBUG', "Debug", 'VIEWZOOM'))
+
+
+def draw_mode_row(layout, props):
+    row = layout.row(align=True)
+    row.scale_y = 1.45
+    row.prop(props, "tree_mode", expand=True)
 
 
 def part_kind(obj):
@@ -3426,20 +3441,42 @@ def _tree_icon(tree):
 def _draw_tree_list(layout, context):
     """Trees in the scene: a name field (renames the tree, its parts and
     its collection) and a button that selects it."""
+    from . import tree_data_only as _do
     trees = [o for o in context.scene.objects if is_tree(o)]
+    ready = sorted((o for o in context.scene.objects if o.get("arantools_data_trunk")),
+                   key=lambda o: o.name)
+    dbg = context.scene.arantools_tree_data
     box = layout.box()
     head = box.row()
-    head.label(text=f"Trees ({len(trees)})", icon='OUTLINER_OB_CURVES')
+    head.label(text=f"Trees ({len(trees) + len(ready)})", icon='OUTLINER_OB_CURVES')
+    head.prop(dbg, "show_debug", text="", icon='VIEWZOOM')
     if trees:
         total = sum(tree_vert_counts(t)[0] for t in trees)
         sub = head.row()
         sub.alignment = 'RIGHT'
         sub.active = False
         sub.label(text=f"{total:,} verts")
-    if not trees:
+    if not trees and not ready:
         box.label(text="No trees yet: New Tree below.")
         return
     col = box.column(align=True)
+    for t in ready:
+        row = col.row(align=True)
+        hidden = tree_hidden(context, t)
+        name = row.row(align=True)
+        name.active = not hidden
+        name.prop(t, "name", text="", icon=_tree_icon(t))
+        cnt = row.row(align=True)
+        cnt.alignment = 'RIGHT'
+        cnt.active = not hidden
+        cnt.label(text=f"manual, {len(_do.leaves_of(t))} leaves")
+        row.operator("arantools.tree_toggle_tree", text="",
+                     icon='HIDE_ON' if hidden else 'HIDE_OFF',
+                     depress=not hidden).tree_name = t.name
+        row.operator("arantools.tree_debug_select", text="",
+                     icon='RESTRICT_SELECT_OFF').name = t.name
+        row.operator("arantools.tree_data_remove", text="",
+                     icon='TRASH').tree_name = t.name
     for t in sorted(trees, key=lambda o: o.name):
         row = col.row(align=True)
         hidden = tree_hidden(context, t)
@@ -3457,6 +3494,9 @@ def _draw_tree_list(layout, context):
                      icon='RESTRICT_SELECT_OFF').tree_name = t.name
         row.operator("arantools.tree_delete", text="",
                      icon='TRASH').tree_name = t.name
+    if dbg.show_debug:
+        from . import tree_debug as _dbg
+        _dbg.draw(box.column(), context)
 
 
 def _nothing_selected(context, obj):
@@ -3478,7 +3518,16 @@ def draw_tree_panel(layout, context):
     obj = active_obj(context)
     props = context.scene.arantools_tree_branch
 
+    # Ready-made tree (trunk / leaves of one): its own tabs
+    from . import tree_data_only as _do
+    ready = _do.data_trunk_of(obj)
+    if ready is not None:
+        _do.draw_ready_tree(layout, context, ready)
+        return
+
     if obj is None or obj.type != 'MESH' or _nothing_selected(context, obj):
+        if obj is not None and not _nothing_selected(context, obj):
+            _do.draw_make(layout, context)
         _draw_tree_list(layout, context)
         row = layout.row()
         row.scale_y = 1.8
@@ -3503,6 +3552,7 @@ def draw_tree_panel(layout, context):
                                text=f"Grow Leaves Here for '{t.name}'",
                                icon='LINKED').tree_name = t.name
                 col.separator()
+            _do.draw_make(col, context)
             row = col.row()
             row.scale_y = 1.4
             row.operator("arantools.tree_make", text="Make New Tree",
@@ -3532,10 +3582,22 @@ def draw_tree_panel(layout, context):
 
     # ── Tree: show / hide each part, then tabs ───────────────────────────
     _visibility_row(layout, tree)
+    draw_mode_row(layout, props)
+    if props.tree_mode == 'EXPORT':
+        _lod.draw_lod_box(layout, tree, context, collapsible=False)
+        layout.separator()
+        layout.operator("arantools.tree_validate", icon='CHECKMARK')
+        return
+    if props.tree_mode == 'DEBUG':
+        from . import tree_debug as _dbg
+        _dbg.draw(layout, context, only=tree.name)
+        return
     _draw_tabs(layout, props)
     tab = props.tree_tab
+    if tab in ('LODS', 'DEBUG'):            # old panel state: now modes
+        tab = 'SKELETON'
     missing = _draw_missing(layout, tree)
-    if tab != 'LODS':
+    if True:
         if not missing:
             row = layout.row(align=True)
             row.operator("arantools.tree_make", text="Recalculate",
@@ -3575,10 +3637,6 @@ def draw_tree_panel(layout, context):
     elif tab == 'LEAVES':
         _draw_leaves_box(layout, tree, props, context)
 
-    else:   # LODS
-        _lod.draw_lod_box(layout, tree, context, collapsible=False)
-        layout.separator()
-        layout.operator("arantools.tree_validate", icon='CHECKMARK')
 
 
 def _wood_shape(layout, props):
