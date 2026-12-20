@@ -21,6 +21,7 @@ tags = ["Rigging", "Animation", "Pipeline"]
 # maps, FBX exports and inspection reports to disk).
 [permissions]
 files = "Write baked textures, FBX exports and inspection reports"
+network = "Talk to the local Kimodo motion server (Prompt to Animation)"
 
 # Keep developer-only files out of the published zip.
 [build]
