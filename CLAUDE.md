@@ -433,6 +433,15 @@ obj.aranrig: modules, groups   +   placed in Edit            →   controls (c_*
   writes the collections `AR Guides`, `AR Mechanism`, `AR Deform`,
   `AR:<group>` and the bone colours. Never ask the artist to touch Blender's
   Bone Collections panel.
+- **Twist bones** (`modules.twist_build` / `twist_pose`, option `twist`):
+  deform children of the segment's deform bone (`arm_twist_01_l`), the Unreal
+  way. Upper segment: a `*_notwist` helper (Damped Track) gives the roll-free
+  orientation, blended in by Copy Rotation; lower segment: Copy Rotation of
+  the hand / foot's local Y. **Feathers** (arm options `feathers_arm` /
+  `_forearm` / `_hand`): per feather an offset bone, a control and a deform
+  bone on the section's deform bone; `c_feathers_<section>` turns a row,
+  `feathers_fold` on `c_shoulder` closes each row onto its first feather.
+  Feather controls have `ar_sub = 'feather'` and their own group.
 - **Control shapes** (`shapes.py`): library shapes are shared objects
   `ars_<id>`. Edit Shape (`begin_edit`) gives the control its own
   `ars_user_<bone>` copy, links it into the scene at `shape_matrix` and opens

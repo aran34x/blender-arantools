@@ -482,6 +482,20 @@ def _draw_animate(layout, context, rig):
         row = box.row(align=True)
         _op(row, "aranrig.snap", "Selected to IK", 'snap_ik', 'CON_KINEMATIC').to = 'IK'
         _op(row, "aranrig.snap", "Selected to FK", 'snap_fk', 'CON_ROTLIKE').to = 'FK'
+        box.operator("aranrig.snap_range", text="Selected Over a Frame Range", icon='KEYFRAME')
+    folds = [pb for pb in rig.pose.bones if modules.FOLD_PROP in pb.keys()] \
+        if rig.mode == 'POSE' else []
+    if folds:
+        wb = layout.box()
+        _label(wb, "Wings", 'arm', 'OUTLINER_DATA_ARMATURE')
+        col = wb.column(align=True)
+        for pb in folds:
+            side = {core.SFX_L: "Left ", core.SFX_R: "Right "}.get(
+                core.split_sfx(pb.name)[1], "")
+            col.prop(pb, f'["{modules.FOLD_PROP}"]', text=side + "Fold", slider=True)
+    row = layout.row(align=True)
+    row.operator("aranrig.reset_pose", text="Reset Selected", icon='LOOP_BACK').everything = False
+    row.operator("aranrig.reset_pose", text="Reset All").everything = True
     _draw_groups(layout, rig, False)
     _draw_view(layout, rig)
 

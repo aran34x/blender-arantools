@@ -133,6 +133,15 @@ def new_rig(context, template='HUMAN', height=0.0, name="Rig"):
             b.head = (head[0] * height * sign, head[1] * height, head[2] * height)
             b.tail = (tail[0] * height * sign, tail[1] * height, tail[2] * height)
             b.roll = 0.0
+    if tpl['guides']:                     # feathers follow the limb guides just moved
+        for m in a.modules:
+            stale = [n for n in m.guides_store.split("\n") if n.startswith("feather_")]
+            for n in stale:
+                b = eb.get(n)
+                if b is not None:
+                    eb.remove(b)
+            if stale:
+                core.sync_guides(rig, m)
     with P.busy():
         a.active_module = 0
     core.rebuild(rig)                 # so the rig exists from the start
@@ -701,6 +710,81 @@ class ARANRIG_OT_snap(_RigOp, Operator):
         return {'FINISHED'}
 
 
+class ARANRIG_OT_snap_range(_RigOp, Operator):
+    """Switch the selected limbs to IK or FK on every frame of a range, keying each frame, so the motion stays the same"""
+    bl_idname = "aranrig.snap_range"
+    bl_label = "Snap IK / FK Over Frames"
+
+    to: EnumProperty(name="To", items=[('IK', "IK", ""), ('FK', "FK", "")], default='FK')
+    frame_start: bpy.props.IntProperty(name="Start")
+    frame_end: bpy.props.IntProperty(name="End")
+
+    @classmethod
+    def poll(cls, context):
+        return core.rig_of(context) is not None and context.mode == 'POSE'
+
+    def invoke(self, context, event):
+        sc = context.scene
+        self.frame_start = sc.frame_preview_start if sc.use_preview_range else sc.frame_start
+        self.frame_end = sc.frame_preview_end if sc.use_preview_range else sc.frame_end
+        return context.window_manager.invoke_props_dialog(self)
+
+    def execute(self, context):
+        rig = core.rig_of(context)
+        limbs = limbs_of_selection(context, rig)
+        if not limbs:
+            self.report({'WARNING'}, "Select a control of an arm, a leg or an IK chain")
+            return {'CANCELLED'}
+        sc = context.scene
+        was = sc.frame_current
+        a, b = sorted((self.frame_start, self.frame_end))
+        # Read every frame's pose before the first key changes it.
+        for _inst, _sfx, limb in limbs:
+            ik = rig.pose.bones[limb['ik_ctrl']]
+            src = 0.0 if self.to == 'FK' else 1.0
+            for f in range(a, b + 1):
+                sc.frame_set(f)
+                ik["ik_fk_switch"] = src
+                rig.update_tag()
+                context.view_layer.update()
+                if limb.get('arp'):
+                    arp.snap(rig, limb, self.to, key=True)
+                else:
+                    modules.snap_limb(rig, limb, self.to, key=True)
+        sc.frame_set(was)
+        self.report({'INFO'}, f"Keyed {b - a + 1} frames")
+        return {'FINISHED'}
+
+
+class ARANRIG_OT_reset_pose(_RigOp, Operator):
+    """Put controls back to their rest position. Custom properties such as the IK / FK switches are left alone"""
+    bl_idname = "aranrig.reset_pose"
+    bl_label = "Reset Pose"
+
+    everything: BoolProperty(
+        name="All Controls", default=False, options={'SKIP_SAVE'},
+        description="Reset every control, not only the selected ones")
+
+    @classmethod
+    def poll(cls, context):
+        return core.rig_of(context) is not None and context.mode == 'POSE'
+
+    def execute(self, context):
+        rig = core.rig_of(context)
+        if self.everything:
+            pbs = [pb for pb in rig.pose.bones if core.role_of(rig, pb.bone) == 'CTRL']
+        else:
+            pbs = list(context.selected_pose_bones or [])
+        for pb in pbs:
+            pb.location = (0, 0, 0)
+            pb.rotation_quaternion = (1, 0, 0, 0)
+            pb.rotation_euler = (0, 0, 0)
+            pb.rotation_axis_angle = (0, 0, 1, 0)
+            pb.scale = (1, 1, 1)
+        self.report({'INFO'}, f"Reset {len(pbs)} control" + ("s" if len(pbs) != 1 else ""))
+        return {'FINISHED'}
+
+
 class ARANRIG_OT_bind(_RigOp, Operator):
     """Bind the selected meshes to the rig with automatic weights on its deforming bones"""
     bl_idname = "aranrig.bind"
@@ -742,7 +826,7 @@ classes = (
     ARANRIG_OT_group_assign, ARANRIG_OT_shape_set, ARANRIG_OT_shape_scale,
     ARANRIG_OT_shape_edit, ARANRIG_OT_shape_apply, ARANRIG_OT_shape_mirror,
     ARANRIG_OT_convert_arp,
-    ARANRIG_OT_snap, ARANRIG_OT_bind,
+    ARANRIG_OT_snap, ARANRIG_OT_snap_range, ARANRIG_OT_reset_pose, ARANRIG_OT_bind,
 )
 
 

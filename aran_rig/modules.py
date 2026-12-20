@@ -160,6 +160,81 @@ def limb_pose(B, chain, end, ik_ctrl, pole, target=None, start_fk=False):
         B.drive(k, ik_ctrl, "ik_fk_switch")
 
 
+# ── twist bones ────────────────────────────────────────────────────────────
+#
+# A limb segment is cut in count + 1 pieces. The upper segment's twist bones
+# take the pieces from the root on: the first one keeps the shoulder's (hip's)
+# roll and each next one turns a step further with the arm. The lower
+# segment's take the pieces toward the wrist (ankle) and pick up a growing
+# share of the hand's (foot's) roll. They are children of the segment's
+# deform bone, the Unreal way (upperarm_twist_01 under upperarm).
+
+def twist_names(n, base, sfx, count):
+    return [n(f"{base}_twist_{k + 1:02d}", sfx) for k in range(count)]
+
+
+def twist_build(B, n, sfx, base, g, df, count, upper, anchor):
+    if count <= 0:
+        return
+    head = g.head.copy()
+    d = g.tail - g.head
+    pieces = count + 1
+    if upper:
+        B.new(n(base + "_notwist", sfx), src=g, parent=anchor)
+    for k, name in enumerate(twist_names(n, base, sfx, count)):
+        i = k if upper else k + 1
+        B.new(name, head=head + d * (i / pieces), tail=head + d * ((i + 1) / pieces),
+              roll=g.roll, parent=df, role='DEF', deform=True)
+
+
+def twist_pose(B, n, sfx, base, df, count, upper, end_def):
+    if count <= 0:
+        return
+    rig = B.rig
+    names = twist_names(n, base, sfx, count)
+    if upper:
+        nt = n(base + "_notwist", sfx)
+        c = B.con(nt, 'COPY_LOCATION', "Follow")
+        c.target = rig
+        c.subtarget = df
+        c = B.con(nt, 'DAMPED_TRACK', "Aim")
+        c.target = rig
+        c.subtarget = df
+        c.head_tail = 1.0
+        c.track_axis = 'TRACK_Y'
+        for k, name in enumerate(names):
+            c = B.copy_rot(name, nt, "Twist")
+            c.influence = 1.0 - k / count
+    else:
+        for k, name in enumerate(names):
+            c = B.con(name, 'COPY_ROTATION', "Twist")
+            c.target = rig
+            c.subtarget = end_def
+            c.use_x = False
+            c.use_z = False
+            c.euler_order = 'YXZ'
+            c.target_space = 'LOCAL'
+            c.owner_space = 'LOCAL'
+            c.influence = (k + 1) / count
+
+
+# ── feathers ───────────────────────────────────────────────────────────────
+#
+# A row of feathers per arm section. Each feather: an offset bone on the
+# section's deform bone, its control, its deform bone. A row control turns
+# the whole row (added to every feather in the feather's own axes); Fold on
+# the shoulder control closes each row's fan onto its first feather.
+
+FEATHER_ROWS = (('arm', 'feathers_arm', 0.20), ('forearm', 'feathers_forearm', 0.24),
+                ('hand', 'feathers_hand', 0.30))
+FOLD_PROP = "feathers_fold"
+
+
+def feather_names(n, sec, i, sfx):
+    b = f"feather_{sec}_{i + 1:02d}"
+    return n(b + "_off", sfx), n("c_" + b, sfx), n(b, sfx)
+
+
 def _key(pb, paths):
     for p in paths:
         try:
@@ -411,9 +486,23 @@ class Arm(Module):
     icon = 'arm'
     description = "Shoulder, arm with IK and FK, hand and fingers"
     default_side = 'LR'
-    options = ('fingers', 'ik_default')
-    version = 1
+    options = ('fingers', 'twist', 'feathers_arm', 'feathers_forearm', 'feathers_hand',
+               'ik_default')
+    version = 2
     ATTACH = {'arm': 'arm_stretch', 'forearm': 'forearm_stretch'}
+
+    def feather_rows(self):
+        return [(sec, getattr(self.m, prop), ln) for sec, prop, ln in FEATHER_ROWS
+                if getattr(self.m, prop) > 0]
+
+    def attach(self, guide_name):
+        body = core.split_sfx(guide_name)[0]
+        if body.startswith("feather_"):            # a part hung on a feather guide
+            tag = self.m.tag
+            if tag and body.endswith(tag):
+                body = body[:-len(tag)]
+            return f"{body[:-4]}{tag}{core.split_sfx(guide_name)[1]}"
+        return super().attach(guide_name)
 
     def guide_specs(self, G):
         H = G.size
@@ -458,6 +547,22 @@ class Arm(Module):
                     q = p + fd * (L * ln)
                     specs.append(_spec(name, p, q, parent=prev))
                     prev, p = name, q
+            by = {s['name']: s for s in specs}
+            back = Vector((0, 1, 0))
+            for sec, count, ln in self.feather_rows():
+                gname = self.gn(sec, sfx)
+                cur = G.get(gname)
+                a = cur.head.copy() if cur is not None else Vector(by[gname]['head'])
+                b = cur.tail.copy() if cur is not None else Vector(by[gname]['tail'])
+                along = (b - a).normalized() if (b - a).length > 1e-9 else Vector((1, 0, 0))
+                for i in range(count):
+                    t = (i + 0.5) / count
+                    fd = back
+                    if sec == 'hand':              # primaries fan out toward the wing tip
+                        fd = (back * (1.0 - t) + along * t).normalized()
+                    p = a + (b - a) * t
+                    specs.append(_spec(self.gn(f"feather_{sec}_{i + 1:02d}", sfx), p,
+                                       p + fd * (H * ln), parent=gname))
         return specs
 
     def _limb(self, sfx):
@@ -471,7 +576,7 @@ class Arm(Module):
 
     def limb(self, sfx):
         d = self._limb(sfx)
-        d['label'] = "Arm"
+        d['label'] = self.m.name.split('_')[0] or "Arm"
         return d
 
     def build_bones(self, B, sfx):
@@ -493,6 +598,26 @@ class Arm(Module):
             fk_chain_bones(B, [g(b) for b in bases], [n("c_" + b, sfx) for b in bases],
                            [n(b, sfx) for b in bases], n("hand", sfx), n("hand", sfx),
                            sub='finger', scale=0.9)
+        tw = self.m.twist
+        twist_build(B, n, sfx, "arm", g("arm"), n("arm_stretch", sfx), tw, True,
+                    n("c_shoulder", sfx))
+        twist_build(B, n, sfx, "forearm", g("forearm"), n("forearm_stretch", sfx), tw, False,
+                    None)
+        for sec, count, _ln in self.feather_rows():
+            host = n(self.ATTACH.get(sec, sec), sfx)
+            gs = [g(f"feather_{sec}_{i + 1:02d}") for i in range(count)]
+            sg = g(sec)
+            mid = (sg.head + sg.tail) * 0.5
+            avg = sum(((x.tail - x.head) for x in gs), Vector((0, 0, 0))) / count
+            B.new(n(f"c_feathers_{sec}", sfx), head=mid, tail=mid + avg * 0.5,
+                  roll=gs[count // 2].roll, parent=host, role='CTRL', sub='feather',
+                  shape='diamond', scale=0.5, lock='L')
+            for i, fg in enumerate(gs):
+                off, ctrl, df = feather_names(n, sec, i, sfx)
+                B.new(off, src=fg, parent=host)
+                B.new(ctrl, src=fg, parent=off, role='CTRL', sub='feather', shape='pin',
+                      scale=1.0, lock='L')
+                B.new(df, src=fg, parent=host, role='DEF', deform=True)
 
     def build_pose(self, B, sfx):
         n = self.n
@@ -500,6 +625,27 @@ class Arm(Module):
         L = self._limb(sfx)
         limb_pose(B, [(None,) + c[1:] for c in L['chain']], (None,) + L['end'][1:],
                   L['ik_ctrl'], L['pole'], start_fk=self.m.ik_default == 'FK')
+        tw = self.m.twist
+        twist_pose(B, n, sfx, "arm", n("arm_stretch", sfx), tw, True, None)
+        twist_pose(B, n, sfx, "forearm", n("forearm_stretch", sfx), tw, False, n("hand", sfx))
+        rows = self.feather_rows()
+        if rows:
+            B.prop(n("c_shoulder", sfx), FOLD_PROP, 0.0,
+                   tip="0 = feathers spread as posed, 1 = each row closed onto its first feather")
+        for sec, count, _ln in rows:
+            first = feather_names(n, sec, 0, sfx)[0]
+            for i in range(count):
+                off, ctrl, df = feather_names(n, sec, i, sfx)
+                c = B.con(off, 'COPY_ROTATION', "Row")
+                c.target = B.rig
+                c.subtarget = n(f"c_feathers_{sec}", sfx)
+                c.target_space = 'LOCAL_OWNER_ORIENT'
+                c.owner_space = 'LOCAL'
+                c.mix_mode = 'AFTER'
+                if i > 0:
+                    c = B.copy_rot(off, first, "Fold")
+                    B.drive(c, n("c_shoulder", sfx), FOLD_PROP)
+                B.copy_tf(df, ctrl)
         for f in range(self.m.fingers):
             bases = [f"{FINGERS[f]}{j}" for j in (1, 2, 3)]
             fk_chain_pose(B, [n("c_" + b, sfx) for b in bases], [n(b, sfx) for b in bases])
@@ -513,7 +659,8 @@ class Leg(Module):
     icon = 'leg'
     description = "Leg with IK and FK, foot with ball roll, toes"
     default_side = 'LR'
-    options = ('toes', 'ik_default')
+    options = ('toes', 'twist', 'ik_default')
+    version = 2
     ATTACH = {'thigh': 'thigh_stretch', 'leg': 'leg_stretch', 'toes': 'toes_01'}
 
     def guide_specs(self, G):
@@ -548,7 +695,7 @@ class Leg(Module):
 
     def limb(self, sfx):
         d = self._limb(sfx)
-        d['label'] = "Leg"
+        d['label'] = self.m.name.split('_')[0] or "Leg"
         d['reset'] = [self.n("c_foot_01", sfx)]
         if self.m.toes:
             d['match'] = [(self.n("c_toes_ik", sfx), self.n("c_toes_fk", sfx))]
@@ -581,6 +728,9 @@ class Leg(Module):
                   roll=foot.roll, parent=ik, role='CTRL', shape='ring_base', scale=1.6,
                   lock='LS')
         B.new(n("foot_ik_target", sfx), src=foot, parent=n("c_foot_01", sfx))
+        tw = self.m.twist
+        twist_build(B, n, sfx, "thigh", g("thigh"), n("thigh_stretch", sfx), tw, True, par)
+        twist_build(B, n, sfx, "leg", g("leg"), n("leg_stretch", sfx), tw, False, None)
 
     def build_pose(self, B, sfx):
         n = self.n
@@ -588,6 +738,9 @@ class Leg(Module):
         limb_pose(B, [(None,) + c[1:] for c in L['chain']], (None,) + L['end'][1:],
                   L['ik_ctrl'], L['pole'], target=n("foot_ik_target", sfx),
                   start_fk=self.m.ik_default == 'FK')
+        tw = self.m.twist
+        twist_pose(B, n, sfx, "thigh", n("thigh_stretch", sfx), tw, True, None)
+        twist_pose(B, n, sfx, "leg", n("leg_stretch", sfx), tw, False, n("foot", sfx))
         if self.m.toes:
             B.copy_tf(n("toes_01", sfx), n("c_toes_ik", sfx), "IK")
             k = B.copy_tf(n("toes_01", sfx), n("c_toes_fk", sfx), "FK")

@@ -131,6 +131,24 @@ class ARANRIG_PG_module(PropertyGroup):
         name="Fingers", default=5, min=0, max=5,
         description="How many fingers the hand has (thumb first). 0 = no fingers",
         update=_option_changed)
+    twist: IntProperty(
+        name="Twist Bones", default=1, min=0, soft_max=4,
+        description="Extra deforming bones along the upper and the lower part of the limb that "
+                    "spread the twist, so the shoulder, wrist, hip and ankle don't collapse. "
+                    "0 = none",
+        update=_option_changed)
+    feathers_arm: IntProperty(
+        name="Arm Feathers", default=0, min=0, soft_max=20,
+        description="Feathers along the upper arm. Any feathers turn the arm into a wing",
+        update=_option_changed)
+    feathers_forearm: IntProperty(
+        name="Forearm Feathers", default=0, min=0, soft_max=20,
+        description="Feathers along the forearm (the secondaries of a bird)",
+        update=_option_changed)
+    feathers_hand: IntProperty(
+        name="Hand Feathers", default=0, min=0, soft_max=20,
+        description="Feathers along the hand (the primaries of a bird)",
+        update=_option_changed)
     toes: BoolProperty(
         name="Toes", default=True,
         description="Add a toes bone to the foot",

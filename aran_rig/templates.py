@@ -24,7 +24,8 @@ TEMPLATES = {
         parts=[
             dict(key='spine', type='spine', parent='root', count=2),
             dict(key='head', type='neck_head', parent='spine', slot='LAST', count=3),
-            dict(key='arm', type='arm', parent='spine', slot='LAST', fingers=0, name="Wing"),
+            dict(key='arm', type='arm', parent='spine', slot='LAST', fingers=0, name="Wing", feathers_arm=4,
+                 feathers_forearm=6, feathers_hand=6),
             dict(key='leg', type='leg', parent='spine', slot='root_ref'),
             dict(key='tail', type='tail', parent='spine', slot='root_ref', count=3),
         ],

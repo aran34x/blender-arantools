@@ -48,6 +48,8 @@ def group_of(rig, bone, mods, classes):
         return _by_key(a, "Tweaks")
     if sub == 'finger' and _by_key(a, "Fingers"):
         return _by_key(a, "Fingers")
+    if sub == 'feather' and _by_key(a, "Feathers"):
+        return _by_key(a, "Feathers")
     cls = classes.get(m.type) if m is not None else None
     want = _by_key(a, cls.default_group if cls is not None else "Body")
     if want:
@@ -79,6 +81,12 @@ def apply(rig):
     a = rig.aranrig
     arm = rig.data
     ensure_defaults(a)
+    if not _by_key(a, "Feathers") and any(
+            m.type == 'arm' and (m.feathers_arm or m.feathers_forearm or m.feathers_hand)
+            for m in a.modules):
+        with P.busy():                    # wings get their own group, once
+            g = a.groups.add()
+            g.name = g.built_name = g.key = "Feathers"
     if rig.mode == 'EDIT':
         apply_visibility(rig)
         return
