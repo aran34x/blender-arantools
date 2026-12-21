@@ -1,7 +1,7 @@
 bl_info = {
     "name": "Aran Tools",
     "author": "Aran",
-    "version": (0, 2, 16),
+    "version": (0, 2, 17),
     "blender": (3, 0, 0),
     "location": "View3D > Sidebar > Aran Tools",
     "description": "A collection of rigging, weight, organization, animation, and naming tools.",
@@ -277,10 +277,6 @@ _TILE_NAMES = {
     'kimodo': "Prompt to Anim",
 }
 
-# Opening another tool leaves these open (the action list stays in sight).
-_ALWAYS_OPEN = {'anim_org'}
-
-
 def npanel_tab(scene):
     """The N-panel's section."""
     v = getattr(scene, 'arantools_active_tab', '')
@@ -320,8 +316,9 @@ def tools_matching(search):
 
 
 def draw_tool(tool, layout, context):
-    """Draw one tool's UI into layout (N-panel)."""
-    getattr(_TOOL_DRAWS, tool[5])(layout, context)
+    """Draw one tool's UI into layout (N-panel). The layout is wrapped so
+    the stock icons inside the tool come out as our own (ui_kit.IconLayout)."""
+    getattr(_TOOL_DRAWS, tool[5])(ui_kit.wrap_layout(layout), context)
 
 
 def tool_open(scene, tool_id):
@@ -431,7 +428,6 @@ class ARANTOOLS_OT_npanel_tool(bpy.types.Operator):
     bl_options = {'INTERNAL'}
 
     tool: bpy.props.StringProperty(options={'HIDDEN'})
-    keep: bpy.props.BoolProperty(options={'HIDDEN', 'SKIP_SAVE'})
 
     @classmethod
     def description(cls, context, properties):
@@ -439,12 +435,8 @@ class ARANTOOLS_OT_npanel_tool(bpy.types.Operator):
         if t is None:
             return "Open this tool"
         return (f"{t[1]}: {t[2]}.\n"
-                "Click: open this tool (the one that was open closes). "
-                "Ctrl click: open it next to the others")
-
-    def invoke(self, context, event):
-        self.keep = bool(event.ctrl or event.shift)
-        return self.execute(context)
+                "Click: open this tool (the one that was open closes; "
+                "click it again to close it)")
 
     def execute(self, context):
         t = _TOOL_BY_ID.get(self.tool)
@@ -453,9 +445,11 @@ class ARANTOOLS_OT_npanel_tool(bpy.types.Operator):
         scene = context.scene
         prop = f'arantools_open_{t[0]}'
         opening = not getattr(scene, prop, False)
-        if opening and not self.keep:
+        # One tool open per section. The flags stay set when the section
+        # changes, so coming back shows the tool that was last used there.
+        if opening:
             for other in tools_in(t[3]):
-                if other[0] == t[0] or other[0] in _ALWAYS_OPEN:
+                if other[0] == t[0]:
                     continue
                 oprop = f'arantools_open_{other[0]}'
                 if getattr(scene, oprop, False):
@@ -557,7 +551,8 @@ class ARANTOOLS_PT_main(Panel):
         if len(tools) == 1 or all(t[6] for t in tools):
             for tool in tools:
                 box = layout.box()
-                ui_kit.tool_header(box, tool, close=False)
+                if len(tools) > 1:      # one tool: the section title names it
+                    ui_kit.tool_header(box, tool, close=False)
                 draw_tool(tool, box, context)
             return
 
@@ -581,7 +576,7 @@ class ARANTOOLS_PT_main(Panel):
             col.separator(factor=0.6)
 
         # ── The open tool(s) ──────────────────────────────────────────────
-        opened = [t for t in tools if tool_open(scene, t[0])]
+        opened = [t for t in tools if tool_open(scene, t[0])][:1]   # one at a time
         if not opened:
             row = layout.row()
             row.enabled = False
