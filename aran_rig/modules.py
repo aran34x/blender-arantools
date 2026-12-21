@@ -32,9 +32,12 @@ def _mx(v, sfx):
     return v
 
 
-def _spec(name, head, tail, roll=0.0, parent=None, force=False):
+def _spec(name, head, tail, roll=0.0, parent=None, force=False, connect=True):
+    """A guide. With a parent it is CONNECTED to it (its head is the
+    parent's tail, so moving the joint moves both bones, like Auto-Rig Pro's
+    reference bones) unless connect=False (fingers on the hand, feathers)."""
     return dict(name=name, head=Vector(head), tail=Vector(tail), roll=roll,
-                parent=parent, force=force)
+                parent=parent, force=force, connect=connect)
 
 
 def pole_angle(base, tip_tail, pole_loc):
@@ -304,15 +307,15 @@ class Module:
             or self.stored_guides()
         return mine[-1] if mine else ''
 
-    def parent_bone(self, sfx):
-        if self.type_id == 'root':
-            return ''
+    def _parent_slot(self, sfx):
+        """(parent part's instance, its guide this side hangs from); the
+        instance is None when there is no parent part."""
         pm = core.module_by_uid(self.a, self.m.parent_uid)
         if pm is None:
-            return ROOT_ATTACH
+            return None, ''
         pinst = core.instance(self.rig, pm)
         if pinst is None:
-            return ROOT_ATTACH
+            return None, ''
         slot = self.m.parent_slot
         sbody, ssfx = core.split_sfx(slot)
         if slot and sfx != core.SFX_C and pm.side == 'LR' and ssfx != core.SFX_C:
@@ -320,7 +323,25 @@ class Module:
         guides = pinst.stored_guides()
         if guides and slot not in guides:
             slot = pinst.child_slot(sfx if pm.side == 'LR' else core.split_sfx(slot)[1] if slot else sfx)
+        return pinst, slot
+
+    def parent_bone(self, sfx):
+        if self.type_id == 'root':
+            return ''
+        pinst, slot = self._parent_slot(sfx)
+        if pinst is None:
+            return ROOT_ATTACH
         return pinst.attach(slot) if slot else pinst.root_attach(sfx)
+
+    def parent_guide(self, sfx):
+        """The parent part's guide this part's first guide hangs from in
+        Edit (dashed line, or connected when it starts at its tail), or ''."""
+        if self.type_id == 'root':
+            return ''
+        pinst, slot = self._parent_slot(sfx)
+        if pinst is None or not slot or slot in self.stored_guides():
+            return ''
+        return slot
 
     def root_attach(self, sfx):
         return ROOT_ATTACH
@@ -545,7 +566,7 @@ class Arm(Module):
                 for j, ln in enumerate(lens):
                     name = self.gn(f"{fn}{j + 1}", sfx)
                     q = p + fd * (L * ln)
-                    specs.append(_spec(name, p, q, parent=prev))
+                    specs.append(_spec(name, p, q, parent=prev, connect=j > 0))
                     prev, p = name, q
             by = {s['name']: s for s in specs}
             back = Vector((0, 1, 0))
@@ -562,7 +583,7 @@ class Arm(Module):
                         fd = (back * (1.0 - t) + along * t).normalized()
                     p = a + (b - a) * t
                     specs.append(_spec(self.gn(f"feather_{sec}_{i + 1:02d}", sfx), p,
-                                       p + fd * (H * ln), parent=gname))
+                                       p + fd * (H * ln), parent=gname, connect=False))
         return specs
 
     def _limb(self, sfx):
