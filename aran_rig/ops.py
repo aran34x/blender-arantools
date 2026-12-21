@@ -53,6 +53,7 @@ def remove_module(rig, m):
     a = rig.aranrig
     uid = m.uid
     with P.busy():
+        kids = [c.uid for c in core.children_of(a, uid)]
         for c in core.children_of(a, uid):
             c.parent_uid = m.parent_uid
             c.parent_slot = m.parent_slot
@@ -66,6 +67,11 @@ def remove_module(rig, m):
         a.modules.remove(core.module_index(a, uid))
         core.sort_modules(a)
         a.active_module = min(a.active_module, len(a.modules) - 1)
+        if rig.mode == 'EDIT':
+            for k in kids:
+                c = core.module_by_uid(a, k)
+                if c is not None and core.instance(rig, c) is not None:
+                    core.sync_guides(rig, c)
 
 
 def mirror_guides(rig, m, src=core.SFX_L):
@@ -425,6 +431,9 @@ def set_parent(rig, uid, parent_uid, slot):
         m.parent_slot = slot
         core.sort_modules(a)
         a.active_module = core.module_index(a, uid)
+        m = core.module_by_uid(a, uid)
+        if rig.mode == 'EDIT' and core.instance(rig, m) is not None:
+            core.sync_guides(rig, m)      # its first guide hangs from the new parent
     return True
 
 

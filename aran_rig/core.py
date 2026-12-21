@@ -292,6 +292,21 @@ def _paint(bone, rgb):
         pass
 
 
+def _join(par, b):
+    """Connect guide b to par. Guides pulled apart (older rigs made them
+    unconnected) meet half way, unless that would leave a bone too short."""
+    if (par.tail - b.head).length > 1e-9:
+        mid = (par.tail + b.head) * 0.5
+        lim = 0.05
+        if (mid - par.head).length > lim * par.length and \
+                (b.tail - mid).length > lim * b.length:
+            par.tail = mid
+            b.head = mid
+        else:
+            b.head = par.tail.copy()
+    b.use_connect = True
+
+
 def sync_guides(rig, m, origin=None, direction=None, reposition=False):
     """Make the module's guides match its options (Edit Mode). Existing
     guides are left where they are; missing ones are made, extra ones
@@ -328,12 +343,31 @@ def sync_guides(rig, m, origin=None, direction=None, reposition=False):
             coll.assign(b)
             sfx = split_sfx(s['name'])[1]
             _paint(b, side_color(a, sfx))
+    tol = max(1e-5, a.size * 1e-4)
     for s in specs:                       # parents once every guide exists
         b = eb.get(s['name'])
-        par = eb.get(s['parent']) if s.get('parent') else None
-        if b is not None and b.parent != par:
+        if b is None:
+            continue
+        own = s.get('parent')
+        pname = own or inst.parent_guide(split_sfx(s['name'])[1])
+        par = eb.get(pname) if pname else None
+        if par is not None and par.name == b.name:
+            par = None
+        if b.parent != par:
             b.use_connect = False
             b.parent = par
+        if par is None:
+            continue
+        # A chain inside a part is connected (one joint moves both bones,
+        # like Auto-Rig Pro's reference bones). A part's first guide hangs
+        # from its parent part's guide: connected only where it starts at
+        # its tail (neck on the spine), else a dashed line (legs on the hips).
+        want = bool(s.get('connect', True)) if own else \
+            (par.tail - b.head).length < tol
+        if want and not b.use_connect:
+            _join(par, b)
+        elif not want and b.use_connect:
+            b.use_connect = False
     with P.busy():
         m.guides_store = "\n".join(wanted)
 
@@ -858,6 +892,10 @@ def on_option_changed(rig, m):
         return
     with P.busy():
         sync_guides(rig, m, reposition=False)
+        for c in descendants(rig.aranrig, m.uid):   # their first guides hang from m's
+            cm = module_by_uid(rig.aranrig, c)
+            if cm is not None and instance(rig, cm) is not None:
+                sync_guides(rig, cm)
 
 
 def on_module_renamed(rig, m):
