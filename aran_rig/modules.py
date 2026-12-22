@@ -17,7 +17,8 @@ through Copy Transforms constraints: the deform bones alone are the clean
 skeleton that gets exported.
 """
 
-from mathutils import Vector
+from math import atan2, remainder, tau
+from mathutils import Quaternion, Vector
 
 from . import core
 from .core import ROOT_ATTACH, RigError, resample
@@ -32,9 +33,9 @@ def _mx(v, sfx):
     return v
 
 
-def _spec(name, head, tail, roll=0.0, parent=None, force=False):
+def _spec(name, head, tail, roll=0.0, parent=None, force=False, connect=False):
     return dict(name=name, head=Vector(head), tail=Vector(tail), roll=roll,
-                parent=parent, force=force)
+                parent=parent, force=force, connect=connect)
 
 
 def pole_angle(base, tip_tail, pole_loc):
@@ -73,12 +74,12 @@ def pole_position(a, b, c, hint, reach=0.8):
 # ── shared builders ────────────────────────────────────────────────────────
 
 def fk_chain_bones(B, guides, ctrls, defs, ctrl_parent, def_parent, sub='main',
-                   shape='ring', scale=1.0, connect=True):
+                   shape='ring', scale=1.0, connect=True, connect_controls=False):
     """A control and a deform bone per guide."""
     pc, pd = ctrl_parent, def_parent
     for i, (g, c, d) in enumerate(zip(guides, ctrls, defs)):
         if c:
-            B.new(c, src=g, parent=pc, connect=False, role='CTRL', sub=sub,
+            B.new(c, src=g, parent=pc, connect=connect_controls and i > 0, role='CTRL', sub=sub,
                   shape=shape, scale=scale)
             pc = c
         if d:
@@ -304,6 +305,26 @@ class Module:
             or self.stored_guides()
         return mine[-1] if mine else ''
 
+    def parent_guide(self, sfx):
+        pm = core.module_by_uid(self.a, self.m.parent_uid)
+        if pm is None:
+            return ''
+        pinst = core.instance(self.rig, pm)
+        if pinst is None:
+            return ''
+        slot = self.m.parent_slot
+        guides = pinst.stored_guides()
+        if slot and sfx:
+            for left, right in (('_l', '_r'), ('.l', '.r')):
+                if slot.endswith((left, right)):
+                    paired = slot[:-2] + (left if sfx == core.SFX_L else right)
+                    if paired in guides:
+                        slot = paired
+                    break
+        if guides and slot not in guides:
+            return pinst.child_slot(sfx if pm.side == 'LR' else core.split_sfx(slot)[1])
+        return slot
+
     def parent_bone(self, sfx):
         if self.type_id == 'root':
             return ''
@@ -313,13 +334,7 @@ class Module:
         pinst = core.instance(self.rig, pm)
         if pinst is None:
             return ROOT_ATTACH
-        slot = self.m.parent_slot
-        sbody, ssfx = core.split_sfx(slot)
-        if slot and sfx != core.SFX_C and pm.side == 'LR' and ssfx != core.SFX_C:
-            slot = sbody + sfx
-        guides = pinst.stored_guides()
-        if guides and slot not in guides:
-            slot = pinst.child_slot(sfx if pm.side == 'LR' else core.split_sfx(slot)[1] if slot else sfx)
+        slot = self.parent_guide(sfx)
         return pinst.attach(slot) if slot else pinst.root_attach(sfx)
 
     def root_attach(self, sfx):
@@ -406,7 +421,7 @@ class Spine(Module):
         par = self.parent_bone(sfx)
         g_root = B.guide(self.gn("root", sfx))
         B.new(self.n("c_root_master", sfx), src=g_root, parent=par, role='CTRL',
-              shape='cube', scale=(3.6, 0.5, 2.6))
+              shape='body_box', scale=(3.6, 2.16, 2.6))
         B.new(self.n("c_root", sfx), src=g_root, parent=self.n("c_root_master", sfx),
               role='CTRL', shape='ring', scale=4.0)
         B.new(self.n("root", sfx), src=g_root, parent=B.deform_parent(par), role='DEF',
@@ -480,6 +495,104 @@ class NeckHead(Module):
 FINGERS = ("thumb", "index", "middle", "ring", "pinky")
 
 
+def _curl_angles(digit):
+    return (.48, .85, .72) if digit == 'thumb' else (1.05, 1.4, .98)
+
+
+def _curl_joints(owner):
+    """Resolve the same local bend axes used by older animated curl drivers."""
+    pose = owner.id_data.pose.bones
+    hand = owner.name.startswith('c_hand_ik')
+    prefix = 'c_hand_ik' if hand else next(
+        ('c_' + d + '1' for d in FINGERS if owner.name.startswith('c_' + d + '1')), None)
+    if not prefix:
+        return
+    suffix = owner.name[len(prefix):]
+    for digit in FINGERS:
+        if not hand and prefix != 'c_' + digit + '1':
+            continue
+        for i, angle in enumerate(_curl_angles(digit), 1):
+            name = digit + str(i) + suffix
+            ctrl = pose.get('c_' + name)
+            offset = pose.get('mch_curl_' + name)
+            if ctrl and offset and ctrl.parent == offset:
+                axis = Vector(offset.rotation_axis_angle[1:]).normalized()
+                if axis.length_squared:
+                    yield ctrl, axis, angle
+
+
+def _bend(q, axis):
+    # Extract the twist about the bend axis, retaining spread and manual roll.
+    return remainder(2 * atan2(Vector(q[1:]).dot(axis), q.w), tau)
+
+
+def read_curl(owner):
+    values = [_bend(pb.matrix_basis.to_quaternion(), axis) / angle
+              for pb, axis, angle in _curl_joints(owner)]
+    return sum(values) / len(values) if values else 0.
+
+
+def _rotate_joint(pb, axis, delta):
+    q = Quaternion(axis, delta) @ pb.matrix_basis.to_quaternion()
+    if pb.rotation_mode == 'QUATERNION':
+        q.make_compatible(pb.rotation_quaternion)
+        pb.rotation_quaternion = q
+        return 'rotation_quaternion'
+    if pb.rotation_mode == 'AXIS_ANGLE':
+        pb.rotation_axis_angle = (q.angle, *q.axis)
+        return 'rotation_axis_angle'
+    pb.rotation_euler = q.to_euler(pb.rotation_mode, pb.rotation_euler)
+    return 'rotation_euler'
+
+
+def write_curl(owner, value):
+    import bpy
+    rig = owner.id_data
+    auto = bpy.context.scene.tool_settings.use_keyframe_insert_auto
+    for pb, axis, angle in _curl_joints(owner):
+        delta = value * angle - _bend(pb.matrix_basis.to_quaternion(), axis)
+        channel = _rotate_joint(pb, axis, delta)
+        # Native Clear Rotation acts on the current selection.
+        if hasattr(pb, 'select'):
+            pb.select = True
+        else:
+            pb.bone.select = True
+        if auto:
+            pb.keyframe_insert(data_path=channel, group=pb.name, options={'INSERTKEY_NEEDED'})
+    rig.update_tag()
+
+
+def convert_static_curls(rig):
+    """Move legacy, unanimated offsets onto the visible FK controls once."""
+    anim = rig.animation_data
+    if anim and (anim.action or anim.nla_tracks or any(
+            fc.data_path.endswith(('["finger_curl"]', '["hand_curl"]')) for fc in anim.drivers)):
+        return
+    pose = rig.pose.bones
+    for hand in pose:
+        if 'hand_curl' not in hand or not hand.name.startswith('c_hand_ik'):
+            continue
+        suffix = hand.name[len('c_hand_ik'):]
+        changed = False
+        for digit in FINGERS:
+            first = pose.get('c_' + digit + '1' + suffix)
+            if not first or 'finger_curl' not in first:
+                continue
+            amount = min(1., max(-.4, first['finger_curl'] + hand['hand_curl']))
+            if not first['finger_curl'] and not hand['hand_curl']:
+                continue
+            joints = list(_curl_joints(first))
+            if len(joints) != 3:
+                continue
+            for pb, axis, angle in joints:
+                _rotate_joint(pb, axis, angle * amount)
+            first['finger_curl'] = 0.
+            changed = True
+        if changed:
+            hand['hand_curl'] = 0.
+            rig.update_tag()
+
+
 class Arm(Module):
     type_id = 'arm'
     label = "Arm"
@@ -488,7 +601,7 @@ class Arm(Module):
     default_side = 'LR'
     options = ('fingers', 'twist', 'feathers_arm', 'feathers_forearm', 'feathers_hand',
                'ik_default')
-    version = 2
+    version = 3
     ATTACH = {'arm': 'arm_stretch', 'forearm': 'forearm_stretch'}
 
     def feather_rows(self):
@@ -512,11 +625,11 @@ class Arm(Module):
             specs += [
                 _spec(sh, _mx((.02 * H, 0, .82 * H), sfx), _mx((.10 * H, 0, .82 * H), sfx)),
                 _spec(ar, _mx((.10 * H, 0, .82 * H), sfx), _mx((.26 * H, .012 * H, .82 * H), sfx),
-                      parent=sh),
+                      parent=sh, connect=True),
                 _spec(fo, _mx((.26 * H, .012 * H, .82 * H), sfx), _mx((.41 * H, 0, .82 * H), sfx),
-                      parent=ar),
+                      parent=ar, connect=True),
                 _spec(ha, _mx((.41 * H, 0, .82 * H), sfx), _mx((.46 * H, 0, .82 * H), sfx),
-                      parent=fo),
+                      parent=fo, connect=True),
             ]
             cur = G.get(ha)
             hh = cur.head.copy() if cur is not None else specs[-1]['head']
@@ -545,7 +658,7 @@ class Arm(Module):
                 for j, ln in enumerate(lens):
                     name = self.gn(f"{fn}{j + 1}", sfx)
                     q = p + fd * (L * ln)
-                    specs.append(_spec(name, p, q, parent=prev))
+                    specs.append(_spec(name, p, q, parent=prev, connect=j > 0))
                     prev, p = name, q
             by = {s['name']: s for s in specs}
             back = Vector((0, 1, 0))
@@ -584,7 +697,7 @@ class Arm(Module):
         n = self.n
         g = lambda b: B.guide(self.gn(b, sfx))
         B.new(n("c_shoulder", sfx), src=g("shoulder"), parent=par, role='CTRL',
-              shape='pin', scale=1.0)
+              shape='shoulder', scale=1.0)
         B.new(n("shoulder", sfx), src=g("shoulder"), parent=B.deform_parent(par),
               role='DEF', deform=True)
         L = self._limb(sfx)
@@ -595,9 +708,14 @@ class Arm(Module):
                    L['ik_ctrl'], L['pole'], hint=(0, 1, 0))
         for f in range(self.m.fingers):
             bases = [f"{FINGERS[f]}{j}" for j in (1, 2, 3)]
-            fk_chain_bones(B, [g(b) for b in bases], [n("c_" + b, sfx) for b in bases],
-                           [n(b, sfx) for b in bases], n("hand", sfx), n("hand", sfx),
-                           sub='finger', scale=0.9)
+            parent = deform = n("hand", sfx)
+            for j, b in enumerate(bases):
+                offset, ctrl = n("mch_curl_" + b, sfx), n("c_" + b, sfx)
+                B.new(offset, src=g(b), parent=parent, sub='curl', rot='AXIS_ANGLE')
+                B.new(ctrl, src=g(b), parent=offset, role='CTRL', sub='finger',
+                      shape='cube', scale=(.8, .88, .8))
+                B.new(n(b, sfx), src=g(b), parent=deform, connect=j > 0, role='DEF', deform=True)
+                parent, deform = ctrl, n(b, sfx)
         tw = self.m.twist
         twist_build(B, n, sfx, "arm", g("arm"), n("arm_stretch", sfx), tw, True,
                     n("c_shoulder", sfx))
@@ -646,9 +764,49 @@ class Arm(Module):
                     c = B.copy_rot(off, first, "Fold")
                     B.drive(c, n("c_shoulder", sfx), FOLD_PROP)
                 B.copy_tf(df, ctrl)
+        if self.m.fingers:
+            self._curl(B, sfx)
         for f in range(self.m.fingers):
             bases = [f"{FINGERS[f]}{j}" for j in (1, 2, 3)]
             fk_chain_pose(B, [n("c_" + b, sfx) for b in bases], [n(b, sfx) for b in bases])
+
+    def _curl(self, B, side):
+        """Drive local offsets, keeping the animator's FK channels free."""
+        def name(base):
+            return self.n(base, side)
+        bones = B.arm.bones
+        hand = name("c_hand_ik")
+        B.prop(hand, "hand_curl", 0., -.4, 1., "Curl all fingers on this hand")
+        digits = FINGERS[:self.m.fingers]
+        outer = bones[name(digits[-1] + '1')].head_local
+        sign = -1 if side == core.SFX_R else 1
+        across = Vector((0, sign, 0))
+        if len(digits) >= 3:
+            across = (outer - bones[name('index1')].head_local).normalized() * sign
+        for digit in digits:
+            first = name("c_" + digit + "1")
+            B.prop(first, "finger_curl", 0., -.4, 1., "Curl all three joints of this finger")
+            angles = _curl_angles(digit)
+            for j, angle in enumerate(angles, 1):
+                pb = B.pb(name(f"mch_curl_{digit}{j}"))
+                basis = pb.bone.matrix_local.to_3x3()
+                axis = across.copy()
+                if digit == 'thumb' and len(digits) > 1:
+                    axis = basis.col[1].cross(outer - pb.bone.head_local)
+                local = basis.transposed() @ axis
+                local.y = 0.
+                if local.length < 1e-6:
+                    local = Vector((1, 0, 0))
+                pb.rotation_axis_angle = (0., *local.normalized())
+                driver = pb.driver_add('rotation_axis_angle', 0).driver
+                driver.type = 'SCRIPTED'
+                for var, owner, prop in [('digit', first, 'finger_curl'), ('grip', hand, 'hand_curl')]:
+                    v = driver.variables.new()
+                    v.name = var
+                    v.type = 'SINGLE_PROP'
+                    v.targets[0].id = B.rig
+                    v.targets[0].data_path = B.pb(owner).path_from_id() + f'["{prop}"]'
+                driver.expression = f"{angle} * min(1, max(-0.4, digit + grip))"
 
 
 # ── leg ────────────────────────────────────────────────────────────────────
@@ -671,9 +829,9 @@ class Leg(Module):
             specs += [
                 _spec(th, _mx((.055 * H, 0, .53 * H), sfx), _mx((.055 * H, -.012 * H, .29 * H), sfx)),
                 _spec(le, _mx((.055 * H, -.012 * H, .29 * H), sfx), _mx((.055 * H, 0, .05 * H), sfx),
-                      parent=th),
+                      parent=th, connect=True),
                 _spec(fo, _mx((.055 * H, 0, .05 * H), sfx), _mx((.055 * H, -.08 * H, .012 * H), sfx),
-                      parent=le),
+                      parent=le, connect=True),
             ]
             if self.m.toes:
                 cur = G.get(fo)
@@ -682,7 +840,7 @@ class Leg(Module):
                 if cur is not None:
                     d = Vector(((cur.tail - cur.head).x, (cur.tail - cur.head).y, 0))
                     d = d.normalized() if d.length > 1e-9 else Vector((0, -1, 0))
-                specs.append(_spec(to, p, p + d * (.05 * H), parent=fo))
+                specs.append(_spec(to, p, p + d * (.05 * H), parent=fo, connect=True))
         return specs
 
     def _limb(self, sfx):
@@ -886,9 +1044,10 @@ class CustomBone(Custom):
 
 class CustomFK(Custom):
     type_id = 'fk_chain'
-    label = "FK Chain"
+    version = 2
+    label = "Chain"
     icon = 'fk_chain'
-    description = "A chain with a control on every bone: hair, antenna, ear, crest"
+    description = "Add connected guides and choose their behavior in the part settings"
     default_name = "chain"
     options = ('count',)
 
@@ -901,7 +1060,7 @@ class CustomFK(Custom):
         bases = self.bases()
         fk_chain_bones(B, [B.guide(self._g(b, sfx)) for b in bases],
                        [f"c_{b}{sfx}" for b in bases], [f"{b}{sfx}" for b in bases],
-                       par, B.deform_parent(par), scale=1.0)
+                       par, B.deform_parent(par), scale=1.0, connect_controls=True)
 
     def build_pose(self, B, sfx):
         bases = self.bases()
@@ -910,8 +1069,8 @@ class CustomFK(Custom):
 
 class CustomIK(Custom):
     type_id = 'ik_chain'
-    label = "IK Chain"
-    icon = 'ik_chain'
+    label = "Chain"
+    icon = 'fk_chain'
     description = "A chain with an IK target, a pole and an IK / FK switch: extra limb, mechanical arm"
     default_name = "limb"
     options = ('count', 'ik_default')
@@ -989,10 +1148,34 @@ class CustomSocket(Custom):
         B.new(f"{b}{sfx}", src=g, parent=dp or par, role='DEF', deform=True)
 
 
-TYPES = {c.type_id: c for c in (Root, Spine, NeckHead, Arm, Leg, Tail,
+class Fitted(Module):
+    """Existing weighted skeleton, edited through its captured guides."""
+    type_id = 'fitted'
+    label = "Guides"
+    icon = 'guides'
+    makes_bones = False
+    removable = False
+
+    def attach(self, guide_name):
+        body = guide_name.replace('_ref', '')
+        for name in (body, 'c_' + body, body.replace('.', '_stretch.')):
+            if name in self.rig.data.bones:
+                return name
+        return ROOT_ATTACH
+
+    def build_bones(self, B, sfx):
+        from . import fit
+        fit.rebuild(B, self.m)
+
+    def build_pose(self, B, sfx):
+        from . import fit
+        fit.update_stretches(B, self.m)
+
+
+TYPES = {c.type_id: c for c in (Root, Fitted, Spine, NeckHead, Arm, Leg, Tail,
                                 CustomBone, CustomFK, CustomIK, CustomHandle, CustomSocket)}
 BODY_ORDER = ('spine', 'neck_head', 'arm', 'leg', 'tail')
-CUSTOM_ORDER = ('bone', 'fk_chain', 'ik_chain', 'handle', 'socket')
+CUSTOM_ORDER = ('bone', 'fk_chain', 'handle', 'socket')
 
 
 # ── IK / FK snapping ───────────────────────────────────────────────────────

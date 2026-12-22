@@ -11,7 +11,13 @@ few layout pieces every tool is built from, so the tools can't drift apart:
     chips                 the "what is missing" row (green = there, yellow = needed)
     primary               the tool's one main button: same height everywhere
 
-Icon names:  sec_<section id, lower case>,  <tool id>,  a_<shared action>.
+Icon names:  sec_<section id, lower case>,  <tool id>,  a_<shared action>,
+             b_<Blender stock icon, lower case> (the stock icon redrawn).
+
+IconLayout(layout) wraps a tool's layout: every stock icon the tool asks for
+(icon='MESH_DATA', also the icons of an expanded enum row) is swapped for its
+b_ custom icon when there is one, so the inside of every tool uses the same
+icon set without touching the tool's own code.
 Nothing here writes to bpy.data; safe to call from draw.
 """
 
@@ -113,6 +119,123 @@ def wrap(text, width=46):
     for para in str(text).split("\n"):
         out += textwrap.wrap(para, width) or [""]
     return out
+
+
+# ── Custom icons inside the tools ─────────────────────────────────────────
+
+# Stock icons kept as Blender draws them: fold arrows, check boxes, spacers.
+_KEEP = {'NONE', 'BLANK1', 'EYEDROPPER', 'TRIA_DOWN', 'TRIA_RIGHT', 'TRIA_UP', 'TRIA_LEFT',
+         'DISCLOSURE_TRI_DOWN', 'DISCLOSURE_TRI_RIGHT', 'CHECKBOX_HLT',
+         'CHECKBOX_DEHLT', 'RADIOBUT_ON', 'RADIOBUT_OFF', 'DOT', 'DOWNARROW_HLT',
+         'DECORATE', 'DECORATE_KEYFRAME', 'DECORATE_ANIMATE', 'RIGHTARROW',
+         'RIGHTARROW_THIN', 'KEYTYPE_KEYFRAME_VEC'}
+_ICON_CALLS = {'operator', 'prop', 'label', 'menu', 'prop_enum', 'popover',
+               'operator_menu_enum', 'prop_menu_enum', 'prop_with_popover',
+               'prop_with_menu'}
+_LAYOUT_CALLS = {'row', 'column', 'box', 'split', 'grid_flow', 'column_flow',
+                 'menu_pie'}
+
+
+def stock(name):
+    """icon_value of the custom version of a stock icon, 0 when there is none."""
+    if not name or name in _KEEP:
+        return 0
+    return icon('b_' + name.lower())
+
+
+def _swap(kw):
+    ic = kw.get('icon')
+    if isinstance(ic, str) and 'icon_value' not in kw:
+        iv = stock(ic)
+        if iv:
+            kw = dict(kw)
+            del kw['icon']
+            kw['icon_value'] = iv
+    return kw
+
+
+class IconLayout:
+    """A UILayout stand-in: forwards everything, swaps stock icons for ours."""
+    __slots__ = ('_l', '_vertical')
+
+    def __init__(self, layout, vertical=True):
+        object.__setattr__(self, '_l', layout)
+        object.__setattr__(self, '_vertical', vertical)
+
+    def __getattr__(self, name):
+        attr = getattr(self._l, name)
+        if not callable(attr):
+            return attr
+        if name in _LAYOUT_CALLS:
+            vertical = name in ('column', 'box', 'column_flow')
+            def wrapped(*a, **kw):
+                return IconLayout(attr(*a, **kw), vertical)
+            return wrapped
+        if name in ('panel', 'panel_prop'):
+            def wrapped_panel(*a, **kw):
+                head, body = attr(*a, **kw)
+                return (IconLayout(head, False) if head is not None else None,
+                        IconLayout(body) if body is not None else None)
+            return wrapped_panel
+        if name == 'prop':
+            return self._prop
+        if name in _ICON_CALLS:
+            def wrapped_call(*a, **kw):
+                return attr(*a, **_swap(kw))
+            return wrapped_call
+        return attr
+
+    def __setattr__(self, name, value):
+        setattr(self._l, name, value)
+
+    def __bool__(self):
+        return True
+
+    def __eq__(self, other):
+        return self._l == (other._l if isinstance(other, IconLayout) else other)
+
+    def __hash__(self):
+        return hash(self._l)
+
+    def _prop(self, data, prop, *a, **kw):
+        """An expanded enum whose items have stock icons: drawn item by item
+        with ours. Everything else: the icon keyword swapped."""
+        if kw.get('expand') and not a and 'icon' not in kw:
+            items = _enum_icons(data, prop)
+            if items:
+                return self._expanded(data, prop, items, kw)
+        return self._l.prop(data, prop, *a, **_swap(kw))
+
+    def _expanded(self, data, prop, items, kw):
+        only_icon = kw.get('icon_only') or kw.get('text') == ""
+        sub = (self._l.column if self._vertical else self._l.row)(align=True)
+        for ident, name, ic in items:
+            iv = stock(ic)
+            ikw_ = {'icon_value': iv} if iv else ({'icon': ic} if ic and ic != 'NONE' else {})
+            sub.prop_enum(data, prop, ident, text="" if only_icon else name, **ikw_)
+        return None
+
+
+def _enum_icons(data, prop):
+    """[(identifier, name, icon)] of a static, single-choice enum with at
+    least one stock icon that we redrew, else None."""
+    try:
+        rp = data.bl_rna.properties[prop]
+    except (AttributeError, KeyError):
+        return None
+    if rp.type != 'ENUM' or rp.is_enum_flag:
+        return None
+    items = [(e.identifier, e.name, e.icon) for e in rp.enum_items]
+    if not items or not any(stock(ic) for _i, _n, ic in items):
+        return None
+    return items
+
+
+def wrap_layout(layout):
+    """layout wrapped so the tool drawn into it uses our icons."""
+    if isinstance(layout, IconLayout) or _PCOLL[0] is None:
+        return layout
+    return IconLayout(layout)
 
 
 def register():

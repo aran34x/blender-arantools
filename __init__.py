@@ -245,8 +245,8 @@ _SECTION_GROUPS = {
     'ANIMATION': [
         ('Make Motion', ['cycle_tool', 'pose_walk', 'wave_bake', 'kimodo']),
         ('Polish', ['ballistic', 'cartoonize', 'spring_smooth', 'inertia_fix',
-                    'jiggle_bake', 'noise_bones']),
-        ('Manage', ['anim_org', 'mirror_anim', 'anim_loop']),
+                    'jiggle_bake', 'noise_bones', 'mirror_anim', 'anim_loop']),
+        ('Manage', ['anim_org']),
     ],
     'SCENE': [
         ('Scene', ['rescale_scene', 'match_bounds', 'mod_sync']),
@@ -276,10 +276,6 @@ _TILE_NAMES = {
     'engine_object': "Object", 'engine_collection': "Collection",
     'kimodo': "Prompt to Anim",
 }
-
-# Opening another tool leaves these open (the action list stays in sight).
-_ALWAYS_OPEN = {'anim_org'}
-
 
 def npanel_tab(scene):
     """The N-panel's section."""
@@ -320,8 +316,9 @@ def tools_matching(search):
 
 
 def draw_tool(tool, layout, context):
-    """Draw one tool's UI into layout (N-panel)."""
-    getattr(_TOOL_DRAWS, tool[5])(layout, context)
+    """Draw one tool's UI into layout (N-panel). The layout is wrapped so
+    the stock icons inside the tool come out as our own (ui_kit.IconLayout)."""
+    getattr(_TOOL_DRAWS, tool[5])(ui_kit.wrap_layout(layout), context)
 
 
 def tool_open(scene, tool_id):
@@ -431,7 +428,6 @@ class ARANTOOLS_OT_npanel_tool(bpy.types.Operator):
     bl_options = {'INTERNAL'}
 
     tool: bpy.props.StringProperty(options={'HIDDEN'})
-    keep: bpy.props.BoolProperty(options={'HIDDEN', 'SKIP_SAVE'})
 
     @classmethod
     def description(cls, context, properties):
@@ -439,12 +435,8 @@ class ARANTOOLS_OT_npanel_tool(bpy.types.Operator):
         if t is None:
             return "Open this tool"
         return (f"{t[1]}: {t[2]}.\n"
-                "Click: open this tool (the one that was open closes). "
-                "Ctrl click: open it next to the others")
-
-    def invoke(self, context, event):
-        self.keep = bool(event.ctrl or event.shift)
-        return self.execute(context)
+                "Click: open this tool (the one that was open closes; "
+                "click it again to close it)")
 
     def execute(self, context):
         t = _TOOL_BY_ID.get(self.tool)
@@ -453,9 +445,11 @@ class ARANTOOLS_OT_npanel_tool(bpy.types.Operator):
         scene = context.scene
         prop = f'arantools_open_{t[0]}'
         opening = not getattr(scene, prop, False)
-        if opening and not self.keep:
+        # One tool open per section. The flags stay set when the section
+        # changes, so coming back shows the tool that was last used there.
+        if opening:
             for other in tools_in(t[3]):
-                if other[0] == t[0] or other[0] in _ALWAYS_OPEN:
+                if other[0] == t[0]:
                     continue
                 oprop = f'arantools_open_{other[0]}'
                 if getattr(scene, oprop, False):
@@ -557,7 +551,8 @@ class ARANTOOLS_PT_main(Panel):
         if len(tools) == 1 or all(t[6] for t in tools):
             for tool in tools:
                 box = layout.box()
-                ui_kit.tool_header(box, tool, close=False)
+                if len(tools) > 1:      # one tool: the section title names it
+                    ui_kit.tool_header(box, tool, close=False)
                 draw_tool(tool, box, context)
             return
 
@@ -570,18 +565,25 @@ class ARANTOOLS_PT_main(Panel):
                 sub = col.row()
                 sub.enabled = False
                 sub.label(text=name)
-            grid = col.grid_flow(row_major=True, columns=2, even_columns=True,
-                                 even_rows=True, align=True)
-            grid.scale_y = 1.15
+            grid = None
             for tool in ts:
-                grid.operator("arantools.npanel_tool",
+                if tool[0] == 'anim_org':
+                    tile = col.row()
+                    tile.scale_y = 1.75
+                else:
+                    if grid is None:
+                        grid = col.grid_flow(row_major=True, columns=2, even_columns=True,
+                                             even_rows=True, align=True)
+                        grid.scale_y = 1.15
+                    tile = grid
+                tile.operator("arantools.npanel_tool",
                               text=_TILE_NAMES.get(tool[0], tool[1]),
                               depress=tool_open(scene, tool[0]),
                               **ui_kit.tool_ikw(tool)).tool = tool[0]
             col.separator(factor=0.6)
 
         # ── The open tool(s) ──────────────────────────────────────────────
-        opened = [t for t in tools if tool_open(scene, t[0])]
+        opened = [t for t in tools if tool_open(scene, t[0])][:1]   # one at a time
         if not opened:
             row = layout.row()
             row.enabled = False
@@ -1865,14 +1867,9 @@ class _ToolDraws:
         in_row = col.row(align=True)
         in_row.alert = item.inner_object is None
         in_row.prop(item, "inner_object", text="Inner")
-        op = in_row.operator("arantools.tree_rings_set_shape", text="", icon='EYEDROPPER')
-        op.slot = 'INNER'
         out_row = col.row(align=True)
         out_row.alert = item.outer_object is None
         out_row.prop(item, "outer_object", text="Outer")
-        op = out_row.operator("arantools.tree_rings_set_shape", text="", icon='EYEDROPPER')
-        op.slot = 'OUTER'
-        col.label(text="Eyedropper = use active object.", icon='INFO')
         col.separator()
 
         col.label(text="Spiral:", icon='FORCE_VORTEX')
