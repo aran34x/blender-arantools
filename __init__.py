@@ -247,8 +247,9 @@ _SECTION_GROUPS = {
     'ANIMATION': [
         ('Make Motion', ['cycle_tool', 'pose_walk', 'wave_bake', 'kimodo']),
         ('Polish', ['ballistic', 'cartoonize', 'spring_smooth', 'inertia_fix',
-                    'jiggle_bake', 'noise_bones', 'stagger_anim']),
-        ('Manage', ['anim_org', 'mirror_anim', 'anim_loop']),
+                    'jiggle_bake', 'noise_bones', 'mirror_anim', 'anim_loop',
+                    'stagger_anim']),
+        ('Manage', ['anim_org']),
     ],
     'SCENE': [
         ('Scene', ['rescale_scene', 'match_bounds', 'mod_sync']),
@@ -567,11 +568,18 @@ class ARANTOOLS_PT_main(Panel):
                 sub = col.row()
                 sub.enabled = False
                 sub.label(text=name)
-            grid = col.grid_flow(row_major=True, columns=2, even_columns=True,
-                                 even_rows=True, align=True)
-            grid.scale_y = 1.15
+            grid = None
             for tool in ts:
-                grid.operator("arantools.npanel_tool",
+                if tool[0] == 'anim_org':
+                    tile = col.row()
+                    tile.scale_y = 1.75
+                else:
+                    if grid is None:
+                        grid = col.grid_flow(row_major=True, columns=2, even_columns=True,
+                                             even_rows=True, align=True)
+                        grid.scale_y = 1.15
+                    tile = grid
+                tile.operator("arantools.npanel_tool",
                               text=_TILE_NAMES.get(tool[0], tool[1]),
                               depress=tool_open(scene, tool[0]),
                               **ui_kit.tool_ikw(tool)).tool = tool[0]
@@ -1862,14 +1870,9 @@ class _ToolDraws:
         in_row = col.row(align=True)
         in_row.alert = item.inner_object is None
         in_row.prop(item, "inner_object", text="Inner")
-        op = in_row.operator("arantools.tree_rings_set_shape", text="", icon='EYEDROPPER')
-        op.slot = 'INNER'
         out_row = col.row(align=True)
         out_row.alert = item.outer_object is None
         out_row.prop(item, "outer_object", text="Outer")
-        op = out_row.operator("arantools.tree_rings_set_shape", text="", icon='EYEDROPPER')
-        op.slot = 'OUTER'
-        col.label(text="Eyedropper = use active object.", icon='INFO')
         col.separator()
 
         col.label(text="Spiral:", icon='FORCE_VORTEX')

@@ -12,9 +12,9 @@
     icons      the custom icons
 """
 
-from . import props, shapes, core, groups, modules, templates, arp, export, ops, icons, ui
+from . import props, shapes, core, groups, modules, templates, arp, export, ops, points, skin, icons, ui
 
-_MODULES = (props, export, ops, icons, ui)
+_MODULES = (props, export, ops, points, skin, icons, ui)
 
 
 def register():

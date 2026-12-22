@@ -40,7 +40,9 @@ def group_of(rig, bone, mods, classes):
     """Name of the group a control bone belongs to."""
     a = rig.aranrig
     names = group_names(a)
-    m = mods.get(bone.get("ar_mod", ""))
+    m = mods.get(bone.get("ar_mod", bone.get("ar_fit", "")))
+    if m is not None and m.group and m.group in names:
+        return m.group
     sub = _sub(rig, bone)
     if a.source == 'ARP' and "ar_mod" not in bone.keys():
         # Converted: a control stays with the Auto-Rig Pro collection it was in.
@@ -50,8 +52,6 @@ def group_of(rig, bone, mods, classes):
         for g in a.groups:
             if g.arp_coll and g.arp_coll in mine:
                 return g.name
-    if m is not None and m.group and m.group in names:
-        return m.group
     if sub == 'tweak' and _by_key(a, "Tweaks"):
         return _by_key(a, "Tweaks")
     if sub == 'finger' and _by_key(a, "Fingers"):
@@ -156,10 +156,123 @@ def apply(rig):
     apply_visibility(rig)
 
 
+def limb_controls(limb):
+    """Return mode-specific controls, leaving shared shoulders and digits alone."""
+    fk = list(limb.get('fk', ())) or [row[1] for row in limb.get('chain', ())]
+    if limb.get('end'):
+        fk.append(limb['end'][1])
+    ik = [limb['ik_ctrl'], limb['pole'], *limb.get('reset', ())]
+    for i, f in limb.get('match', ()):
+        ik.append(i)
+        fk.append(f)
+    return ik, fk
+
+
+def ensure_limb_visibility(rig):
+    """Drive pose visibility alongside the constraints, including during playback."""
+    from . import ops
+    if rig.mode == 'EDIT' or not rig.is_editable:
+        return
+    show_all = rig.aranrig.view == 'ALL'
+    if rig.get('_ar_show_all_limbs') != show_all:
+        rig['_ar_show_all_limbs'] = show_all
+        rig.update_tag()
+    anim = rig.animation_data
+    used = {fc.data_path for fc in anim.drivers} if anim else set()
+    for _, _, limb in ops.all_limbs(rig):
+        switch = rig.pose.bones.get(limb['ik_ctrl'])
+        if not switch or 'ik_fk_switch' not in switch:
+            continue
+        for is_fk, names in enumerate(limb_controls(limb)):
+            for name in names:
+                pb = rig.pose.bones.get(name)
+                if not pb or not hasattr(pb, 'hide') or pb.path_from_id('hide') in used:
+                    continue
+                if pb.hide or core.role_of(rig, pb.bone) != 'CTRL':
+                    continue
+                driver = pb.driver_add('hide').driver
+                driver.type = 'SCRIPTED'
+                for key, path in [('ar_blend', switch.path_from_id() + '["ik_fk_switch"]'),
+                                  ('ar_all', '["_ar_show_all_limbs"]')]:
+                    var = driver.variables.new()
+                    var.name = key
+                    var.type = 'SINGLE_PROP'
+                    var.targets[0].id = rig
+                    var.targets[0].data_path = path
+                driver.expression = 'not ar_all and ar_blend ' + ('< 0.5' if is_fk else '>= 0.5')
+                used.add(pb.path_from_id('hide'))
+
+
+def follow_limb_selection(rig):
+    """Keep the active control usable when its counterpart becomes visible."""
+    from . import ops
+    active = rig.data.bones.active
+    if not active or rig.aranrig.view != 'ANIMATE':
+        return
+    current = rig.pose.bones.get(active.name)
+    if not current or not getattr(current, 'hide', False) or not current.select:
+        return
+    for _, _, limb in ops.all_limbs(rig):
+        ik, fk = limb_controls(limb)
+        if current.name not in ik + fk:
+            continue
+        pairs = dict(limb.get('match', ()))
+        pairs.update({f: i for i, f in limb.get('match', ())})
+        tip = fk[len(fk) - len(limb.get('match', ())) - 1]
+        name = pairs.get(current.name, tip if current.name in ik else ik[0])
+        target = rig.pose.bones.get(name)
+        if (target and not target.hide and not target.bone.hide_select and not target.bone.hide
+                and any(c.is_visible_effectively for c in target.bone.collections)):
+            current.select = False
+            target.select = True
+            rig.data.bones.active = target.bone
+        return
+
+
 def apply_visibility(rig):
     a = rig.aranrig
     arm = rig.data
     view = a.view
+    if view in {'ALL', 'ANIMATE'} and rig.mode != 'EDIT':
+        ensure_limb_visibility(rig)
+    if a.stage == 'SKIN' and rig.mode != 'EDIT':
+        if not a.prior_display:
+            a.prior_display = arm.display_type
+            a.prior_names = arm.show_names
+            arm.show_names = a.skin_names
+        arm.display_type = 'OCTAHEDRAL'
+        deform = _coll(arm, DEF_COLL)
+        names = {b.name for b in core.skin_bones(rig)}
+        for b in arm.bones:
+            if b.name in names:
+                if DEF_COLL not in b.collections:
+                    deform.assign(b)
+                if b.hide:
+                    b['ar_hidden_before_skin'] = True
+                    b.hide = False
+            elif DEF_COLL in b.collections:
+                deform.unassign(b)
+        for c in arm.collections_all:
+            c.is_solo = c == deform
+        deform.is_visible = True
+        return
+    if a.prior_display:
+        arm.display_type = a.prior_display
+        a.skin_names = arm.show_names
+        arm.show_names = a.prior_names
+        a.prior_display = ''
+        bones = arm.edit_bones if rig.mode == 'EDIT' else arm.bones
+        for b in bones:
+            if b.get('ar_hidden_before_skin'):
+                b.hide = True
+                del b['ar_hidden_before_skin']
+    if view == 'EDIT' and arm.collections.get(GUIDES_COLL) is not None:
+        # A bone can also belong to an original ARP collection. Solo takes
+        # precedence over visibility, including on nested collections.
+        for c in arm.collections_all:
+            c.is_solo = c.name == GUIDES_COLL
+        arm.collections[GUIDES_COLL].is_visible = True
+        return
     table = {GUIDES_COLL: view in {'EDIT', 'ALL'}, MCH_COLL: view == 'ALL',
              DEF_COLL: view in {'WEIGHTS', 'ALL'}}
     for name, show in table.items():

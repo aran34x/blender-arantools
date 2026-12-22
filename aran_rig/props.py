@@ -18,7 +18,7 @@ STAGES = [
                      "Leaving Edit rebuilds whatever changed"),
     ('SKIN', "Skin", "Bind meshes to the rig and paint weights"),
     ('LOOK', "Look", "Groups, colours and the shapes of the controls"),
-    ('ANIMATE', "Animate", "Pose and animate: group eyes and the settings of the selected control"),
+    ('ANIMATE', "Pose", "Enter Pose Mode to animate the rig and adjust the selected control"),
     ('EXPORT', "Export", "Export the character"),
 ]
 
@@ -94,9 +94,39 @@ def _group_renamed(self, context):
         groups.on_group_renamed(rig, self)
 
 
+def _set_parent_guide(self, name):
+    """Validate Blender's bone picker before modifying either parent field."""
+    from . import core, ops
+    rig = self.id_data
+    a = rig.aranrig
+    if name:
+        uid = core.guide_owner_map(rig).get(name)
+    else:
+        uid = next((p.uid for p in a.modules if p.type == 'root'), '')
+    if uid is None or not ops.set_parent(rig, self.uid, uid, name):
+        self.parent_error = "Choose a guide outside this branch"
+
+
+def _set_chain_behavior(self, value):
+    if self.type not in {'fk_chain', 'ik_chain'}:
+        return
+    with busy():
+        self.type = 'ik_chain' if value else 'fk_chain'
+        if value:
+            self.count = max(2, self.count)
+    _option_changed(self, bpy.context)
+
+
 class ARANRIG_PG_module(PropertyGroup):
     uid: StringProperty()
     type: StringProperty()
+    chain_behavior: EnumProperty(
+        name="Behavior", options={'SKIP_SAVE'},
+        items=[('FK', "FK", "Rotate individual controls", 0),
+               ('IK', "IK / FK", "Add a target, pole and IK/FK switch on rebuild", 1)],
+        get=lambda self: int(self.type == 'ik_chain'), set=_set_chain_behavior)
+    fit_data: StringProperty()
+    fit_links: StringProperty()
     name: StringProperty(
         name="Name",
         description="Name of this part. For custom parts it is also the name of their bones",
@@ -108,6 +138,10 @@ class ARANRIG_PG_module(PropertyGroup):
     parent_uid: StringProperty()
     parent_slot: StringProperty(
         description="The guide of the parent part this part is attached to")
+    parent_guide: StringProperty(
+        name="Parent", description="Pick a parent guide or clear to attach to the rig root",
+        get=lambda self: self.parent_slot, set=_set_parent_guide, options={'SKIP_SAVE'})
+    parent_error: StringProperty(options={'SKIP_SAVE'})
     enabled: BoolProperty(
         name="Enabled", default=True,
         description="Build this part. Off: its bones are removed from the rig, its guides and "
@@ -253,18 +287,92 @@ class ARANRIG_PG_export(PropertyGroup):
     show_options: BoolProperty(name="Options", default=False)
 
 
+class ARANRIG_PG_skin_mesh(PropertyGroup):
+    obj: PointerProperty(name="Mesh", type=bpy.types.Object,
+                         poll=lambda self, obj: obj.type == 'MESH')
+    enabled: BoolProperty(name="Include", default=True,
+                          description="Include this mesh in the next skin operation")
+
+
+def _shape_field(attr, *, uniform=False, **options):
+    """Read the active shape live and propagate each drag increment to the selection."""
+    # Aran Tools reloads props before shapes. Resolve the current helper
+    # only when Blender reads or edits a field, after registration.
+    def selection(self):
+        from .shapes import selected_controls
+        return selected_controls(bpy.context, self.id_data)
+
+    scale = attr == 'custom_shape_scale_xyz'
+
+    def read(self):
+        controls = selection(self)
+        values = tuple(getattr(controls[0], attr)) if controls else (1. if scale else 0.,)*3
+        return max(map(abs, values)) if uniform else values
+
+    def write(self, value):
+        controls = selection(self)
+        if not controls:
+            return
+        old = tuple(getattr(controls[0], attr))
+        if uniform:
+            size = max(map(abs, old))
+            factor = value / size if size else 1.
+        for pb in controls:
+            current = getattr(pb, attr)
+            if uniform:
+                result = [v * factor for v in current] if size else [value]*3
+            elif scale:
+                result = [v * new / ref if ref else v + new
+                          for v, new, ref in zip(current, value, old)]
+            else:
+                result = [v + (new - ref) for v, new, ref in zip(current, value, old)]
+            setattr(pb, attr, result)
+
+    prop = FloatProperty if uniform else FloatVectorProperty
+    return prop(get=read, set=write, options={'SKIP_SAVE'}, **options)
+
+
 class ARANRIG_PG_rig(PropertyGroup):
     is_rig: BoolProperty()
+    rebuild_advanced: BoolProperty(name="Advanced", options={'SKIP_SAVE'})
+    force_rebuild: BoolProperty(name="Force Full Rebuild", options={'SKIP_SAVE'},
+        description="Regenerate every part on the next manual rebuild, including unchanged parts")
+    prior_display: StringProperty()
+    prior_names: BoolProperty()
+    skin_names: BoolProperty()
+    show_control_transforms: BoolProperty(name="Local Transforms", options={'SKIP_SAVE'})
+    skin_meshes: CollectionProperty(type=ARANRIG_PG_skin_mesh)
+    reserve_bone: StringProperty(name="Deform Bone")
+    preview_claim: BoolProperty(name="Preview Claim", default=True,
+        description="Show this region's share of available weight before influence limits. Blue is low, red is full")
+    skin_index: IntProperty(default=0, min=0)
+    skin_initialized: BoolProperty()
+    control_mesh: PointerProperty(
+        name="Fit Mesh", type=bpy.types.Object, poll=lambda self, obj: obj.type == 'MESH',
+        description="Measure this mesh in its rest shape. Clear to use the Skin list or rig meshes")
+    control_margin: FloatProperty(name="Clearance", default=12, min=0, max=100,
+        subtype='PERCENTAGE', description="Extra space around the measured surface")
+    projection_mesh: PointerProperty(
+        name="Mesh", type=bpy.types.Object,
+        poll=lambda self, obj: obj.type == 'MESH',
+        description="Mesh for Auto Fingers and projected chains. Clear to use selected, remembered or bound meshes")
+    projection_meshes: CollectionProperty(type=ARANRIG_PG_export_mesh)
     export: PointerProperty(type=ARANRIG_PG_export)
     source: StringProperty(
-        description="'ARP': taken over from Auto-Rig Pro; its bones are never regenerated")
+        description="Original bone naming and control conventions")
     convert_note: StringProperty()
     shape_edit_bone: StringProperty()
     shape_edit_object: PointerProperty(type=bpy.types.Object)
     shape_edit_backup: StringProperty()
-    show_shape_numbers: BoolProperty(
-        name="Numbers", default=False,
-        description="Size, offset and rotation of the shape as numbers")
+    shape_move: _shape_field('custom_shape_translation', name="Move", subtype='TRANSLATION',
+        precision=4, step=.1, description="Move all selected shapes along their local bone axes")
+    shape_rotate: _shape_field('custom_shape_rotation_euler', name="Rotate", subtype='EULER',
+        description="Add the same local rotation change to each selected shape")
+    shape_resize: _shape_field('custom_shape_scale_xyz', name="Scale", subtype='XYZ',
+        precision=4, step=.5, description="Scale each selected shape proportionally along this axis")
+    shape_uniform: _shape_field('custom_shape_scale_xyz', uniform=True, name="Uniform Scale",
+        min=.00001, precision=4, step=.5,
+        description="Resize all selected shapes proportionally using the active shape's largest scale axis")
     stage: StringProperty(default='EDIT')
     view: EnumProperty(
         name="View",
@@ -291,14 +399,22 @@ class ARANRIG_PG_rig(PropertyGroup):
         name="Centre", subtype='COLOR', size=3, min=0.0, max=1.0,
         default=(0.205, 0.86, 0.86), update=_group_changed)     # Auto-Rig Pro's middle
     prev_mode: StringProperty(default='POSE')
+    prev_stage: StringProperty()
+    prev_view: StringProperty()
+    prev_position: StringProperty()
     uid_counter: IntProperty()
 
 
 classes = (ARANRIG_PG_module, ARANRIG_PG_group, ARANRIG_PG_export_mesh,
-           ARANRIG_PG_export_file, ARANRIG_PG_export, ARANRIG_PG_rig)
+           ARANRIG_PG_export_file, ARANRIG_PG_export, ARANRIG_PG_skin_mesh, ARANRIG_PG_rig)
 
 
 def register():
+    from . import modules
+    bpy.types.PoseBone.aranrig_curl = FloatProperty(
+        name="Curl", min=-.4, max=1., options={'SKIP_SAVE'},
+        description="Rotate and select the finger controls. Clear Rotation resets them",
+        get=modules.read_curl, set=modules.write_curl)
     for c in classes:
         bpy.utils.register_class(c)
     bpy.types.Object.aranrig = PointerProperty(type=ARANRIG_PG_rig)
@@ -312,6 +428,8 @@ def register():
 
 
 def unregister():
+    if hasattr(bpy.types.PoseBone, "aranrig_curl"):
+        del bpy.types.PoseBone.aranrig_curl
     if hasattr(bpy.types.WindowManager, "aranrig_template"):
         del bpy.types.WindowManager.aranrig_template
     if hasattr(bpy.types.Object, "aranrig_shape_rig"):
