@@ -1,12 +1,7 @@
 """Aran Rig: taking over a rig made with Auto-Rig Pro.
 
-Converting does NOT regenerate anything. Every bone, constraint, driver,
-property and action of the Auto-Rig Pro rig stays exactly as it is, under
-the same names; the rig only gains an Aran Rig blueprint (marked
-source = 'ARP'), so the panel, the groups, the control shapes and the IK / FK
-switches work on it. What Aran Rig writes on such a rig is display only: its
-own bone collections (the old ones are hidden, not removed), bone colours and
-selectability.
+Conversion captures Aran parts and preserves the existing rig's names, pose
+channels and animation. The source flag identifies its naming conventions.
 
 fingerprint() hashes everything that makes the rig move; convert() takes it
 before and after and reports whether anything differs.
@@ -44,10 +39,6 @@ def looks_like_arp(ob):
     bones = ob.data.bones
     return "c_pos" in bones and "c_traj" in bones and \
         ("c_root_master.x" in bones or "c_root.x" in bones)
-
-
-def is_converted(rig):
-    return rig is not None and rig.aranrig.source == 'ARP'
 
 
 def split(name):
@@ -416,7 +407,7 @@ def convert(context, rig, frames=5):
     with P.busy():
         a.is_rig = True
         a.source = 'ARP'
-        a.export.engine = 'ARP'       # same FBX as before, until the artist switches
+        a.export.engine = 'ARAN'
         a.size = max(top, 0.001)
         a.stage = 'ANIMATE'
         a.view = 'ANIMATE'
@@ -435,6 +426,8 @@ def convert(context, rig, frames=5):
                 fingers_seen = True
         if "Fingers" in by_key and seen:
             by_key["Fingers"].visible = fingers_seen
+    from . import fit
+    fit.import_parts(rig)
     core.set_stage(rig, 'ANIMATE')
     after = fingerprint(context, rig, frames)
     diff = [k for k in before if before[k] != after.get(k)]

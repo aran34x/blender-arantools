@@ -124,7 +124,7 @@ def wrap(text, width=46):
 # ── Custom icons inside the tools ─────────────────────────────────────────
 
 # Stock icons kept as Blender draws them: fold arrows, check boxes, spacers.
-_KEEP = {'NONE', 'BLANK1', 'TRIA_DOWN', 'TRIA_RIGHT', 'TRIA_UP', 'TRIA_LEFT',
+_KEEP = {'NONE', 'BLANK1', 'EYEDROPPER', 'TRIA_DOWN', 'TRIA_RIGHT', 'TRIA_UP', 'TRIA_LEFT',
          'DISCLOSURE_TRI_DOWN', 'DISCLOSURE_TRI_RIGHT', 'CHECKBOX_HLT',
          'CHECKBOX_DEHLT', 'RADIOBUT_ON', 'RADIOBUT_OFF', 'DOT', 'DOWNARROW_HLT',
          'DECORATE', 'DECORATE_KEYFRAME', 'DECORATE_ANIMATE', 'RIGHTARROW',

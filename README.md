@@ -519,6 +519,13 @@ retargeted the same way.
 
 Setup, usage and licenses: [kimodo_backend/README.md](kimodo_backend/README.md).
 
+### Staggered Animation
+
+Offsets the keys of each selected bone (Pose Mode) or object (Object Mode)
+one step more than the previous one, for a ripple / follow-through effect.
+Sort by name or bone order, reverse, and limit it to location, rotation or
+scale channels.
+
 ### Noise on Bones
 
 Adds procedural noise to bone F-curves using Blender's built-in NOISE FCurve modifier. Operates on all selected pose bones. The noise is named `Aran_Noise` so re-applying always updates the same modifier rather than stacking new ones.

@@ -18,6 +18,8 @@ generated bone is the artist's and is kept.
 
 import hashlib
 import json
+import re
+from math import radians
 import traceback
 
 import bpy
@@ -69,9 +71,16 @@ def role_of(rig, bone):
     return ''
 
 
+def skin_bones(rig):
+    """Keep weight generation and the Skin viewport on the same skeleton."""
+    guides = guide_owner_map(rig)
+    return [b for b in rig.data.bones if b.use_deform and b.name not in guides
+            and role_of(rig, b) != 'GUIDE']
+
+
 def other_side(rig, name):
     """Name of the same bone on the other side, or ''."""
-    if rig.aranrig.source == 'ARP':
+    if rig.aranrig.source == 'ARP' and name.endswith(('.l', '.r')):
         from . import arp
         return arp.flip_name(name)
     return flip_name(name)
@@ -92,7 +101,13 @@ def module_index(a, uid):
 
 
 def new_uid(a):
+    used = {m.uid for m in a.modules}
+    rig = a.id_data
+    bones = rig.data.edit_bones if rig.mode == 'EDIT' else rig.data.bones
+    used.update(b.get('ar_mod') for b in bones)
     a.uid_counter += 1
+    while f"m{a.uid_counter}" in used:
+        a.uid_counter += 1
     return f"m{a.uid_counter}"
 
 
@@ -292,19 +307,8 @@ def _paint(bone, rgb):
         pass
 
 
-def _join(par, b):
-    """Connect guide b to par. Guides pulled apart (older rigs made them
-    unconnected) meet half way, unless that would leave a bone too short."""
-    if (par.tail - b.head).length > 1e-9:
-        mid = (par.tail + b.head) * 0.5
-        lim = 0.05
-        if (mid - par.head).length > lim * par.length and \
-                (b.tail - mid).length > lim * b.length:
-            par.tail = mid
-            b.head = mid
-        else:
-            b.head = par.tail.copy()
-    b.use_connect = True
+_CHAIN_GUIDES = {'spine', 'neck_head', 'tail', 'fk_chain', 'ik_chain'}
+_CONNECTED_GUIDES = _CHAIN_GUIDES | {'arm', 'leg'}
 
 
 def sync_guides(rig, m, origin=None, direction=None, reposition=False):
@@ -312,6 +316,8 @@ def sync_guides(rig, m, origin=None, direction=None, reposition=False):
     guides are left where they are; missing ones are made, extra ones
     removed. reposition=True moves every guide to where the module asks
     (used when a chain's bone count changes)."""
+    if m.type == 'fitted':
+        return  # Existing guides retain their original parenting and connectivity.
     inst = instance(rig, m)
     if inst is None:
         return
@@ -343,33 +349,282 @@ def sync_guides(rig, m, origin=None, direction=None, reposition=False):
             coll.assign(b)
             sfx = split_sfx(s['name'])[1]
             _paint(b, side_color(a, sfx))
-    tol = max(1e-5, a.size * 1e-4)
+    _link_guides(rig, m, inst, specs)
+    with P.busy():
+        m.guides_store = "\n".join(wanted)
+        if m.type == 'arm':
+            # Edit-mode undo can restore guides separately from object properties.
+            settings = {k: getattr(m, k) for k in (*inst.options, 'name', 'group',
+                                                   'export', 'enabled', 'shape_scale')}
+            eb[wanted[0]]['ar_arm_settings'] = json.dumps(settings)
+        # Keep the neck at the top when the spine is resampled in Edit Mode.
+        if m.type == 'spine' and old and wanted and old[-1] != wanted[-1]:
+            for child in a.modules:
+                if child.type == 'neck_head' and child.parent_uid == m.uid and child.parent_slot == old[-1]:
+                    child.parent_slot = wanted[-1]
+                    sync_guides(rig, child)
+
+
+def _link_guides(rig, m, inst, specs, repair_only=False):
+    a, eb = rig.aranrig, rig.data.edit_bones
+    repaired = 0
+    if m.type == 'neck_head':
+        _align_neck_slot(rig, m)
     for s in specs:                       # parents once every guide exists
         b = eb.get(s['name'])
+        par = eb.get(s['parent']) if s.get('parent') else None
+        if not s.get('parent') and m.parent_slot:
+            side = split_sfx(s['name'])[1] if m.side == 'LR' else ''
+            par = eb.get(inst.parent_guide(side))
         if b is None:
             continue
-        own = s.get('parent')
-        pname = own or inst.parent_guide(split_sfx(s['name'])[1])
-        par = eb.get(pname) if pname else None
-        if par is not None and par.name == b.name:
-            par = None
+        # A neck continues the spine. Other branches (e.g. a trunk or tail)
+        # can start away from the attachment bone and keep that offset.
+        torso_joint = m.type in {'spine', 'neck_head'} and bool(s.get('parent'))
+        if m.type == 'neck_head' and not s.get('parent'):
+            parent_part = module_by_uid(a, m.parent_uid)
+            torso_joint = parent_part is not None and parent_part.type == 'spine'
+        direct = s.get('connect') or torso_joint
+        chain = m.type in _CHAIN_GUIDES and s.get('parent')
+        if repair_only and (par is None or not (direct or chain)):
+            continue
         if b.parent != par:
             b.use_connect = False
             b.parent = par
-        if par is None:
+        if par is None or b.use_connect:
             continue
-        # A chain inside a part is connected (one joint moves both bones,
-        # like Auto-Rig Pro's reference bones). A part's first guide hangs
-        # from its parent part's guide: connected only where it starts at
-        # its tail (neck on the spine), else a dashed line (legs on the hips).
-        want = bool(s.get('connect', True)) if own else \
-            (par.tail - b.head).length < tol
-        if want and not b.use_connect:
-            _join(par, b)
-        elif not want and b.use_connect:
-            b.use_connect = False
+        if direct:
+            # Keep the placed joint (e.g. elbow) and the distal endpoint (wrist).
+            # If they coincide, translate the child to avoid losing a zero-length bone.
+            if (par.tail - b.tail).length < 1e-6:
+                b.tail = par.tail + (b.tail - b.head)
+            b.head = par.tail
+            b.use_connect = True
+        elif chain:
+            # Repair old loose guides without moving the base or tip. Split
+            # each gap between the two endpoints before Blender welds them.
+            joint = par.tail.lerp(b.head, 0.5)
+            if (joint - par.head).length > 1e-6 and (joint - b.tail).length > 1e-6:
+                par.tail = joint
+            elif (par.tail - b.tail).length < 1e-6:
+                par.tail = b.head
+            b.use_connect = True
+        repaired += int(b.use_connect)
+    return repaired
+
+
+def _align_neck_slot(rig, m):
+    """Older rigs can still reference the former top after adding spine bones."""
+    parent = module_by_uid(rig.aranrig, m.parent_uid)
+    if not parent or parent.type != 'spine' or not m.parent_slot.startswith('spine_'):
+        return False
+    tip = instance(rig, parent).child_slot(SFX_C)
+    if not tip or tip == m.parent_slot:
+        return False
     with P.busy():
-        m.guides_store = "\n".join(wanted)
+        m.parent_slot = tip
+    return True
+
+
+def _fitted_joints(rig, m):
+    """Converted guides have no generated specs. Trust known anatomical pairs only."""
+    from .modules import FINGERS
+    pairs = {('shoulder', 'arm'), ('arm', 'forearm'), ('forearm', 'hand'),
+             ('thigh', 'leg'), ('leg', 'foot'), ('foot', 'toes_01')}
+    for finger in FINGERS:
+        pairs.update((finger + str(i), finger + str(i + 1)) for i in (1, 2))
+    for name in m.guides_store.splitlines():
+        b = rig.data.edit_bones.get(name)
+        if not b or not b.parent or '_ref' not in b.parent.name:
+            continue
+        parent = b.parent.name.split('_ref')[0]
+        child = name.split('_ref')[0]
+        if ((parent, child) in pairs
+                or (parent == 'root' or parent.startswith('spine_')) and child.startswith('spine_')
+                or parent.startswith('spine_') and child == 'neck'
+                or parent.startswith('neck') and (child.startswith('neck_') or child == 'head')):
+            yield dict(name=name, parent=b.parent.name, connect=True)
+
+
+def reconnect_guides(rig):
+    """Repair only existing joints, without resampling or creating guides."""
+    count = 0
+    with P.busy():
+        for m in rig.aranrig.modules:
+            if m.type == 'fitted':
+                count += _link_guides(rig, m, None, _fitted_joints(rig, m), repair_only=True)
+            elif m.type in _CONNECTED_GUIDES:
+                inst = instance(rig, m)
+                specs = inst.guide_specs(GuideCtx(rig, None, None))
+                count += _link_guides(rig, m, inst, specs, repair_only=True)
+    return count
+
+
+def recover_arm_part(rig):
+    """Reattach a missing native arm entry only when its actual guides survived."""
+    from . import modules
+    a = rig.aranrig
+    if any(m.type == 'arm' and not m.tag for m in a.modules):
+        return False
+    bones = rig.data.edit_bones if rig.mode == 'EDIT' else rig.data.bones
+    sides = [s for s in (SFX_L, SFX_R) if 'shoulder_ref' + s in bones]
+    if not sides:
+        return False
+    owners = guide_owner_map(rig)
+    for side in sides:
+        for base in ('shoulder', 'arm', 'forearm', 'hand'):
+            name = base + '_ref' + side
+            if name in owners or name not in bones or GUIDES_COLL not in bones[name].collections:
+                return False
+    side = sides[0]
+    shoulder = bones['shoulder_ref' + side]
+    slot = shoulder.parent.name if shoulder.parent else ''
+    root = next((m.uid for m in a.modules if m.type == 'root'), '')
+    generated = bones.get('arm_stretch' + side)
+    uid = generated.get('ar_mod') if generated else None
+    saved = json.loads(shoulder.get('ar_arm_settings', '{}'))
+    active = a.modules[a.active_module].uid if 0 <= a.active_module < len(a.modules) else ''
+    with P.busy():
+        m = a.modules.add()
+        m.uid = uid if uid and not module_by_uid(a, uid) else new_uid(a)
+        m.type = 'arm'
+        m.side = 'LR' if len(sides) == 2 else side[-1].upper()
+        m.parent_uid = owners.get(slot, root)
+        m.parent_slot = slot if slot in owners else ''
+        m.name = unique_module_name(a, saved.get('name', 'Arm'), skip=m)
+        m.built_name = m.name
+        for key in ('ik_default', 'group', 'export', 'enabled', 'shape_scale', 'twist'):
+            if key in saved:
+                setattr(m, key, saved[key])
+        if generated and 'twist' not in saved:
+            m.twist = sum(b.name.startswith('arm_twist_') and b.name.endswith(side)
+                          and b.get('ar_mod') == uid for b in bones)
+        m.fingers = sum(any(f + '1_ref' + s in bones for s in sides) for f in modules.FINGERS)
+        for section, prop, _ in modules.FEATHER_ROWS:
+            setattr(m, prop, sum(b.name.startswith('feather_' + section + '_')
+                                  and b.name.endswith('_ref' + side) for b in bones))
+        if rig.mode == 'EDIT':
+            sync_guides(rig, m)
+        else:
+            specs = instance(rig, m).guide_specs(GuideCtx(rig))
+            m.guides_store = "\n".join(s['name'] for s in specs if s['name'] in bones)
+        sort_modules(a)
+        if active:
+            a.active_module = module_index(a, active)
+        _LAST.pop(rig.name, None)
+    return True
+
+
+def recover_head_chains(rig):
+    """Recover mirrored guide chains left without a Parts entry by older edits."""
+    from . import ops
+    a = rig.aranrig
+    bones = rig.data.edit_bones if rig.mode == 'EDIT' else rig.data.bones
+    owners = guide_owner_map(rig)
+    roots = [b.name for b in bones if b.name.endswith('_01_ref_l') and b.name not in owners]
+    for name in roots:
+        first = bones[name]
+        if not first.parent or not first.parent.name.startswith('head_ref'):
+            continue
+        slot = first.parent.name
+        if slot not in owners:
+            continue
+        base = name.removesuffix('_01_ref_l')
+        if not base or clean_name(base) != base:
+            continue
+        branches = []
+        for side in (SFX_L, SFX_R):
+            branch = []
+            parent = slot
+            while True:
+                n = f"{base}_{len(branch)+1:02d}_ref{side}"
+                b = bones.get(n)
+                if (not b or n in owners or not b.parent or b.parent.name != parent
+                        or GUIDES_COLL not in b.collections or b.get('ar_mod')):
+                    break
+                branch.append(n)
+                parent = n
+            branches.append(branch)
+        count = len(branches[0])
+        if not count or len(branches[1]) != count or any(m.name == base for m in a.modules):
+            continue
+        # Never absorb a partial branch or replace an existing rig's controls.
+        if any(f"{base}_{count+1:02d}_ref{s}" in bones for s in (SFX_L, SFX_R)):
+            continue
+        if any(f"{base}_{i:02d}{s}" in bones or f"c_{base}_{i:02d}{s}" in bones
+               for s in (SFX_L, SFX_R) for i in range(1, count+1)):
+            continue
+        active = a.modules[a.active_module].uid if 0 <= a.active_module < len(a.modules) else ''
+        with P.busy():
+            m = ops.add_module(rig, 'fk_chain', name=base, side='LR', count=count,
+                               parent_uid=owners[slot], parent_slot=slot)
+            m.guides_store = "\n".join(branches[0] + branches[1])
+            if re.fullmatch(r'chain(?:_\d+)?', base, re.I) and count == 2:
+                label = unique_module_name(a, "Ears")
+                if not any(n in bones for n in instance(rig, m).all_names(label)):
+                    m.name = label
+                    on_module_renamed(rig, m)
+            if active:
+                a.active_module = module_index(a, active)
+
+
+def read_guide_parents(rig):
+    """Import Blender's native parenting before guide sync can undo it."""
+    a = rig.aranrig
+    bones = rig.data.edit_bones if rig.mode == 'EDIT' else rig.data.bones
+    owners = guide_owner_map(rig)
+    root = next((m.uid for m in a.modules if m.type == 'root'), '')
+    changed = False
+    with P.busy():
+        for m in a.modules:
+            if m.type in {'root', 'fitted'}:
+                continue
+            inst = instance(rig, m)
+            if not inst:
+                continue
+            # Each generated part starts with its attachment guide per side.
+            # Ignore internal links, even if an artist temporarily separates a joint.
+            names = inst.stored_guides()
+            edits = []
+            for side in inst.sides():
+                name = next((n for n in names if split_sfx(n)[1] == side), None)
+                b = bones.get(name) if name else None
+                if b is None:
+                    continue
+                expected = inst.parent_guide(side if m.side == 'LR' else '') if m.parent_slot else ''
+                slot = b.parent.name if b.parent else ''
+                if slot == expected or (not slot and expected not in bones):
+                    continue
+                uid = owners.get(slot) if slot else root
+                if uid and uid != m.uid:
+                    edits.append((uid, slot))
+            if not edits:
+                if m.type == 'neck_head' and _align_neck_slot(rig, m):
+                    if rig.mode == 'EDIT':
+                        sync_guides(rig, m)
+                    changed = True
+                continue
+            uid, slot = edits[0]
+            if uid in descendants(a, m.uid) or any(other != uid for other, _ in edits):
+                m.parent_error = "Choose one parent outside this branch"
+                continue
+            m.parent_uid, m.parent_slot = uid, slot
+            m.parent_error = ""
+            if m.type == 'neck_head' and _align_neck_slot(rig, m) and rig.mode == 'EDIT':
+                sync_guides(rig, m)
+            if m.side == 'LR' and rig.mode == 'EDIT':
+                # Both ears share a part. Resolve the matching parent on each side.
+                for side in inst.sides():
+                    name = next((n for n in names if split_sfx(n)[1] == side), None)
+                    b = bones.get(name) if name else None
+                    target = bones.get(inst.parent_guide(side)) if slot else None
+                    if b and b.parent != target:
+                        b.use_connect = False
+                        b.parent = target
+            changed = True
+        if changed:
+            sort_modules(a)
+    return changed
 
 
 def guide_owner_map(rig):
@@ -389,7 +644,7 @@ def module_of_bone(rig, name):
         return uid
     b = rig.data.bones.get(name)
     if b is not None:
-        return b.get("ar_mod", "")
+        return b.get("ar_mod", b.get("ar_fit", ""))
     return ""
 
 
@@ -475,7 +730,7 @@ def capture_state(rig, names):
     out = {}
     for name in names:
         pb = rig.pose.bones.get(name)
-        if pb is None:
+        if pb is None or pb.bone.get('ar_sub') == 'curl':
             continue
         s = {
             'loc': tuple(pb.location), 'quat': tuple(pb.rotation_quaternion),
@@ -669,25 +924,36 @@ class Builder:
         v.targets[0].data_path = f'pose.bones["{bone}"]["{key}"]'
         d.expression = expression
 
-    def finish(self):
-        """Tags, rotation modes, locks and shapes of everything just built."""
-        # A bone rebuilt under the same name keeps its pose channel, so the
-        # system's own constraints and drivers from the last build are still
-        # there: clear them (the artist's stay).
+    def clear_generated_links(self, names):
+        """Detach generated links before a behavior change removes their targets."""
         ad = self.rig.animation_data
         if ad is not None:
-            heads = tuple(f'pose.bones["{n}"].constraints["{CON_PREFIX}' for n in self.records)
+            heads = tuple(f'pose.bones["{n}"].constraints["{CON_PREFIX}' for n in names)
+            curl_paths = {f'pose.bones["{n}"].rotation_axis_angle' for n in names
+                          if n.startswith('mch_curl_')}
+            hide_paths = {f'pose.bones["{n}"].hide' for n in names}
             for fc in list(ad.drivers):
-                if fc.data_path.startswith(heads):
+                if fc.data_path in hide_paths and 'ar_blend' in fc.driver.variables:
+                    # A recreated pose channel can retain its last driven flag.
+                    pb = self.rig.path_resolve(fc.data_path[:-5], False)
                     ad.drivers.remove(fc)
+                    pb.hide = False
+                elif fc.data_path.startswith(heads) or fc.data_path in curl_paths:
+                    ad.drivers.remove(fc)
+        for name in names:
+            pb = self.rig.pose.bones.get(name)
+            if pb:
+                for c in list(pb.constraints):
+                    if c.name.startswith(CON_PREFIX):
+                        pb.constraints.remove(c)
+
+    def finish(self):
+        """Tags, rotation modes, locks and shapes of everything just built."""
         for name, rec in self.records.items():
             bone = self.arm.bones.get(name)
             pb = self.rig.pose.bones.get(name)
             if bone is None or pb is None:
                 continue
-            for c in list(pb.constraints):
-                if c.name.startswith(CON_PREFIX):
-                    pb.constraints.remove(c)
             bone["ar_mod"] = rec['uid']
             bone["ar_role"] = rec['role']
             bone["ar_sub"] = rec['sub']
@@ -731,8 +997,11 @@ def rebuild(rig, force=False):
     a = rig.aranrig
     arm = rig.data
     built, failed = [], []
-    if a.source == 'ARP':                 # converted: nothing is ever regenerated
-        return built, failed
+    from . import fit
+    fit.import_parts(rig)
+    recover_arm_part(rig)
+    recover_head_chains(rig)
+    read_guide_parents(rig)
     with P.busy():
         sort_modules(a)
         if rig.mode == 'EDIT':            # flush the edit bones, so arm.bones is current
@@ -771,6 +1040,17 @@ def rebuild(rig, force=False):
             return built, failed
 
         state = capture_state(rig, doomed)
+        # Migrate the original stock finger rings once. Preserve fitted widths
+        # and any user-drawn shapes, including later changes back to rings.
+        for name, saved in state.items():
+            bone = arm.bones.get(name)
+            if not bone or bone.get('ar_sub') != 'finger' or not name.startswith('c_'):
+                continue
+            shape, scale, tr, ro, bs = saved['shape']
+            if shapes.shape_id_of(shape) == 'ring' and 'mch_curl_' + name[2:] not in arm.bones:
+                saved['shape'] = (shapes.get('cube'), (scale[0], .88, scale[2]), tr, ro, bs)
+        B = Builder(rig)
+        B.clear_generated_links(doomed)
         doomed_set = set(doomed)
         guides = guide_owner_map(rig)
         loose = {}                        # the artist's own bones under a rebuilt bone
@@ -784,7 +1064,6 @@ def rebuild(rig, force=False):
             if b is not None:
                 eb.remove(b)
 
-        B = Builder(rig)
         ok = []
         for m in a.modules:
             if m.uid not in dirty:
@@ -816,6 +1095,9 @@ def rebuild(rig, force=False):
                 b.parent = p
                 b.use_connect = connect
 
+        for m in ok:
+            if m.type == 'fitted':
+                fit.apply_links(rig, m)
         set_mode(rig, 'POSE')
         B.finish()
         for m in ok:
@@ -832,6 +1114,8 @@ def rebuild(rig, force=False):
                 m.built_hash = ""
                 failed.append(m.name)
         restore_state(rig, state)
+        shapes.align_body_shapes(rig)
+        shapes.fit_limb_boxes(rig)
         groups.apply(rig)
     return built, failed
 
@@ -844,40 +1128,150 @@ MODE_OF_STAGE = {'EDIT': 'EDIT', 'SKIN': 'OBJECT', 'LOOK': 'POSE',
                  'ANIMATE': 'POSE', 'EXPORT': 'OBJECT'}
 
 
+_editing_rigs = set()
+
+
+_VOLUME = dict(
+    snap_elements={'VOLUME'}, snap_target='CLOSEST',
+    use_snap_self=True, use_snap_edit=True, use_snap_nonedit=True,
+    use_snap_selectable=False, use_snap_peel_object=False,
+    use_snap_align_rotation=False, use_snap_backface_culling=False,
+    use_snap_translate=True, use_snap_rotate=False, use_snap_scale=False,
+    snap_angle_increment_3d=radians(5), snap_angle_increment_3d_precision=radians(1),
+    use_snap=True)
+_previous_snap = {}
+
+
+def volume_active(scene):
+    settings = scene.tool_settings
+    for key, value in _VOLUME.items():
+        current = getattr(settings, key)
+        if isinstance(value, float):
+            if abs(current - value) > 1e-6:
+                return False
+        elif current != value:
+            return False
+    return True
+
+
+def volume_placement(scene, *, toggle=False):
+    """Automatic entry is idempotent. Only a button click restores the previous preset."""
+    settings = scene.tool_settings
+    uid = scene.session_uid
+    if volume_active(scene):
+        if not toggle:
+            return
+        # A file saved in Volume mode may have no earlier settings this session.
+        values = _previous_snap.get(uid, {'use_snap': False})
+    else:
+        _previous_snap[uid] = {key: getattr(settings, key) for key in _VOLUME}
+        values = _VOLUME
+    for key, value in values.items():
+        setattr(settings, key, value)
+
+
+def _show_guides(rig):
+    """Share the reference view between the stage button and Blender's Tab."""
+    from . import fit, groups
+    if rig.aranrig.stage == 'SKIN':
+        from . import reserve
+        reserve.hide_regions(rig)
+    fit.import_parts(rig)
+    fit.merge_finger_guides(rig)
+    fit.import_hierarchy(rig)
+    fit.initialize_hashes(rig)
+    recover_arm_part(rig)
+    recover_head_chains(rig)
+    read_guide_parents(rig)
+    a = rig.aranrig
+    if rig.name not in _editing_rigs or not a.prev_stage:
+        volume_placement(bpy.context.scene)
+    with P.busy():
+        if not a.prev_stage:
+            a.prev_stage = a.stage if a.stage != 'EDIT' else 'ANIMATE'
+            a.prev_view = a.view if a.view != 'EDIT' else VIEW_OF_STAGE[a.prev_stage]
+            a.prev_position = rig.data.pose_position if a.view != 'EDIT' else 'POSE'
+        a.stage = 'EDIT'
+        a.view = 'EDIT'
+        # Entering through Tab bypasses the stage button's guide sync.
+        for m in a.modules:
+            if m.type in _CONNECTED_GUIDES:
+                sync_guides(rig, m)
+    rig.data.pose_position = 'REST'
+    groups.apply_visibility(rig)
+    _editing_rigs.add(rig.name)
+
+
+def set_bone_xray(context, rig, enabled):
+    """Keep the rig's In Front flag and the current viewport overlay in sync."""
+    rig.show_in_front = enabled
+    space = context.space_data
+    if space and space.type == 'VIEW_3D':
+        space.overlay.show_xray_bone = enabled
+    elif context.screen:
+        # A mode change detected by the timer has no active area.
+        for area in context.screen.areas:
+            if area.type == 'VIEW_3D':
+                area.spaces.active.overlay.show_xray_bone = enabled
+
+
+def _restore_view(rig):
+    from . import groups
+    a = rig.aranrig
+    with P.busy():
+        # Keep Edit until Finish or a stage switch rebuilds modified guides.
+        a.view = a.prev_view
+        rig.data.pose_position = a.prev_position
+        a.prev_stage = ''
+    groups.apply_visibility(rig)
+    if rig.mode == 'POSE':
+        set_bone_xray(bpy.context, rig, False)
+    _editing_rigs.discard(rig.name)
+
+
 def set_stage(rig, stage):
-    """Switch stage. Leaving Edit (or any time the armature is found in
-    Edit Mode) rebuilds what changed. Returns (built, failed)."""
+    """Leaving Edit rebuilds changed parts. Returns (built, failed)."""
     from . import groups
     a = rig.aranrig
     built, failed = [], []
-    if a.source == 'ARP' and stage == 'EDIT':     # nothing to edit: the panel explains
-        with P.busy():
-            a.stage = 'EDIT'
-        return built, failed
+    if a.stage in {'SKIN', 'RESERVE'}:
+        from . import reserve
+        if bpy.context.active_object and bpy.context.active_object.get('ar_reserve_bone'):
+            reserve._activate(bpy.context, rig)
+        reserve.hide_regions(rig)
+    if stage == 'SKIN':
+        from . import skin
+        skin.initialize_meshes(bpy.context, rig)
     if stage == 'EDIT':
         if rig.mode != 'EDIT':
             a.prev_mode = rig.mode if rig.mode in {'OBJECT', 'POSE'} else 'POSE'
-        with P.busy():
-            a.stage = 'EDIT'
-            a.view = 'EDIT'
-        rig.data.pose_position = 'REST'
         set_mode(rig, 'EDIT')
-        rig.data.use_mirror_x = True
+        _show_guides(rig)
         rig.show_in_front = True
         with P.busy():
             for m in a.modules:
-                if instance(rig, m) is not None:
+                if m.type not in _CONNECTED_GUIDES and instance(rig, m) is not None:
                     sync_guides(rig, m)
         groups.apply_visibility(rig)
         return built, failed
     if a.stage == 'EDIT' or rig.mode == 'EDIT':
         built, failed = rebuild(rig)
     with P.busy():
+        a.prev_stage = ''
         a.stage = stage
         a.view = VIEW_OF_STAGE[stage]
-    rig.data.pose_position = 'POSE'
+    rig.data.pose_position = 'REST' if stage == 'SKIN' else 'POSE'
+    _editing_rigs.discard(rig.name)
     set_mode(rig, MODE_OF_STAGE[stage])
+    if stage == 'ANIMATE':
+        set_bone_xray(bpy.context, rig, False)
+    if stage in {'LOOK', 'ANIMATE'}:
+        shapes.align_body_shapes(rig)
+        shapes.fit_limb_boxes(rig)
     groups.apply(rig)
+    if stage == 'SKIN':
+        from . import reserve
+        reserve.enter(bpy.context, rig)
     return built, failed
 
 
@@ -892,10 +1286,6 @@ def on_option_changed(rig, m):
         return
     with P.busy():
         sync_guides(rig, m, reposition=False)
-        for c in descendants(rig.aranrig, m.uid):   # their first guides hang from m's
-            cm = module_by_uid(rig.aranrig, c)
-            if cm is not None and instance(rig, cm) is not None:
-                sync_guides(rig, cm)
 
 
 def on_module_renamed(rig, m):
@@ -953,7 +1343,8 @@ def select_module(rig, index):
             first = None
             for pb in rig.pose.bones:
                 bone = pb.bone
-                mine = bone.get("ar_mod") == m.uid and bone.get("ar_role") == 'CTRL'
+                mine = (bone.get("ar_mod", bone.get("ar_fit")) == m.uid
+                        and role_of(rig, bone) == 'CTRL')
                 target = pb if hasattr(pb, "select") else bone
                 try:
                     target.select = mine
@@ -980,7 +1371,45 @@ def active_bone_name(rig):
 
 _LAST = {}
 _MODE = {}                # rig name -> its mode at the last tick
-PICKING = [False]      # the Pick Parent eyedropper is running
+_foot_orientation = {}
+_foot_owner = object()
+
+
+def _restore_foot_axes():
+    for scene in bpy.data.scenes:
+        saved = _foot_orientation.get(scene.session_uid)
+        if saved:
+            for index, orientation in saved.items():
+                slot = scene.transform_orientation_slots[index]
+                if slot.type == 'GLOBAL':
+                    try:
+                        slot.type = orientation
+                    except (TypeError, ValueError):
+                        # A custom orientation may have been deleted.
+                        slot.type = 'GLOBAL' if index == 0 else 'DEFAULT'
+    _foot_orientation.clear()
+
+
+def _sync_world_axes():
+    """Use world axes for the feet and the master waist control."""
+    ctx = bpy.context
+    scene = ctx.scene
+    rig = getattr(ctx, 'active_object', None)
+    pb = None
+    if scene and is_rig(rig) and rig.mode == 'POSE' and rig.data.bones.active:
+        pb = rig.pose.bones.get(rig.data.bones.active.name)
+    align = (pb and pb.name.startswith(('c_foot_', 'c_toes_', 'c_root_master'))
+             and getattr(pb, 'select', getattr(pb.bone, 'select', False))
+             and role_of(rig, pb.bone) == 'CTRL')
+    if _foot_orientation and (not align or scene.session_uid not in _foot_orientation):
+        _restore_foot_axes()
+    if align:
+        saved = _foot_orientation.setdefault(scene.session_uid, {})
+        for index, slot in enumerate(scene.transform_orientation_slots):
+            # Move, rotate and scale can override the shared orientation.
+            if slot.type not in {'DEFAULT', 'GLOBAL'}:
+                saved.setdefault(index, slot.type)
+                slot.type = 'GLOBAL'
 
 
 def _watch():
@@ -989,14 +1418,59 @@ def _watch():
     try:
         ctx = bpy.context
         rig = rig_of(ctx)
+        _sync_world_axes()
+        # Tab and a change of active object can occur within one timer tick.
+        if not P.is_busy():
+            for name in tuple(_editing_rigs):
+                previous = bpy.data.objects.get(name)
+                if not is_rig(previous) or not previous.aranrig.prev_stage:
+                    _editing_rigs.discard(name)
+                elif previous.mode != 'EDIT':
+                    _restore_view(previous)
         if rig is not None:
             # Entering Pose Mode opens the Animate view (Look is also a Pose
             # Mode stage, so it stays).
             a = rig.aranrig
+            if a.stage == 'RESERVE' and not P.is_busy():
+                # Files saved with the former separate region tab.
+                a.stage = 'SKIN'
+            if a.stage == 'SKIN' and ctx.active_object and ctx.active_object.get('ar_reserve_bone'):
+                cage = ctx.active_object
+                if _LAST.get(('cage', rig.name)) != cage.session_uid:
+                    a.reserve_bone = cage['ar_reserve_bone']
+                    _LAST[('cage', rig.name)] = cage.session_uid
+                display = 'SOLID' if cage.mode == 'SCULPT' else 'WIRE'
+                if cage.display_type != display:
+                    cage.display_type = display
+            else:
+                _LAST.pop(('cage', rig.name), None)
             was = _MODE.get(rig.name)
+            if was is None and a.stage == 'SKIN':
+                from . import reserve
+                for cage in reserve.regions(rig).values():
+                    cage.hide_select = False
             _MODE[rig.name] = rig.mode
+            if rig.mode == 'POSE' and was != 'POSE' and a.stage != 'SKIN' and not P.is_busy():
+                from . import groups, modules
+                shapes.align_body_shapes(rig)
+                groups.ensure_limb_visibility(rig)
+                modules.convert_static_curls(rig)
+            if rig.mode == 'POSE' and not P.is_busy():
+                from . import groups
+                groups.follow_limb_selection(rig)
+            if not P.is_busy():
+                if a.stage == 'SKIN' and not a.skin_initialized and rig.mode == 'OBJECT':
+                    from . import skin
+                    skin.initialize_meshes(ctx, rig)
+                if rig.mode == 'EDIT' and (was != 'EDIT' or a.view != 'EDIT'):
+                    _show_guides(rig)
+                elif rig.mode == 'EDIT' and (recover_arm_part(rig) or read_guide_parents(rig)):
+                    for area in ctx.screen.areas if ctx.screen else ():
+                        area.tag_redraw()
+                elif rig.mode != 'EDIT' and a.prev_stage:
+                    _restore_view(rig)
             if (rig.mode == 'POSE' and was not in (None, 'POSE')
-                    and a.stage in {'SKIN', 'EXPORT'} and not P.is_busy()):
+                    and a.stage == 'EXPORT' and not P.is_busy()):
                 with P.busy():
                     a.stage = 'ANIMATE'
                     a.view = 'ANIMATE'
@@ -1005,11 +1479,15 @@ def _watch():
                 for win in ctx.window_manager.windows:
                     for area in win.screen.areas:
                         area.tag_redraw()
-        if rig is not None and rig.mode in {'EDIT', 'POSE'} and not PICKING[0]:
+        if rig is not None and rig.mode in {'EDIT', 'POSE'}:
             name = active_bone_name(rig)
             key = rig.name
             if name and _LAST.get(key) != name:
                 _LAST[key] = name
+                if rig.aranrig.stage == 'SKIN' and rig.mode == 'POSE':
+                    bone = rig.data.bones.active
+                    if bone and bone.use_deform:
+                        rig.aranrig.reserve_bone = name
                 uid = module_of_bone(rig, name)
                 a = rig.aranrig
                 idx = module_index(a, uid) if uid else -1
@@ -1029,13 +1507,30 @@ def _watch():
 _WATCH_KEY = "arantools_aranrig_watch"
 
 
+def _startup_snap():
+    # Registration can run before Blender has loaded the startup scene.
+    if bpy.context.scene is None:
+        return 0.1
+    volume_placement(bpy.context.scene)
+
+
 def start_watch():
     stop_watch()
+    bpy.msgbus.subscribe_rna(key=(bpy.types.ArmatureBones, "active"),
+                             owner=_foot_owner, args=(), notify=_sync_world_axes)
     bpy.app.driver_namespace[_WATCH_KEY] = _watch
     bpy.app.timers.register(_watch, first_interval=0.5, persistent=True)
+    if not bpy.app.background:
+        bpy.app.timers.register(_startup_snap, persistent=True)
 
 
 def stop_watch():
+    bpy.msgbus.clear_by_owner(_foot_owner)
+    if _foot_orientation:
+        _restore_foot_axes()
+    _previous_snap.clear()
+    if bpy.app.timers.is_registered(_startup_snap):
+        bpy.app.timers.unregister(_startup_snap)
     fn = bpy.app.driver_namespace.pop(_WATCH_KEY, None)
     if fn is not None and bpy.app.timers.is_registered(fn):
         bpy.app.timers.unregister(fn)

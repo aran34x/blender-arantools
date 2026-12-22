@@ -100,7 +100,7 @@ def export_bones(rig):
     for b in rig.data.bones:
         if not b.use_deform:
             continue
-        m = mods.get(b.get("ar_mod", ""))
+        m = mods.get(b.get("ar_mod", b.get("ar_fit", "")))
         if m is not None and not m.export:
             continue
         keep.append(b)

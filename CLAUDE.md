@@ -1111,12 +1111,14 @@ obj.aranrig: modules, groups   +   placed in Edit            →   controls (c_*
   stays. Generated bones are tagged on the Bone: `ar_mod`, `ar_role`
   (CTRL / MCH / DEF), `ar_sub`, `ar_sfx`.
 - **Guides are connected like Auto-Rig Pro's reference bones**
-  (`core.sync_guides`, `_spec(connect=…)`): a chain inside a part is
-  connected (one joint moves both bones); fingers on the hand and feathers
-  are not. A part's first guide is parented to its parent part's slot guide
-  (`Module.parent_guide`): connected when it starts at that guide's tail
-  (neck on the spine), otherwise a dashed line (thighs on `root_ref`).
-  Older rigs' pulled-apart joints meet half way (`_join`) on the next sync.
+  (`core._link_guides`, called by `sync_guides`; `_spec(connect=…)`): guides
+  marked `connect` and torso joints (spine, neck on the spine) are connected
+  (one joint moves both bones, the placed joint is kept); fingers on the hand
+  and feathers are not. A part's first guide hangs from its parent part's
+  guide (`Module.parent_guide`). Older rigs' loose chain guides
+  (`_CHAIN_GUIDES`) are repaired by splitting each gap half way.
+  (v0.2.18 had its own `_join` version; the live folder's later rewrite
+  replaced it on Dec 22 2026.)
 - **Deform bones only hang from deform bones** and follow their controls by
   Copy Transforms in pose space: the deform bones alone are the export
   skeleton.
