@@ -1,7 +1,7 @@
 bl_info = {
     "name": "Aran Tools",
     "author": "Aran",
-    "version": (0, 2, 18),
+    "version": (0, 2, 19),
     "blender": (3, 0, 0),
     "location": "View3D > Sidebar > Aran Tools",
     "description": "A collection of rigging, weight, organization, animation, and naming tools.",
@@ -27,6 +27,7 @@ from . import muscle_sim
 from . import physics_preview
 from . import pose_walk
 from . import kimodo_motion
+from . import stagger_anim
 from . import naming
 from . import weight_tools
 from . import organization
@@ -172,6 +173,7 @@ _TOOL_REGISTRY = [
     ('wave_bake',      'Serpentine Wave (Chain)', 'Looping wave travelling along a bone chain, head to tail (up-down, side-to-side, twist). Reads an existing serpentine into settings; New Version makes editable variants', 'ANIMATION', 'MOD_WAVE', '_draw_t_wave_bake', False),
     ('mirror_anim',    'Mirror Animation',       'Copy the keys of the selected bones onto their mirror bones (.L/.R, _l/_r). Keys and handles are copied, not resampled', 'ANIMATION', 'MOD_MIRROR', '_draw_t_mirror_anim', False),
     ('noise_bones',    'Noise on Bones',         'Add procedural noise FCurve modifiers to pose bones for organic motion',          'ANIMATION',    'FORCE_TURBULENCE',   '_draw_t_noise_bones',    False),
+    ('stagger_anim',   'Staggered Animation',    'Offset the keys of each selected bone (Pose Mode) or object (Object Mode) one step more than the last, for a ripple / follow-through effect', 'ANIMATION', 'NLA_PUSHDOWN', '_draw_t_stagger_anim', False),
     ('anim_loop',      'Animation Loop Tools',   'Tools for looping animations', 'ANIMATION', 'FILE_REFRESH', '_draw_t_anim_loop', False),
     ('decal_projector', 'Texture Projector',     'Project one or more textures from a projector plane onto receiver meshes and bake them into target images.', 'BAKING', 'IMAGE_PLANE', '_draw_t_decal_projector', False),
     ('tree_rings',     'Wood Ring Spiral',       'Generate a randomizable growth-ring spiral between an inner and an outer shape. The spiral winds from inner to outer and never crosses the outer boundary, even when rings overlap. Great for wood-grain texture sources', 'TREE', 'FORCE_VORTEX', '_draw_t_tree_rings', False),
@@ -245,7 +247,7 @@ _SECTION_GROUPS = {
     'ANIMATION': [
         ('Make Motion', ['cycle_tool', 'pose_walk', 'wave_bake', 'kimodo']),
         ('Polish', ['ballistic', 'cartoonize', 'spring_smooth', 'inertia_fix',
-                    'jiggle_bake', 'noise_bones']),
+                    'jiggle_bake', 'noise_bones', 'stagger_anim']),
         ('Manage', ['anim_org', 'mirror_anim', 'anim_loop']),
     ],
     'SCENE': [
@@ -274,7 +276,7 @@ _TILE_NAMES = {
     'arp_export': "Batch Export", 'export_sets': "Export Sets",
     'feather_cards': "Feather Objects", 'body_uv': "Body UV",
     'engine_object': "Object", 'engine_collection': "Collection",
-    'kimodo': "Prompt to Anim",
+    'kimodo': "Prompt to Anim", 'stagger_anim': "Stagger",
 }
 
 def npanel_tab(scene):
@@ -2418,6 +2420,17 @@ class _ToolDraws:
     def _draw_t_wave_bake(self, layout, context):
         serpentine.draw_inline(layout, context)
 
+    def _draw_t_stagger_anim(self, layout, context):
+        props = context.scene.arantools_stagger_anim
+        col = layout.column(align=True)
+        col.prop(props, "offset")
+        col.prop(props, "order", text="Sort By")
+        col.prop(props, "channels", text="Channels")
+        col.prop(props, "reverse")
+        layout.label(text="Pose Mode: selected bones. Object Mode: selected objects.",
+                     icon='INFO')
+        ui_kit.primary(layout, "arantools.stagger_apply", name="stagger_anim", fallback='NLA_PUSHDOWN')
+
     def _draw_t_noise_bones(self, layout, context):
         scene = context.scene
         col   = layout.column(align=True)
@@ -2710,6 +2723,7 @@ def register():
     rigging.register()
     auto_weights.register()
     animation.register()
+    stagger_anim.register()
     inertia.register()
     jiggle_wave.register()
     serpentine.register()
@@ -2864,6 +2878,7 @@ def unregister():
         organization,
         weight_tools,
         naming,
+        stagger_anim,
         animation,
         auto_weights,
         rigging,
